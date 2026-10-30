@@ -628,7 +628,7 @@ target_link_libraries(tile_example_grouped_gemm_device_args_benchmark
 # 若需要让编译期头文件也严格跟随 Primus 的 hipBLASLt 安装，可在配置时设置
 # -DCK_GROUPED_GEMM_HIPBLASLT_ROOT=...；未设置时继续使用工具链自带头文件。
 set(CK_GROUPED_GEMM_HIPBLASLT_ROOT "" CACHE PATH
-    "hipBLASLt install root used only by the grouped GEMM benchmark example")
+    "hipBLASLt install root for the grouped GEMM benchmark and optional INT8 reference")
 if(NOT CK_GROUPED_GEMM_HIPBLASLT_ROOT AND DEFINED ENV{HIPBLASLT_ROOT})
     set(CK_GROUPED_GEMM_HIPBLASLT_ROOT "$ENV{HIPBLASLT_ROOT}")
 endif()
@@ -636,6 +636,53 @@ if(CK_GROUPED_GEMM_HIPBLASLT_ROOT)
     target_include_directories(tile_example_grouped_gemm_device_args_benchmark SYSTEM
         PRIVATE "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/include")
 endif()
+
+# Optional test reference only; the optimization has no hipBLASLt dependency.
+option(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE
+    "Enable complete hipBLASLt INT32 cross-checks in grouped GEMM INT8 examples" OFF)
+if(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE)
+    find_path(CK_GROUPED_GEMM_INT8_REFERENCE_INCLUDE hipblaslt/hipblaslt.h
+        HINTS "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/include")
+    find_library(CK_GROUPED_GEMM_INT8_REFERENCE_LIBRARY hipblaslt
+        HINTS "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/lib")
+    if(NOT CK_GROUPED_GEMM_INT8_REFERENCE_INCLUDE OR
+       NOT CK_GROUPED_GEMM_INT8_REFERENCE_LIBRARY)
+        message(FATAL_ERROR "INT8 GPU reference needs hipBLASLt; set CK_GROUPED_GEMM_HIPBLASLT_ROOT")
+    endif()
+    foreach(int8_reference_target tile_example_grouped_gemm tile_example_grouped_gemm_int8_fast)
+        target_compile_definitions(${int8_reference_target}
+            PRIVATE CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE=1)
+        target_include_directories(${int8_reference_target} SYSTEM
+            PRIVATE "${CK_GROUPED_GEMM_INT8_REFERENCE_INCLUDE}")
+        target_link_libraries(${int8_reference_target}
+            PRIVATE "${CK_GROUPED_GEMM_INT8_REFERENCE_LIBRARY}")
+    endforeach()
+endif()
+
+add_test(NAME tile_example_grouped_gemm_int8_nn_optimized_cpu
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_int8_fast>
+        -prec=int8 -a_layout=R -b_layout=R -group_count=4
+        -Ms=1,1,1,1 -Ns=1536,1536,1536,1536 -Ks=2048,2048,2048,2048
+        -stride_As=2048,2048,2048,2048 -stride_Bs=1536,1536,1536,1536
+        -stride_Cs=1536,1536,1536,1536 -warmup=0 -repeat=0 -validate=1)
+add_test(NAME tile_example_grouped_gemm_int8_nn_tail_fallback_cpu
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_int8_fast>
+        -prec=int8 -a_layout=R -b_layout=R -group_count=2
+        -Ms=67,67 -Ns=130,130 -Ks=530,530
+        -stride_As=530,530 -stride_Bs=130,130 -stride_Cs=130,130
+        -warmup=0 -repeat=0 -validate=1)
+add_test(NAME tile_example_grouped_gemm_int8_nt_cpu
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_int8_fast>
+        -prec=int8 -a_layout=R -b_layout=C -group_count=2
+        -Ms=64,64 -Ns=128,128 -Ks=256,256
+        -stride_As=256,256 -stride_Bs=256,256 -stride_Cs=128,128
+        -warmup=0 -repeat=0 -validate=1)
+set_tests_properties(
+    tile_example_grouped_gemm_int8_nn_optimized_cpu
+    tile_example_grouped_gemm_int8_nn_tail_fallback_cpu
+    tile_example_grouped_gemm_int8_nt_cpu
+    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;int8;correctness"
+        RUN_SERIAL TRUE PASS_REGULAR_EXPRESSION "The CPU verification result is:correct")
 
 # CTest 仅覆盖 CK device-args 小 shape；系统 BLAS 路径和性能矩阵由用户显式运行，
 # 避免常规 correctness 测试依赖某个特定 BLAS 安装位置。

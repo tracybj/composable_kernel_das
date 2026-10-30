@@ -1,7 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Keep the NN specialization local to the INT8 translation unit. Other dtypes
+// compile the original shared example body without this hook.
+#define CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED 1
+#include "../int8_nn_optimized/int8_nn_optimized_dispatch.hpp"
+#if defined(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE)
+#include "../int8_nn_optimized/int8_nn_gpu_reference.hpp"
+#endif
 #include "grouped_gemm_impl.hpp"
+
+struct GroupedGemmInt8NNConfig : GemmConfigComputeV7<ck_tile::int8_t>
+{
+    static constexpr bool SupportsFastRowMajorB = true;
+    static constexpr bool kPadM = true;
+    static constexpr bool kPadN = true;
+    static constexpr bool kPadK = true;
+};
 
 // --- C ABI (uses GemmConfigComputeV7 per current code) ---
 int grouped_gemm_c_run_int8(const ck_tile_hcu_grouped_gemm_desc* descs,
@@ -25,6 +40,11 @@ int grouped_gemm_example_run_int8_32x32(std::string a_layout, std::string b_layo
 
 int grouped_gemm_example_run_int8(std::string a_layout, std::string b_layout, int argc, char* argv[])
 {
+    if(a_layout == "R" && b_layout == "R")
+    {
+        return run_gemm_example_prec_type<GroupedGemmInt8NNConfig, ck_tile::int8_t>(
+            a_layout, b_layout, argc, argv);
+    }
     return run_gemm_example_prec_type<GemmConfigComputeV7<ck_tile::int8_t>, ck_tile::int8_t>(
         a_layout, b_layout, argc, argv);
 }
