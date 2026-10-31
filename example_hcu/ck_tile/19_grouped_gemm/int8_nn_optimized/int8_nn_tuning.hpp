@@ -8,19 +8,15 @@
 
 namespace ck_tile {
 // Upper bound including reserved retired variant IDs.
-inline constexpr int kInt8NNVariantCount = 58;
+inline constexpr int kInt8NNVariantCount = 78;
 // Fixed validated configurations. Retired numeric IDs stay reserved.
 // Tile parameters vary by shape; ordinary dispatch never autotunes.
 inline const char* int8_nn_variant_name(int variant)
 {
     switch (variant)
     {
-    case 0:
-        return "mmac64";
     case 1:
         return "prefetch";
-    case 2:
-        return "prefetch_scalar";
     case 3:
         return "prefetch128";
     case 4:
@@ -35,38 +31,12 @@ inline const char* int8_nn_variant_name(int variant)
         return "vector64";
     case 14:
         return "double64";
-    case 16:
-        return "splitk2";
-    case 17:
-        return "splitk4";
-    case 18:
-        return "splitk8";
-    case 20:
-        return "splitk4_compact";
-    case 25:
-        return "m32_scalar4_k128";
-    case 26:
-        return "m32_packed4_k128";
-    case 29:
-        return "deep2_m32_k128";
-    case 30:
-        return "deep3_m16";
-    case 31:
-        return "deep3_m32";
-    case 32:
-        return "deep4_m16";
     case 33:
         return "vector_m16_k128";
     case 34:
         return "vector_m16_w4";
     case 35:
         return "splitk4_vector";
-    case 36:
-        return "splitk8_vector";
-    case 37:
-        return "splitk2_vector";
-    case 41:
-        return "prefill_v7_128x128_w4_b1";
     case 42:
         return "prefill_v7_128x256_w8_b4";
     case 43:
@@ -79,12 +49,48 @@ inline const char* int8_nn_variant_name(int variant)
         return "prefill_epi4_256x256_v7b2";
     case 54:
         return "prefill_longk_address";
-    case 55:
-        return "prefill_longk_overlap_full";
     case 56:
         return "prefill_longk_overlap_hoist";
     case 57:
         return "prefill_longk_sticky_hoist";
+    case 58:
+        return "v32_pf_256_noslc_b1";
+    case 59:
+        return "v32_pf_256_noslc_b2";
+    case 60:
+        return "v32_pf_256_noslc_b5";
+    case 61:
+        return "v32_pf_256_noslc_nb4";
+    case 62:
+        return "v32_pf_256_slcc_nb4";
+    case 63:
+        return "v32_pf_256_noslc_nb8";
+    case 65:
+        return "v32_pf_256_slca_b1";
+    case 66:
+        return "v32_pf_256_slca_b2";
+    case 67:
+        return "v32_pf_128_noslc_b1";
+    case 68:
+        return "v32_dec_128x256_b1";
+    case 69:
+        return "v32_dec_128x256_b8";
+    case 70:
+        return "v32_dec_64x128x64_b1";
+    case 71:
+        return "v32_dec_64x128x64_b4";
+    case 72:
+        return "v32_dec_128x128x64_b1";
+    case 73:
+        return "v32_wp_16x128_lsu2";
+    case 74:
+        return "v32_wp_32x128_lsu2";
+    case 75:
+        return "v32_wp_32x64_lsu4";
+    case 76:
+        return "v32_wp_16x64_lsu4";
+    case 77:
+        return "v32_wp_16x64_lsu8";
     default:
         return "invalid";
     }
@@ -97,8 +103,6 @@ inline float launch_int8_nn_variant(int variant,
     {
     case 1:
         return launch_int8_nn_prefetch(args, s);
-    case 2:
-        return launch_int8_nn_scalar_prefetch(args, s);
     case 3:
         return launch_int8_nn_prefetch_tile<128, 128, 2, 2>(args, s);
     case 4:
@@ -113,38 +117,12 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_vector_prefetch(args, s);
     case 14:
         return launch_int8_nn_double_lds(args, s);
-    case 16:
-        return launch_int8_nn_splitk<2>(args, s);
-    case 17:
-        return launch_int8_nn_splitk<4>(args, s);
-    case 18:
-        return launch_int8_nn_splitk<8>(args, s);
-    case 20:
-        return launch_int8_nn_splitk<4, true>(args, s);
-    case 25:
-        return launch_int8_nn_scalar_prefetch_tile<32, 64, 2, 2, 128>(args, s);
-    case 26:
-        return launch_int8_nn_prefetch_tile<32, 64, 2, 2, 128>(args, s);
-    case 29:
-        return launch_int8_nn_deep_prefetch_tile<32, 64, 2, 2, 128, 2>(args, s);
-    case 30:
-        return launch_int8_nn_deep_prefetch_tile<16, 64, 1, 4, 64, 3>(args, s);
-    case 31:
-        return launch_int8_nn_deep_prefetch_tile<32, 64, 2, 2, 64, 3>(args, s);
-    case 32:
-        return launch_int8_nn_deep_prefetch_tile<16, 64, 1, 4, 64, 4>(args, s);
     case 33:
         return launch_int8_nn_vector_prefetch<16, 64, 1, 4, 128>(args, s);
     case 34:
         return launch_int8_nn_vector_prefetch<16, 64, 1, 4, 64>(args, s);
     case 35:
         return launch_int8_nn_splitk_vector<4, 16, 64, 1, 4, 64>(args, s);
-    case 36:
-        return launch_int8_nn_splitk_vector<8, 16, 64, 1, 4, 64>(args, s);
-    case 37:
-        return launch_int8_nn_splitk_vector<2, 16, 64, 1, 4, 64>(args, s);
-    case 41:
-        return launch_int8_nn_matrix<128, 128, 2, 2, true, 4, true, false, true, 1>(args, s);
     case 42:
         return launch_int8_nn_matrix<128, 256, 2, 4, true, 4, true, false, true, 4>(args, s);
     case 43:
@@ -160,15 +138,193 @@ inline float launch_int8_nn_variant(int variant,
     case 54:
         return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 6>(
             args, s);
-    case 55:
-        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 3>(
-            args, s);
     case 56:
         return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 4>(
             args, s);
     case 57:
         return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 5>(
             args, s);
+    case 58:
+        return launch_int8_nn_matrix<256,
+                                     256,
+                                     4,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     1,
+                                     false,
+                                     0,
+                                     2,
+                                     15>(args, s);
+    case 59:
+        return launch_int8_nn_matrix<256,
+                                     256,
+                                     4,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     2,
+                                     false,
+                                     0,
+                                     2,
+                                     15>(args, s);
+    case 60:
+        return launch_int8_nn_matrix<256,
+                                     256,
+                                     4,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     5,
+                                     false,
+                                     0,
+                                     2,
+                                     15>(args, s);
+    case 61:
+        return launch_int8_nn_matrix<256,
+                                     256,
+                                     4,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     -4,
+                                     false,
+                                     0,
+                                     2,
+                                     10>(args, s);
+    case 62:
+        return launch_int8_nn_matrix<256,
+                                     256,
+                                     4,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     -4,
+                                     false,
+                                     0,
+                                     2,
+                                     12>(args, s);
+    case 63:
+        return launch_int8_nn_matrix<256,
+                                     256,
+                                     4,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     -8,
+                                     false,
+                                     0,
+                                     2,
+                                     15>(args, s);
+    case 65:
+        return launch_int8_nn_matrix<256,
+                                     256,
+                                     4,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     1,
+                                     false,
+                                     0,
+                                     2,
+                                     11>(args, s);
+    case 66:
+        return launch_int8_nn_matrix<256,
+                                     256,
+                                     4,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     2,
+                                     false,
+                                     0,
+                                     2,
+                                     11>(args, s);
+    case 67:
+        return launch_int8_nn_matrix<128,
+                                     128,
+                                     2,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     1,
+                                     false,
+                                     0,
+                                     2,
+                                     10>(args, s);
+    case 68:
+        return launch_int8_nn_matrix<128,
+                                     256,
+                                     2,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     1,
+                                     false,
+                                     0,
+                                     2,
+                                     10>(args, s);
+    case 69:
+        return launch_int8_nn_matrix<128,
+                                     256,
+                                     2,
+                                     2,
+                                     true,
+                                     4,
+                                     true,
+                                     false,
+                                     true,
+                                     8,
+                                     false,
+                                     0,
+                                     2,
+                                     10>(args, s);
+    case 70:
+        return launch_int8_nn_decode_matrix64<64, 128, 2, 2, 1>(args, s);
+    case 71:
+        return launch_int8_nn_decode_matrix64<64, 128, 2, 2, 4>(args, s);
+    case 72:
+        return launch_int8_nn_decode_matrix64<128, 128, 2, 2, 1>(args, s);
+    case 73:
+        return launch_int8_nn_wave_private_lsu<16, 128, 2, 2, 1>(args, s);
+    case 74:
+        return launch_int8_nn_wave_private_lsu<32, 128, 2, 2, 1>(args, s);
+    case 75:
+        return launch_int8_nn_wave_private_lsu<32, 64, 1, 4, 1>(args, s);
+    case 76:
+        return launch_int8_nn_wave_private_lsu<16, 64, 1, 4, 1>(args, s);
+    case 77:
+        return launch_int8_nn_wave_private_lsu<16, 64, 1, 8, 1>(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }
