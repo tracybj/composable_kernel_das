@@ -64,6 +64,8 @@ static __global__ void compare_output(const std::int32_t* out,
         const long long delta = static_cast<long long>(out[p]) - ref[p];
         if (delta != 0)
         {
+            if (offset + x == 0)
+                printf("FIRST_MISMATCH out=%d (0x%08x) ref=%d delta=%lld\n", out[p], static_cast<unsigned int>(out[p]), ref[p], delta);
             atomicAdd(stats, 1ULL);
             atomicMin(stats + 1, offset + static_cast<unsigned long long>(x));
             atomicMax(stats + 2, static_cast<unsigned long long>(delta < 0 ? -delta : delta));

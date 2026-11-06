@@ -40,8 +40,22 @@ int grouped_gemm_example_run_int8_32x32(std::string a_layout, std::string b_layo
 
 int grouped_gemm_example_run_int8(std::string a_layout, std::string b_layout, int argc, char* argv[])
 {
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    auto [result, arg_parser] = create_args(argc, argv);
+    const int scale_mode = result ? arg_parser.get_int("scale") : 0;
     if(a_layout == "R" && b_layout == "R")
     {
+        if(scale_mode == 1)
+        {
+            return run_grouped_gemm_example_with_layouts<GroupedGemmInt8NNConfig,
+                                                         ck_tile::int8_t,
+                                                         ck_tile::int8_t,
+                                                         ck_tile::bf16_t,
+                                                         int32_t,
+                                                         Row,
+                                                         Row,
+                                                         Row>(argc, argv);
+        }
         return run_gemm_example_prec_type<GroupedGemmInt8NNConfig, ck_tile::int8_t>(
             a_layout, b_layout, argc, argv);
     }

@@ -8,7 +8,7 @@
 
 namespace ck_tile {
 // Upper bound including reserved retired variant IDs.
-inline constexpr int kInt8NNVariantCount = 78;
+inline constexpr int kInt8NNVariantCount = 110;
 // Fixed validated configurations. Retired numeric IDs stay reserved.
 // Tile parameters vary by shape; ordinary dispatch never autotunes.
 inline const char* int8_nn_variant_name(int variant)
@@ -91,9 +91,54 @@ inline const char* int8_nn_variant_name(int variant)
         return "v32_wp_16x64_lsu4";
     case 77:
         return "v32_wp_16x64_lsu8";
+    case 78:
+        return "v32_wp_32x64_lsu4_slcb";
+    case 79:
+        return "v32_wp_32x64_lsu2_slcb";
+    case 80:
+        return "v32_wp_16x64_lsu4_slcb";
+    case 81:
+        return "v32_wp_32x64_lsu1_slcb";
+    case 82:
+        return "matrix_32x64_w2_pad";
+    case 83:
+        return "matrix_32x64_w2_pad_b2";
+    case 84:
+        return "matrix_32x64_w2_pad_b4";
+    case 85:
+        return "v32_wp_32x64_w2_lsu1";
+    case 86:
+        return "v32_wp_32x64_w2_lsu1_slcb";
+    case 87:
+        return "v32_wp_32x64_w2_lsu2";
+    case 88:
+        return "v32_wp_32x64_w2_lsu2_slcb";
+    case 89:
+        return "v32_wp_32x128_w4_lsu1";
+    case 90:
+        return "v32_wp_32x64_lsu4_b2";
+    case 91:
+        return "v32_wp_32x64_lsu4_b4";
+    case 92:
+        return "matrix_128x128_w4_pad";
+    case 93:
+        return "matrix_64x128_w4_pad";
+    case 94:
+        return "prefill_scale_sticky_b2";
+    case 95:
+        return "prefill_scale_sticky_b4";
+    case 96:
+        return "prefill_scale_prelds_overlap";
+    case 97:
+        return "prefill_scale_prelds_sticky";
+    case 98:
+        return "prefill_scale_prelds_address";
+    case 109:
+        return "rowcol_decode_tile4";
     default:
         return "invalid";
     }
+
 }
 inline float launch_int8_nn_variant(int variant,
                                     const std::vector<Int8NNDecodeArgs>& args,
@@ -325,8 +370,53 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_wave_private_lsu<16, 64, 1, 4, 1>(args, s);
     case 77:
         return launch_int8_nn_wave_private_lsu<16, 64, 1, 8, 1>(args, s);
+    case 78:
+        return launch_int8_nn_wave_private_lsu<32, 64, 1, 4, 1, true>(args, s);
+    case 79:
+        return launch_int8_nn_wave_private_lsu<32, 64, 1, 2, 1, true>(args, s);
+    case 80:
+        return launch_int8_nn_wave_private_lsu<16, 64, 1, 4, 1, true>(args, s);
+    case 81:
+        return launch_int8_nn_wave_private_lsu<32, 64, 1, 1, 1, true>(args, s);
+    case 82:
+        return launch_int8_nn_matrix<32, 64, 1, 2, true, 2, true, false, false, 1, true>(args, s);
+    case 83:
+        return launch_int8_nn_matrix<32, 64, 1, 2, true, 2, true, false, false, 2, true>(args, s);
+    case 84:
+        return launch_int8_nn_matrix<32, 64, 1, 2, true, 2, true, false, false, 4, true>(args, s);
+    case 85:
+        return launch_int8_nn_wave_private_lsu<32, 64, 2, 1, 1, false>(args, s);
+    case 86:
+        return launch_int8_nn_wave_private_lsu<32, 64, 2, 1, 1, true>(args, s);
+    case 87:
+        return launch_int8_nn_wave_private_lsu<32, 64, 2, 2, 1, false>(args, s);
+    case 88:
+        return launch_int8_nn_wave_private_lsu<32, 64, 2, 2, 1, true>(args, s);
+    case 89:
+        return launch_int8_nn_wave_private_lsu<32, 128, 4, 1, 1, false>(args, s);
+    case 90:
+        return launch_int8_nn_wave_private_lsu<32, 64, 1, 4, 2, false>(args, s);
+    case 91:
+        return launch_int8_nn_wave_private_lsu<32, 64, 1, 4, 4, false>(args, s);
+    case 92:
+        return launch_int8_nn_matrix<128, 128, 2, 2, true, 2, true, false, false, 1, true>(args, s);
+    case 93:
+        return launch_int8_nn_matrix<64, 128, 2, 2, true, 2, true, false, false, 1, true>(args, s);
+    case 94:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 2, false, 2, 0, 5>(args, s);
+    case 95:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 4, false, 2, 0, 5>(args, s);
+    case 96:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 4, 2>(args, s);
+    case 97:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 5, 2>(args, s);
+    case 98:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 6, 2>(args, s);
+    case 109:
+        return launch_int8_nn_decode_matrix64<64, 128, 2, 2, 1, 4>(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }
+
 }
 } // namespace ck_tile

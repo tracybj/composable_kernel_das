@@ -21,7 +21,17 @@ struct Int8NNSplitKReduce
 #pragma unroll
             for (int s = 0; s < Split; ++s)
                 sum += partial[(static_cast<long long>(blockIdx.z) * Split + s) * mn + i];
-            d.c[(i / d.n) * d.sc + i % d.n] = sum;
+            const int r = i / d.n;
+        const int c = i % d.n;
+        if (d.scale_mode == 0)
+            static_cast<int*>(d.c)[r * d.sc + c] = sum;
+        else
+        {
+            const float sa = d.scale_a[r];
+            const float sb = d.scale_b[c];
+            static_cast<bf16_t*>(d.c)[r * d.sc + c] =
+                bit_cast<bf16_t>(scale_elem_to_bf16(sum, sa, sb));
+        }
         }
     }
 };
@@ -48,6 +58,8 @@ inline float launch_int8_nn_splitk(const std::vector<Int8NNDecodeArgs>& args,
             v.k /= Split;
             v.c  = static_cast<int*>(partial.GetDeviceBuffer()) + (g * Split + split) * mn;
             v.sc = v.n;
+            // Partial sums must stay INT32; apply scale only after reduction.
+            v.scale_mode = 0;
             segments.push_back(v);
         }
     }
@@ -113,6 +125,8 @@ inline float launch_int8_nn_splitk_vector(const std::vector<Int8NNDecodeArgs>& a
             v.k /= Split;
             v.c  = static_cast<int*>(partial.GetDeviceBuffer()) + (g * Split + split) * mn;
             v.sc = v.n;
+            // Partial sums must stay INT32; apply scale only after reduction.
+            v.scale_mode = 0;
             segments.push_back(v);
         }
     }

@@ -5,8 +5,13 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/gemm.hpp"
@@ -238,10 +243,89 @@ int run_grouped_gemm_example(int argc, char* argv[])
     }
 }
 
+#if defined(CK_TILE_GROUPED_GEMM_FAST_INT8)
+// Test harness only: keep one HIP process alive across labeled NN cases.
+// Each line is: label variant-or-default followed by ordinary example options.
+// Computation and timing still use the existing grouped-GEMM entry point.
+int run_int8_nn_batch(const char* path, const char* executable, bool continue_on_failure = false)
+{
+    std::ifstream input(path);
+    if(!input)
+        throw std::runtime_error("Cannot open INT8 NN batch input");
+    int count = 0;
+    if(hipGetDeviceCount(&count) != hipSuccess || count != 1)
+        throw std::runtime_error("INT8 NN batch requires exactly one visible HIP device");
+    char pci[64]{};
+    if(hipDeviceGetPCIBusId(pci, sizeof(pci), 0) != hipSuccess)
+        throw std::runtime_error("Cannot query INT8 NN batch device PCI");
+    const char* expected_pci = std::getenv("CK_INT8_NN_EXPECT_PCI");
+    if(expected_pci && std::string(pci) != expected_pci)
+        throw std::runtime_error("INT8 NN batch device PCI does not match the requested GPU");
+    if(hipSetDevice(0) != hipSuccess)
+        throw std::runtime_error("Cannot select logical HIP device zero");
+    std::cout << "INT8_NN_BATCH_DEVICE logical=0 pci=" << pci << std::endl;
+
+    struct RestoreExperiment
+    {
+        bool present;
+        std::string value;
+        ~RestoreExperiment()
+        {
+            if(present)
+                setenv("CK_INT8_NN_EXPERIMENT", value.c_str(), 1);
+            else
+                unsetenv("CK_INT8_NN_EXPERIMENT");
+        }
+    } restore{std::getenv("CK_INT8_NN_EXPERIMENT") != nullptr,
+              std::getenv("CK_INT8_NN_EXPERIMENT") ? std::getenv("CK_INT8_NN_EXPERIMENT") : ""};
+
+    int failed_cases = 0;
+    std::string line;
+    while(std::getline(input, line))
+    {
+        if(line.empty() || line[0] == '#')
+            continue;
+        std::istringstream words(line);
+        std::string label, variant, option;
+        if(!(words >> label >> variant))
+            throw std::runtime_error("Invalid INT8 NN batch line");
+        std::vector<std::string> options{executable};
+        while(words >> option)
+            options.push_back(option);
+        if(variant == "default")
+            unsetenv("CK_INT8_NN_EXPERIMENT");
+        else
+            setenv("CK_INT8_NN_EXPERIMENT", variant.c_str(), 1);
+        std::vector<char*> pointers;
+        for(auto& text : options)
+            pointers.push_back(text.data());
+        const int case_argc = static_cast<int>(pointers.size());
+        pointers.push_back(nullptr);
+        std::cout << "INT8_NN_BATCH_BEGIN " << label << std::endl;
+        const bool pass = run_grouped_gemm_example(case_argc, pointers.data());
+        std::cout << "INT8_NN_BATCH_END " << label << " pass=" << static_cast<int>(pass) << std::endl;
+        if(!pass)
+        {
+            ++failed_cases;
+            if(!continue_on_failure)
+                return 1;
+        }
+    }
+    std::cout << "INT8_NN_BATCH_SUMMARY failed=" << failed_cases << std::endl;
+    return 0;
+}
+#endif
+
 int main(int argc, char* argv[])
 {
     try
     {
+#if defined(CK_TILE_GROUPED_GEMM_FAST_INT8)
+        if(argc == 3 && std::string(argv[1]) == "--int8-nn-batch")
+            return run_int8_nn_batch(argv[2], argv[0]);
+        if(argc == 3 && std::string(argv[1]) == "--int8-nn-batch-continue")
+            return run_int8_nn_batch(argv[2], argv[0], true);
+#endif
         return run_grouped_gemm_example(argc, argv) ? 0 : 1;
     }
     catch(const std::exception& e)

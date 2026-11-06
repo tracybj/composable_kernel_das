@@ -57,11 +57,15 @@ struct Int8NNPrefetchPipeline
         for (int kb = 0; kb < d.k; kb += BK)
         {
 #pragma unroll
-            for (int l = tid * 4; l < BM * BK; l += Step)
+            for (int q = 0; q < (BM * BK + Step - 1) / Step; ++q)
             {
-                const int row = l / BK, kk = l % BK;
-                const unsigned v                                    = ag[(l - tid * 4) / Step];
-                *reinterpret_cast<unsigned*>(as + row * Pitch + kk) = v;
+                const int l = tid * 4 + q * Step;
+                if (l < BM * BK)
+                {
+                    const int row = l / BK, kk = l % BK;
+                    const unsigned v = ag[q];
+                    *reinterpret_cast<unsigned*>(as + row * Pitch + kk) = v;
+                }
             }
             // A wave transposes four K rows x four adjacent N bytes in registers.
             // Two lane exchanges replace four ds_write_b8 with one aligned ds_write_b32.
@@ -106,10 +110,9 @@ struct Int8NNPrefetchPipeline
             }
             block_sync_lds();
         }
-#pragma unroll
-        for (int r = 0; r < RM; ++r)
+        float sb[RN][4];
+        if (d.scale_mode != 0)
         {
-            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
 #pragma unroll
             for (int c = 0; c < RN; ++c)
             {
@@ -117,8 +120,33 @@ struct Int8NNPrefetchPipeline
                 for (int j = 0; j < 4; ++j)
                 {
                     const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                    if (m < d.m && n < d.n)
-                        d.c[static_cast<long long>(m) * d.sc + n] = acc[r][c][j];
+                    sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+            if (m >= d.m)
+                continue;
+            const float sa = (d.scale_mode != 0) ? d.scale_a[m] : 0.0f;
+            auto* out_row_bf16 = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+            auto* out_row_int  = static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc;
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+            {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                    if (n < d.n)
+                    {
+                        if (d.scale_mode == 0)
+                            out_row_int[n] = acc[r][c][j];
+                        else
+                            out_row_bf16[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
+                    }
                 }
             }
         }
@@ -181,7 +209,7 @@ struct Int8NNScalarPrefetchPipeline
         constexpr int NGroups = BN >= 64 ? BN / 64 : 1, KWaves = 4 / NGroups;
         auto prefetch = [&](int base) {
 #pragma unroll
-            for (int q = 0; q < ALoads; ++q)
+            for (int q = 0; q < (BM * BK + Step - 1) / Step; ++q)
             {
                 const int l = tid * 4 + q * Step, row = l / BK, kk = l % BK;
                 unsigned v = 0;
@@ -216,11 +244,15 @@ struct Int8NNScalarPrefetchPipeline
         for (int kb = 0; kb < d.k; kb += BK)
         {
 #pragma unroll
-            for (int l = tid * 4; l < BM * BK; l += Step)
+            for (int q = 0; q < (BM * BK + Step - 1) / Step; ++q)
             {
-                const int row = l / BK, kk = l % BK;
-                const unsigned v                                    = ag[(l - tid * 4) / Step];
-                *reinterpret_cast<unsigned*>(as + row * Pitch + kk) = v;
+                const int l = tid * 4 + q * Step;
+                if (l < BM * BK)
+                {
+                    const int row = l / BK, kk = l % BK;
+                    const unsigned v = ag[q];
+                    *reinterpret_cast<unsigned*>(as + row * Pitch + kk) = v;
+                }
             }
             // Control experiment: keep the original scalar-byte B LDS transpose.
             // Isolate global prefetch benefits from the cost of register lane exchanges.
@@ -278,10 +310,9 @@ struct Int8NNScalarPrefetchPipeline
             }
             block_sync_lds();
         }
-#pragma unroll
-        for (int r = 0; r < RM; ++r)
+        float sb[RN][4];
+        if (d.scale_mode != 0)
         {
-            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
 #pragma unroll
             for (int c = 0; c < RN; ++c)
             {
@@ -289,8 +320,33 @@ struct Int8NNScalarPrefetchPipeline
                 for (int j = 0; j < 4; ++j)
                 {
                     const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                    if (m < d.m && n < d.n)
-                        d.c[static_cast<long long>(m) * d.sc + n] = acc[r][c][j];
+                    sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+            if (m >= d.m)
+                continue;
+            const float sa = (d.scale_mode != 0) ? d.scale_a[m] : 0.0f;
+            auto* out_row_bf16 = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+            auto* out_row_int  = static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc;
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+            {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                    if (n < d.n)
+                    {
+                        if (d.scale_mode == 0)
+                            out_row_int[n] = acc[r][c][j];
+                        else
+                            out_row_bf16[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
+                    }
                 }
             }
         }
@@ -381,11 +437,15 @@ struct Int8NNDeepPrefetchPipeline
         auto step = [&](auto phase, int kb) {
             constexpr int slot = decltype(phase)::value;
 #pragma unroll
-            for (int l = tid * 4; l < BM * BK; l += Step)
+            for (int q = 0; q < (BM * BK + Step - 1) / Step; ++q)
             {
-                const int row = l / BK, kk = l % BK;
-                const unsigned v = ag[slot][(l - tid * 4) / Step];
-                *reinterpret_cast<unsigned*>(as + row * Pitch + kk) = v;
+                const int l = tid * 4 + q * Step;
+                if (l < BM * BK)
+                {
+                    const int row = l / BK, kk = l % BK;
+                    const unsigned v = ag[slot][q];
+                    *reinterpret_cast<unsigned*>(as + row * Pitch + kk) = v;
+                }
             }
             // A wave transposes four K rows x four adjacent N bytes in registers.
             // Two lane exchanges replace four ds_write_b8 with one aligned ds_write_b32.
@@ -461,10 +521,9 @@ struct Int8NNDeepPrefetchPipeline
                     step(number<3>{}, kb + 3 * BK);
             }
         }
-#pragma unroll
-        for (int r = 0; r < RM; ++r)
+        float sb[RN][4];
+        if (d.scale_mode != 0)
         {
-            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
 #pragma unroll
             for (int c = 0; c < RN; ++c)
             {
@@ -472,8 +531,33 @@ struct Int8NNDeepPrefetchPipeline
                 for (int j = 0; j < 4; ++j)
                 {
                     const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                    if (m < d.m && n < d.n)
-                        d.c[static_cast<long long>(m) * d.sc + n] = acc[r][c][j];
+                    sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+            if (m >= d.m)
+                continue;
+            const float sa = (d.scale_mode != 0) ? d.scale_a[m] : 0.0f;
+            auto* out_row_bf16 = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+            auto* out_row_int  = static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc;
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+            {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                    if (n < d.n)
+                    {
+                        if (d.scale_mode == 0)
+                            out_row_int[n] = acc[r][c][j];
+                        else
+                            out_row_bf16[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
+                    }
                 }
             }
         }
@@ -594,10 +678,9 @@ struct Int8NNVectorPrefetchPipeline
             }
             block_sync_lds();
         }
-#pragma unroll
-        for (int r = 0; r < RM; ++r)
+        float sb[RN][4];
+        if (d.scale_mode != 0)
         {
-            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
 #pragma unroll
             for (int c = 0; c < RN; ++c)
             {
@@ -605,8 +688,33 @@ struct Int8NNVectorPrefetchPipeline
                 for (int j = 0; j < 4; ++j)
                 {
                     const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                    if (m < d.m && n < d.n)
-                        d.c[static_cast<long long>(m) * d.sc + n] = acc[r][c][j];
+                    sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+            if (m >= d.m)
+                continue;
+            const float sa = (d.scale_mode != 0) ? d.scale_a[m] : 0.0f;
+            auto* out_row_bf16 = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+            auto* out_row_int  = static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc;
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+            {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                    if (n < d.n)
+                    {
+                        if (d.scale_mode == 0)
+                            out_row_int[n] = acc[r][c][j];
+                        else
+                            out_row_bf16[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
+                    }
                 }
             }
         }
@@ -730,10 +838,9 @@ struct Int8NNDoubleLdsPipeline
                 slot ^= 1;
             }
         }
-#pragma unroll
-        for (int r = 0; r < RM; ++r)
+        float sb[RN][4];
+        if (d.scale_mode != 0)
         {
-            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
 #pragma unroll
             for (int c = 0; c < RN; ++c)
             {
@@ -741,8 +848,33 @@ struct Int8NNDoubleLdsPipeline
                 for (int j = 0; j < 4; ++j)
                 {
                     const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                    if (m < d.m && n < d.n)
-                        d.c[static_cast<long long>(m) * d.sc + n] = acc[r][c][j];
+                    sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+            if (m >= d.m)
+                continue;
+            const float sa = (d.scale_mode != 0) ? d.scale_a[m] : 0.0f;
+            auto* out_row_bf16 = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+            auto* out_row_int  = static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc;
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+            {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                    if (n < d.n)
+                    {
+                        if (d.scale_mode == 0)
+                            out_row_int[n] = acc[r][c][j];
+                        else
+                            out_row_bf16[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
+                    }
                 }
             }
         }

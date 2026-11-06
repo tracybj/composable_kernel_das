@@ -21,7 +21,8 @@ template <int BM,
           bool Pad          = false,
           int EpiTiles      = 2,
           int EpiSwizzle    = 0,
-          int LongKPolicy   = 0>
+          int LongKPolicy   = 0,
+          int ScaleOutput   = -1>
 struct Int8NNMatrixPipeline
 {
     static constexpr int Threads = WM * WN * 64, BK = 32;
@@ -38,7 +39,7 @@ struct Int8NNMatrixPipeline
     static_assert(DirectEpi || RN % EpiTiles == 0);
     static_assert(DirectEpi || EpiSwizzle || EpiTiles == 2);
     static_assert(RN % 2 == 0 && BM % (WM * 16) == 0 && BN % (WN * 16) == 0);
-    static_assert(Direct && Swizzle && !OperandAhead && !Pad);
+    static_assert(Direct && Swizzle && !OperandAhead);
     static_assert((V7Schedule && Slots == 4) || (!V7Schedule && Slots == 2));
     static_assert(!V7Schedule || (Direct && Slots == 4 && !OperandAhead && !Pad));
     static_assert(!V7Schedule || (ABytes % (Threads * 16) == 0 || 2 * ABytes == Threads * 16));
@@ -194,6 +195,123 @@ struct Int8NNMatrixPipeline
             }
         }
     }
+    template <unsigned ImmOffset, bool Slc = false>
+    CK_TILE_DEVICE static void buffer_store_short(uint16_t val, unsigned vaddr, V4 r, unsigned soffset)
+    {
+        if constexpr (Slc)
+        {
+            if constexpr (ImmOffset == 0)
+            {
+                asm volatile("buffer_store_short %0, %1, %2, %3 offen slc"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                             : "memory");
+            }
+            else
+            {
+                asm volatile("buffer_store_short %0, %1, %2, %3 offen offset:%4 slc"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset), "n"(ImmOffset)
+                             : "memory");
+            }
+        }
+        else
+        {
+            if constexpr (ImmOffset == 0)
+            {
+                asm volatile("buffer_store_short %0, %1, %2, %3 offen"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                             : "memory");
+            }
+            else
+            {
+                asm volatile("buffer_store_short %0, %1, %2, %3 offen offset:%4"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset), "n"(ImmOffset)
+                             : "memory");
+            }
+        }
+    }
+    // Scale in FP32 and round to BF16 before redistribution. The register
+    // ownership is HCU MMAC's layout; AMD MFMA distributions are not reused.
+    CK_TILE_DEVICE static void scale_before_lds_shuffle(const Int8NNDecodeArgs& d,
+                                                       V4 (&acc)[RM][RN],
+                                                       unsigned char* storage,
+                                                       int mb,
+                                                       int nb,
+                                                       int lane,
+                                                       int wave,
+                                                       int wm,
+                                                       int wn)
+    {
+        auto* epi = reinterpret_cast<uint16_t*>(storage) + wave * EpiWaveInts;
+        float scale_a[RM];
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+            scale_a[r] = m < d.m ? d.scale_a[m] : 0.0f;
+        }
+#pragma unroll
+        for (int c0 = 0; c0 < RN; c0 += 2)
+        {
+            float scale_b[2][4];
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+            {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    const int n = nb + wn * RN * 16 + (c0 + c) * 16 + lane / 16 + j * 4;
+                    scale_b[c][j] = n < d.n ? d.scale_b[n] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < RM; ++r)
+            {
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+                {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        const float f = static_cast<float>(acc[r][c0 + c][j]) *
+                                        (scale_a[r] * scale_b[c][j]);
+                        epi[(lane % 16) * EpiPitch + c * 16 + lane / 16 + j * 4] =
+                            bit_cast<uint16_t>(int8_nn_scale_bf16(f));
+                    }
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+                for (int q = 0; q < 2; ++q)
+                {
+                    const int linear = lane * 4 + q * 256;
+                    const int row = linear / 32;
+                    const int col = linear % 32;
+                    uint64_t packed;
+                    __builtin_memcpy(&packed, epi + row * EpiPitch + col, sizeof(packed));
+                    const int m = mb + wm * RM * 16 + r * 16 + row;
+                    const int n = nb + wn * RN * 16 + c0 * 16 + col;
+                    if (m < d.m && n + 3 < d.n)
+                    {
+                        auto* out = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc + n;
+                        __builtin_memcpy(out, &packed, sizeof(packed));
+                    }
+                    else if (m < d.m)
+                    {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            if (n + k < d.n)
+                                static_cast<bf16_t*>(d.c)[static_cast<long long>(m) * d.sc + n + k] =
+                                    bit_cast<bf16_t>(static_cast<uint16_t>(packed >> (k * 16)));
+                    }
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            }
+        }
+    }
+
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
     {
         __shared__ __align__(16) unsigned char storage[LdsBytes];
@@ -387,6 +505,8 @@ struct Int8NNMatrixPipeline
                 run_group4_deep(number<1>{});
             asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
 
+        if (ScaleOutput == 0 || (ScaleOutput < 0 && d.scale_mode == 0))
+        {
             const int wave_s = __builtin_amdgcn_readfirstlane(wave);
             const int wm_s   = wave_s / WN;
             const int wn_s   = wave_s % WN;
@@ -402,7 +522,7 @@ struct Int8NNMatrixPipeline
                 static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
             const unsigned cr_bytes =
                 rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
-            const auto cr = resource(d.c + static_cast<long long>(m_wave_base) * d.sc, cr_bytes);
+            const auto cr = resource(static_cast<int*>(d.c) + static_cast<long long>(m_wave_base) * d.sc, cr_bytes);
             const unsigned vaddr = static_cast<unsigned>(lane / 16) * sc_bytes +
                                    static_cast<unsigned>(nb_s + wn_s * RN * 16 + (lane % 16)) * 4u;
             static_for<0, RM, 1>{}([&](auto r_idx) {
@@ -421,6 +541,57 @@ struct Int8NNMatrixPipeline
                     }
                 });
             });
+        }
+        else
+        {
+            const int wave_s = __builtin_amdgcn_readfirstlane(wave);
+            const int wm_s   = wave_s / WN;
+            const int wn_s   = wave_s % WN;
+            const int mb_s   = __builtin_amdgcn_readfirstlane(mb);
+            const int nb_s   = __builtin_amdgcn_readfirstlane(nb);
+            const unsigned sc_bytes =
+                __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 2u);
+            const int m_wave_base    = mb_s + wm_s * RM * 16;
+            const long long rem_rows = static_cast<long long>(d.m) - m_wave_base;
+            if (rem_rows <= 0)
+                return;
+            const unsigned long long rem_bytes =
+                static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
+            const unsigned cr_bytes =
+                rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
+            const auto cr = resource(static_cast<bf16_t*>(d.c) + static_cast<long long>(m_wave_base) * d.sc, cr_bytes);
+            const unsigned vaddr = static_cast<unsigned>(lane / 16) * sc_bytes +
+                                   static_cast<unsigned>(nb_s + wn_s * RN * 16 + (lane % 16)) * 2u;
+            float sb[RN];
+            static_for<0, RN, 1>{}([&](auto c_idx) {
+                constexpr int c = decltype(c_idx)::value;
+                const int col = nb_s + wn_s * RN * 16 + c * 16 + (lane % 16);
+                sb[c] = (col < d.n) ? d.scale_b[col] : 0.0f;
+            });
+            static_for<0, RM, 1>{}([&](auto r_idx) {
+                constexpr int r = decltype(r_idx)::value;
+                static_for<0, 4, 1>{}([&](auto j_idx) {
+                    constexpr int j = decltype(j_idx)::value;
+                    const int cur_row = r * 16 + j * 4 + (lane / 16);
+                    if (cur_row < rem_rows)
+                    {
+                        const float sa = d.scale_a[m_wave_base + cur_row];
+                        const unsigned soff = __builtin_amdgcn_readfirstlane(
+                            static_cast<unsigned>(r * 16 + j * 4) * sc_bytes);
+                        static_for<0, RN, 1>{}([&](auto c_idx) {
+                            constexpr int c = decltype(c_idx)::value;
+                            const int col = nb_s + wn_s * RN * 16 + c * 16 + (lane % 16);
+                            if (col < d.n)
+                            {
+                                const uint16_t val = scale_elem_to_bf16(acc[r][c][j], sa, sb[c]);
+                                buffer_store_short<static_cast<unsigned>(c * 32), UseSlcC>(
+                                    val, vaddr, cr, soff);
+                            }
+                        });
+                    }
+                });
+            });
+        }
         }
         else
         {
@@ -837,37 +1008,96 @@ struct Int8NNMatrixPipeline
             }
             if constexpr (EpiTiles == 2 && EpiSwizzle == 0)
             {
-                // Retain the validated wave-local C shuffle and 16B global stores.
-                auto* epi = reinterpret_cast<int*>(storage) + wave * EpiWaveInts;
-#pragma unroll
-                for (int r = 0; r < RM; ++r)
+                if constexpr (ScaleOutput == 2)
                 {
-#pragma unroll
-                    for (int c0 = 0; c0 < RN; c0 += 2)
+                    scale_before_lds_shuffle(d, acc, storage, mb, nb, lane, wave, wm, wn);
+                }
+                else
+                {
+    
+                    // Retain the validated wave-local C shuffle and 16B global stores.
+                    auto* epi = reinterpret_cast<int*>(storage) + wave * EpiWaveInts;
+                    using F4 = ext_vector_t<float, 4>;
+                    F4 scale_b4[RN / 2];
+                    if (ScaleOutput == 1 || (ScaleOutput < 0 && d.scale_mode == 1))
                     {
 #pragma unroll
-                        for (int c = 0; c < 2; ++c)
+                        for (int c0 = 0; c0 < RN; c0 += 2)
+                        {
+                            const int col = (lane * 4) % 32;
+                            const int n = nb + wn * RN * 16 + c0 * 16 + col;
+                            scale_b4[c0 / 2] = SlicedScaleTilePolicy<4>::load_scale_b_vector(d.scale_b, n, d.n);
+                        }
+                    }
+#pragma unroll
+                    for (int r = 0; r < RM; ++r)
+                    {
+                        float scale_a2[2];
+                        if (ScaleOutput == 1 || (ScaleOutput < 0 && d.scale_mode == 1))
                         {
 #pragma unroll
-                            for (int j = 0; j < 4; ++j)
-                                epi[(lane % 16) * EpiPitch + c * 16 + lane / 16 + j * 4] =
-                                    acc[r][c0 + c][j];
+                            for (int q = 0; q < 2; ++q)
+                            {
+                                const int row = (lane * 4 + q * 256) / 32;
+                                const int m = mb + wm * RM * 16 + r * 16 + row;
+                                scale_a2[q] = m < d.m ? d.scale_a[m] : 0.0f;
+                            }
                         }
-                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #pragma unroll
-                        for (int q = 0; q < 2; ++q)
+                        for (int c0 = 0; c0 < RN; c0 += 2)
                         {
-                            const int linear = lane * 4 + q * 256, row = linear / 32,
-                                      col = linear % 32;
-                            V4 v;
-                            __builtin_memcpy(&v, epi + row * EpiPitch + col, sizeof(v));
-                            const int m = mb + wm * RM * 16 + r * 16 + row,
-                                      n = nb + wn * RN * 16 + c0 * 16 + col;
-                            if (m < d.m && (!Pad || n + 3 < d.n))
-                                __builtin_memcpy(
-                                    d.c + static_cast<long long>(m) * d.sc + n, &v, sizeof(v));
+#pragma unroll
+                            for (int c = 0; c < 2; ++c)
+                            {
+#pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    epi[(lane % 16) * EpiPitch + c * 16 + lane / 16 + j * 4] =
+                                        acc[r][c0 + c][j];
+                            }
+                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+                            for (int q = 0; q < 2; ++q)
+                            {
+                                const int linear = lane * 4 + q * 256, row = linear / 32,
+                                          col = linear % 32;
+                                V4 v;
+                                __builtin_memcpy(&v, epi + row * EpiPitch + col, sizeof(v));
+                                const int m = mb + wm * RM * 16 + r * 16 + row,
+                                          n = nb + wn * RN * 16 + c0 * 16 + col;
+                                if (ScaleOutput == 0 || (ScaleOutput < 0 && d.scale_mode == 0))
+                                {
+                                    if (m < d.m && (!Pad || n + 3 < d.n))
+                                        __builtin_memcpy(
+                                            static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc + n, &v, sizeof(v));
+                                }
+                                else
+                                {
+                                    if (m < d.m)
+                                    {
+                                        const float sa = scale_a2[q];
+                                        auto* out_row = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+                                        if (!Pad || n + 3 < d.n)
+                                        {
+                                            const uint64_t p64 = scale_vec4_to_bf16x4_packed(v, sa, scale_b4[c0 / 2]);
+                                            __builtin_memcpy(out_row + n, &p64, sizeof(p64));
+                                        }
+                                        else
+                                        {
+#pragma unroll
+                                            for (int k = 0; k < 4; ++k)
+                                            {
+                                                if (n + k < d.n)
+                                                {
+                                                    out_row[n + k] = bit_cast<bf16_t>(
+                                                        scale_elem_to_bf16(v[k], sa, scale_b4[c0 / 2][k]));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                         }
-                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                     }
                 }
             }
@@ -903,9 +1133,39 @@ struct Int8NNMatrixPipeline
                                              sizeof(v));
                             const int m = mb + wm * RM * 16 + r * 16 + row,
                                       n = nb + wn * RN * 16 + c0 * 16 + col;
-                            if (m < d.m && (!Pad || n + 3 < d.n))
-                                __builtin_memcpy(
-                                    d.c + static_cast<long long>(m) * d.sc + n, &v, sizeof(v));
+                            if (ScaleOutput == 0 || (ScaleOutput < 0 && d.scale_mode == 0))
+                            {
+                                if (m < d.m && (!Pad || n + 3 < d.n))
+                                    __builtin_memcpy(
+                                        static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc + n, &v, sizeof(v));
+                            }
+                            else
+                            {
+                                if (m < d.m)
+                                {
+                                    const float sa = d.scale_a[m];
+                                    auto* out_row = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+                                    if (!Pad || n + 3 < d.n)
+                                    {
+                                        using F4 = ext_vector_t<float, 4>;
+                                        const F4 sb4 = SlicedScaleTilePolicy<4>::load_scale_b_vector(d.scale_b, n, d.n);
+                                        const uint64_t p64 = scale_vec4_to_bf16x4_packed(v, sa, sb4);
+                                        __builtin_memcpy(out_row + n, &p64, sizeof(p64));
+                                    }
+                                    else
+                                    {
+#pragma unroll
+                                        for (int k = 0; k < 4; ++k)
+                                        {
+                                            if (n + k < d.n)
+                                            {
+                                                const float sb = d.scale_b[n + k];
+                                                out_row[n + k] = bit_cast<bf16_t>(scale_elem_to_bf16(v[k], sa, sb));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                     }
@@ -977,7 +1237,26 @@ struct Int8NNDecodeMatrix64Pipeline
                          : "memory");
         }
     }
+    template <unsigned ImmOffset>
+    CK_TILE_DEVICE static void buffer_store_short(uint16_t val, unsigned vaddr, V4 r, unsigned soffset)
+    {
+        if constexpr (ImmOffset == 0)
+        {
+            asm volatile("buffer_store_short %0, %1, %2, %3 offen"
+                         :
+                         : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                         : "memory");
+        }
+        else
+        {
+            asm volatile("buffer_store_short %0, %1, %2, %3 offen offset:%4"
+                         :
+                         : "v"(val), "v"(vaddr), "s"(r), "s"(soffset), "n"(ImmOffset)
+                         : "memory");
+        }
+    }
 
+    template <int StoreColumns = 0>
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
     {
         __shared__ __align__(16) unsigned char storage[LdsBytes];
@@ -1166,56 +1445,214 @@ struct Int8NNDecodeMatrix64Pipeline
             run_group4(number<1>{});
         asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
 
-        const int wave_s         = __builtin_amdgcn_readfirstlane(wave);
-        const int wm_s           = wave_s / WN;
-        const int wn_s           = wave_s % WN;
-        const int mb_s           = __builtin_amdgcn_readfirstlane(mb);
-        const int nb_s           = __builtin_amdgcn_readfirstlane(nb);
-        const unsigned sc_bytes  = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 4u);
-        const int m_wave_base    = mb_s + wm_s * RM * 16;
-        const long long rem_rows = static_cast<long long>(d.m) - m_wave_base;
-        if (rem_rows <= 0)
-            return;
-        const unsigned long long rem_bytes =
-            static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
-        const unsigned cr_bytes =
-            rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
-        const auto cr        = resource(d.c + static_cast<long long>(m_wave_base) * d.sc, cr_bytes);
-        const unsigned vaddr = static_cast<unsigned>(lane / 16) * sc_bytes +
-                               static_cast<unsigned>(nb_s + wn_s * RN * 16 + (lane % 16)) * 4u;
-        static_for<0, RM, 1>{}([&](auto r_idx) {
-            constexpr int r = decltype(r_idx)::value;
-            static_for<0, 4, 1>{}([&](auto j_idx) {
-                constexpr int j = decltype(j_idx)::value;
-                if (r * 16 + j * 4 < rem_rows)
-                {
-                    const unsigned soff = __builtin_amdgcn_readfirstlane(
-                        static_cast<unsigned>(r * 16 + j * 4) * sc_bytes);
-                    static_for<0, RN, 1>{}([&](auto c_idx) {
-                        constexpr int c = decltype(c_idx)::value;
-                        buffer_store_int32<static_cast<unsigned>(c * 64)>(
-                            acc[r][c][j], vaddr, cr, soff);
-                    });
-                }
+        if constexpr (StoreColumns == 4)
+            if (d.scale_mode == 1)
+                asm volatile("s_barrier" ::: "memory");
+
+        if (d.scale_mode == 0)
+        {
+            const int wave_s         = __builtin_amdgcn_readfirstlane(wave);
+            const int wm_s           = wave_s / WN;
+            const int wn_s           = wave_s % WN;
+            const int mb_s           = __builtin_amdgcn_readfirstlane(mb);
+            const int nb_s           = __builtin_amdgcn_readfirstlane(nb);
+            const unsigned sc_bytes  = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 4u);
+            const int m_wave_base    = mb_s + wm_s * RM * 16;
+            const long long rem_rows = static_cast<long long>(d.m) - m_wave_base;
+            if (rem_rows <= 0)
+                return;
+            const unsigned long long rem_bytes =
+                static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
+            const unsigned cr_bytes =
+                rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
+            const auto cr        = resource(static_cast<int*>(d.c) + static_cast<long long>(m_wave_base) * d.sc, cr_bytes);
+            const unsigned vaddr = static_cast<unsigned>(lane / 16) * sc_bytes +
+                                   static_cast<unsigned>(nb_s + wn_s * RN * 16 + (lane % 16)) * 4u;
+            static_for<0, RM, 1>{}([&](auto r_idx) {
+                constexpr int r = decltype(r_idx)::value;
+                static_for<0, 4, 1>{}([&](auto j_idx) {
+                    constexpr int j = decltype(j_idx)::value;
+                    if (r * 16 + j * 4 < rem_rows)
+                    {
+                        const unsigned soff = __builtin_amdgcn_readfirstlane(
+                            static_cast<unsigned>(r * 16 + j * 4) * sc_bytes);
+                        static_for<0, RN, 1>{}([&](auto c_idx) {
+                            constexpr int c = decltype(c_idx)::value;
+                            buffer_store_int32<static_cast<unsigned>(c * 64)>(
+                                acc[r][c][j], vaddr, cr, soff);
+                        });
+                    }
+                });
             });
-        });
+        }
+        else
+        {
+            const int wave_s         = __builtin_amdgcn_readfirstlane(wave);
+            const int wm_s           = wave_s / WN;
+            const int wn_s           = wave_s % WN;
+            const int mb_s           = __builtin_amdgcn_readfirstlane(mb);
+            const int nb_s           = __builtin_amdgcn_readfirstlane(nb);
+            const unsigned sc_bytes  = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 2u);
+            const int m_wave_base    = mb_s + wm_s * RM * 16;
+            const long long rem_rows = static_cast<long long>(d.m) - m_wave_base;
+            if (rem_rows <= 0)
+                return;
+            const unsigned long long rem_bytes =
+                static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
+            const unsigned cr_bytes =
+                rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
+            const auto cr        = resource(static_cast<bf16_t*>(d.c) + static_cast<long long>(m_wave_base) * d.sc, cr_bytes);
+            const unsigned vaddr = static_cast<unsigned>(lane / 16) * sc_bytes +
+                                   static_cast<unsigned>(nb_s + wn_s * RN * 16 + (lane % 16)) * 2u;
+            if constexpr (StoreColumns == 1)
+            {
+                // In this pipeline N is a multiple of BN. Only the row tail is predicated.
+                float column_scale[RN];
+                static_for<0, RN, 1>{}([&](auto c) {
+                    column_scale[c] = d.scale_b[nb_s + wn_s * RN * 16 + c * 16 + lane % 16];
+                });
+
+                static_for<0, RM * 4, 1>{}([&](auto row_fragment) {
+                    constexpr int r = decltype(row_fragment)::value / 4;
+                    constexpr int j = decltype(row_fragment)::value % 4;
+                    constexpr int RowOffset = r * 16 + j * 4;
+                    const int row = RowOffset + lane / 16;
+                    if (row < rem_rows)
+                    {
+                        const float row_scale = d.scale_a[m_wave_base + row];
+                        const unsigned soff = RowOffset * sc_bytes;
+                        static_for<0, RN, 1>{}([&](auto c) {
+                            const float value = static_cast<float>(acc[r][c][j]) *
+                                                (row_scale * column_scale[c]);
+                            buffer_store_short<decltype(c)::value * 32>(
+                                bit_cast<uint16_t>(int8_nn_scale_bf16(value)), vaddr, cr, soff);
+                        });
+                    }
+                });
+            }
+            else if constexpr (StoreColumns == 4)
+            {
+                // All operand reads finish before the first wave reuses the LDS allocation.
+                auto* tile = reinterpret_cast<uint16_t*>(storage) + wave * 256;
+                const int output_row = lane / 4;
+                const int output_col = (lane % 4) * 4;
+                float column_scale[RN];
+                static_for<0, RN, 1>{}([&](auto c) {
+                    column_scale[c] = d.scale_b[nb_s + wn_s * RN * 16 + c * 16 + lane % 16];
+                });
+                float row_scale[RM * 4];
+                static_for<0, RM * 4, 1>{}([&](auto q) {
+                    constexpr int FragmentRow = (decltype(q)::value / 4) * 16 +
+                                                (decltype(q)::value % 4) * 4;
+                    const int row = FragmentRow + lane / 16;
+                    row_scale[q] = row < rem_rows ? d.scale_a[m_wave_base + row] : 0.0f;
+                });
+
+                static_for<0, RM * RN, 1>{}([&](auto tile_index) {
+                    constexpr int r = decltype(tile_index)::value / RN;
+                    constexpr int c = decltype(tile_index)::value % RN;
+                    static_for<0, 4, 1>{}([&](auto j) {
+                        const int row = lane / 16 + j * 4;
+                        const float value = static_cast<float>(acc[r][c][decltype(j)::value]) *
+                                            (row_scale[r * 4 + j] * column_scale[c]);
+                        tile[row * 16 + lane % 16] =
+                            bit_cast<uint16_t>(int8_nn_scale_bf16(value));
+                    });
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+                    uint64_t packed;
+                    __builtin_memcpy(&packed, tile + lane * 4, sizeof(packed));
+                    const int row = r * 16 + output_row;
+                    if (row < rem_rows)
+                    {
+                        const int n = nb_s + wn_s * RN * 16 + c * 16 + output_col;
+                        const unsigned offset = static_cast<unsigned>(row) * sc_bytes +
+                                                static_cast<unsigned>(n) * 2;
+                        const V4 store_resource = cr;
+                        asm volatile("buffer_store_dwordx2 %0, %1, %2, 0 offen"
+                                     :
+                                     : "v"(packed), "v"(offset), "s"(store_resource)
+                                     : "memory");
+                    }
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                });
+            }
+            else
+            {
+                float sb[RN];
+                static_for<0, RN, 1>{}([&](auto c_idx) {
+                    constexpr int c = decltype(c_idx)::value;
+                    const int col = nb_s + wn_s * RN * 16 + c * 16 + (lane % 16);
+                    sb[c] = (col < d.n) ? d.scale_b[col] : 0.0f;
+                });
+                static_for<0, RM, 1>{}([&](auto r_idx) {
+                    constexpr int r = decltype(r_idx)::value;
+                    static_for<0, 4, 1>{}([&](auto j_idx) {
+                        constexpr int j = decltype(j_idx)::value;
+                        const int cur_row = r * 16 + j * 4 + (lane / 16);
+                        if (cur_row < rem_rows)
+                        {
+                            const float sa = d.scale_a[m_wave_base + cur_row];
+                            const unsigned soff = __builtin_amdgcn_readfirstlane(
+                                static_cast<unsigned>(r * 16 + j * 4) * sc_bytes);
+                            static_for<0, RN, 1>{}([&](auto c_idx) {
+                                constexpr int c = decltype(c_idx)::value;
+                                const int col = nb_s + wn_s * RN * 16 + c * 16 + (lane % 16);
+                                uint16_t val = 0;
+                                if (col < d.n)
+                                {
+                                    const float f = static_cast<float>(acc[r][c][j]) * (sa * sb[c]);
+                                    val = bit_cast<uint16_t>(int8_nn_scale_bf16(f));
+                                }
+                                const uint16_t other = __shfl_down(val, 1, 64);
+                                if ((lane & 1) == 0 && col < d.n)
+                                {
+                                    if (col + 1 < d.n)
+                                    {
+                                        const uint32_t packed =
+                                            (static_cast<uint32_t>(other) << 16) | static_cast<uint32_t>(val);
+                                        buffer_store_int32<static_cast<unsigned>(c * 32)>(
+                                            static_cast<int>(packed), vaddr, cr, soff);
+                                    }
+                                    else
+                                    {
+                                        buffer_store_short<static_cast<unsigned>(c * 32)>(
+                                            val, vaddr, cr, soff);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+            }
+        }
+    }
+};
+
+// Separate entry type keeps the original DecodeMatrix64 kernel symbol intact.
+template <int BM, int BN, int WM, int WN, int Band, int StoreColumns>
+struct Int8NNDecodeRowColTilePipeline : Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band>
+{
+    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
+    {
+        Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band>::template operator()<StoreColumns>(args);
     }
 };
 
 // Single-Kernel Zero-Barrier Wave-Private Direct-to-LDS B + Direct-VGPR A + Intra-WG LSU
-template <int BM, int BN, int WN, int LSU, int Band = 1>
+template <int BM, int BN, int WN, int LSU, int Band = 1, bool SlcB = false>
 struct Int8NNWavePrivateLsuPipeline
 {
     static constexpr int Waves         = WN * LSU;
     static constexpr int Threads       = Waves * 64;
     static constexpr int RM            = BM / 16;
     static constexpr int RN            = BN / (WN * 16);
-    static constexpr int WaveSlotBytes = 2048;
+    static constexpr int WaveSlotBytes = (RN == 4) ? 2048 : 1024;
     static constexpr int MainLdsBytes  = Waves * 4 * WaveSlotBytes;
     static constexpr int RedLdsBytes   = (LSU > 1) ? (LSU * BM * BN * 4) : 0;
     static constexpr int LdsBytes      = MainLdsBytes > RedLdsBytes ? MainLdsBytes : RedLdsBytes;
-    static constexpr int LoadsPerIter  = 2 + RM;
-    static_assert((BM == 16 || BM == 32) && RN == 4 &&
+    static constexpr int LoadsPerIter  = (RN == 4 ? 2 : 1) + RM;
+    static_assert((BM == 16 || BM == 32) && (RN == 2 || RN == 4) &&
                   (LSU == 1 || LSU == 2 || LSU == 4 || LSU == 8));
     static_assert(LdsBytes <= 65536);
     using V2 = ext_vector_t<int, 2>;
@@ -1229,13 +1666,24 @@ struct Int8NNWavePrivateLsuPipeline
                   static_cast<int>(bytes),
                   0x00020000};
     }
+    template <bool Slc = false>
     CK_TILE_DEVICE static void
     direct_load_scalar(V4 r, unsigned vaddr, unsigned soffset, unsigned base)
     {
-        asm volatile("s_mov_b32 m0, %3\n\tbuffer_load_dwordx4 %0, %1, %2 offen lds"
-                     :
-                     : "v"(vaddr), "s"(r), "s"(soffset), "s"(base)
-                     : "memory");
+        if constexpr (Slc)
+        {
+            asm volatile("s_mov_b32 m0, %3\n\tbuffer_load_dwordx4 %0, %1, %2 offen slc lds"
+                         :
+                         : "v"(vaddr), "s"(r), "s"(soffset), "s"(base)
+                         : "memory");
+        }
+        else
+        {
+            asm volatile("s_mov_b32 m0, %3\n\tbuffer_load_dwordx4 %0, %1, %2 offen lds"
+                         :
+                         : "v"(vaddr), "s"(r), "s"(soffset), "s"(base)
+                         : "memory");
+        }
     }
     CK_TILE_DEVICE static void load_a_vgpr(V2& dst, V4 r, unsigned vaddr, unsigned soffset)
     {
@@ -1262,8 +1710,85 @@ struct Int8NNWavePrivateLsuPipeline
                          : "memory");
         }
     }
+    CK_TILE_DEVICE static void buffer_store_dwordx4(V4 val, unsigned vaddr, V4 r, unsigned soffset)
+    {
+        asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen"
+                     :
+                     : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                     : "memory");
+    }
+    template <unsigned ImmOffset = 0>
+    CK_TILE_DEVICE static void buffer_store_short(uint16_t val, unsigned vaddr, V4 r, unsigned soffset)
+    {
+        if constexpr (ImmOffset == 0)
+        {
+            asm volatile("buffer_store_short %0, %1, %2, %3 offen"
+                         :
+                         : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                         : "memory");
+        }
+        else
+        {
+            asm volatile("buffer_store_short %0, %1, %2, %3 offen offset:%4"
+                         :
+                         : "v"(val), "v"(vaddr), "s"(r), "s"(soffset), "n"(ImmOffset)
+                         : "memory");
+        }
+    }
+
+    template <int S, int RN_Val>
+
+    CK_TILE_DEVICE static void
+    do_issue_lds_read(V4& q0, V4& q1, unsigned addr0, unsigned addr1)
+    {
+        constexpr unsigned SOff = static_cast<unsigned>(S * WaveSlotBytes);
+        asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
+                     : "=v"(q0)
+                     : "v"(addr0), "n"(SOff)
+                     : "memory");
+        if constexpr (RN_Val > 2)
+        {
+            asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
+                         : "=v"(q1)
+                         : "v"(addr1), "n"(SOff)
+                         : "memory");
+        }
+    }
+
+    template <int RN_Val, int RM_Val>
+    CK_TILE_DEVICE static void do_compute_slot(V4 (&acc)[RM_Val][RN_Val],
+                                               const V2 (&a_pipe_slot)[RM_Val],
+                                               const V4& q0,
+                                               const V4& q1)
+    {
+        if constexpr (RN_Val == 4)
+        {
+            V2 bv[4] = {V2{q0[0], q0[1]}, V2{q0[2], q0[3]}, V2{q1[0], q1[1]}, V2{q1[2], q1[3]}};
+#pragma unroll
+            for (int r = 0; r < RM_Val; ++r)
+            {
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(
+                        acc[r][c], a_pipe_slot[r], bv[c]);
+            }
+        }
+        else
+        {
+            V2 bv[2] = {V2{q0[0], q0[1]}, V2{q0[2], q0[3]}};
+#pragma unroll
+            for (int r = 0; r < RM_Val; ++r)
+            {
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(
+                        acc[r][c], a_pipe_slot[r], bv[c]);
+            }
+        }
+    }
 
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
+
     {
         __shared__ __align__(16) unsigned char storage[LdsBytes];
         const auto d  = args[blockIdx.z];
@@ -1283,7 +1808,7 @@ struct Int8NNWavePrivateLsuPipeline
         }
         const int mb      = __builtin_amdgcn_readfirstlane(mi * BM);
         const int nb      = __builtin_amdgcn_readfirstlane(ni * BN);
-        const int nb_wave = __builtin_amdgcn_readfirstlane(nb + wn * 64);
+        const int nb_wave = __builtin_amdgcn_readfirstlane(nb + wn * (RN * 16));
 
         const auto ar = resource(d.a, static_cast<unsigned>(static_cast<long long>(d.m) * d.sa));
         const auto br = resource(d.b, static_cast<unsigned>(static_cast<long long>(d.k) * d.sb));
@@ -1300,28 +1825,48 @@ struct Int8NNWavePrivateLsuPipeline
                                      : 0x80000000u;
         }
 
-        const int bk0           = lane / 4;
-        const int bn0           = ((lane % 4) * 16) ^ ((bk0 & 3) * 16);
-        const bool b_col_valid  = (nb_wave + bn0 < d.n);
-        const unsigned b_vaddr0 = b_col_valid
-                                      ? (static_cast<unsigned>(bk0) * static_cast<unsigned>(d.sb) +
-                                         static_cast<unsigned>(nb_wave + bn0))
-                                      : 0x80000000u;
-        const unsigned b_vaddr1 =
-            b_col_valid ? (static_cast<unsigned>(bk0 + 16) * static_cast<unsigned>(d.sb) +
-                           static_cast<unsigned>(nb_wave + bn0))
-                        : 0x80000000u;
+        unsigned b_vaddr0;
+        unsigned b_vaddr1 = 0x80000000u;
+        unsigned b_read_addr0;
+        unsigned b_read_addr1 = 0;
 
         const unsigned base_lds      = static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage));
-        const unsigned wave_lds_base = __builtin_amdgcn_readfirstlane(base_lds + wave_s * 8192);
+        const unsigned wave_lds_base = __builtin_amdgcn_readfirstlane(base_lds + wave_s * (4 * WaveSlotBytes));
         const unsigned b_step32 = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sb) * 32u);
 
-        const unsigned b_read_addr0 = static_cast<unsigned>(
-            reinterpret_cast<uintptr_t>(storage + wave_s * 8192 + (lane / 2) * 64 +
-                                        (((lane % 2) * 16) ^ (((lane / 2) & 3) * 16))));
-        const unsigned b_read_addr1 = static_cast<unsigned>(
-            reinterpret_cast<uintptr_t>(storage + wave_s * 8192 + (lane / 2) * 64 +
-                                        ((32 + (lane % 2) * 16) ^ (((lane / 2) & 3) * 16))));
+        if constexpr (RN == 4)
+        {
+            const int bk0          = lane / 4;
+            const int bn0          = ((lane % 4) * 16) ^ ((bk0 & 3) * 16);
+            const bool b_col_valid = (nb_wave + bn0 < d.n);
+            b_vaddr0 = b_col_valid ? (static_cast<unsigned>(bk0) * static_cast<unsigned>(d.sb) +
+                                      static_cast<unsigned>(nb_wave + bn0))
+                                   : 0x80000000u;
+            b_vaddr1 = b_col_valid
+                           ? (static_cast<unsigned>(bk0 + 16) * static_cast<unsigned>(d.sb) +
+                              static_cast<unsigned>(nb_wave + bn0))
+                           : 0x80000000u;
+
+            b_read_addr0 = static_cast<unsigned>(
+                reinterpret_cast<uintptr_t>(storage + wave_s * (4 * WaveSlotBytes) + (lane / 2) * 64 +
+                                            (((lane % 2) * 16) ^ (((lane / 2) & 3) * 16))));
+            b_read_addr1 = static_cast<unsigned>(
+                reinterpret_cast<uintptr_t>(storage + wave_s * (4 * WaveSlotBytes) + (lane / 2) * 64 +
+                                            ((32 + (lane % 2) * 16) ^ (((lane / 2) & 3) * 16))));
+        }
+        else // RN == 2
+        {
+            const int bk0          = lane / 2;
+            const int bn0          = ((lane % 2) * 16) ^ ((bk0 & 1) * 16);
+            const bool b_col_valid = (nb_wave + bn0 < d.n);
+            b_vaddr0 = b_col_valid ? (static_cast<unsigned>(bk0) * static_cast<unsigned>(d.sb) +
+                                      static_cast<unsigned>(nb_wave + bn0))
+                                   : 0x80000000u;
+
+            b_read_addr0 = static_cast<unsigned>(
+                reinterpret_cast<uintptr_t>(storage + wave_s * (4 * WaveSlotBytes) + (lane / 2) * 32 +
+                                            (((lane % 2) * 16) ^ (((lane / 2) & 1) * 16))));
+        }
 
         const int total_stages = (d.k + 31) / 32;
         const int my_iters     = (lk < total_stages) ? ((total_stages - 1 - lk) / LSU + 1) : 0;
@@ -1333,9 +1878,10 @@ struct Int8NNWavePrivateLsuPipeline
             const unsigned a_soff = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(st * 32));
             const unsigned b_soff =
                 __builtin_amdgcn_readfirstlane(static_cast<unsigned>(st) * b_step32);
-            const unsigned s_lds = wave_lds_base + static_cast<unsigned>(slot * 2048);
-            direct_load_scalar(br, b_vaddr0, b_soff, s_lds);
-            direct_load_scalar(br, b_vaddr1, b_soff, s_lds + 1024u);
+            const unsigned s_lds = wave_lds_base + static_cast<unsigned>(slot * WaveSlotBytes);
+            direct_load_scalar<SlcB>(br, b_vaddr0, b_soff, s_lds);
+            if constexpr (RN > 2)
+                direct_load_scalar<SlcB>(br, b_vaddr1, b_soff, s_lds + 1024u);
             if (!check_k_tail || st * 32 + 32 <= d.k)
             {
 #pragma unroll
@@ -1353,28 +1899,12 @@ struct Int8NNWavePrivateLsuPipeline
             }
         };
 
+        V4 q0, q1;
         auto consume_slot = [&](auto slot_c) {
-            constexpr int S         = decltype(slot_c)::value;
-            constexpr unsigned SOff = static_cast<unsigned>(S * 2048);
-            V4 q0, q1;
-            asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
-                         : "=v"(q0)
-                         : "v"(b_read_addr0), "n"(SOff)
-                         : "memory");
-            asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
-                         : "=v"(q1)
-                         : "v"(b_read_addr1), "n"(SOff)
-                         : "memory");
+            constexpr int S = decltype(slot_c)::value;
+            do_issue_lds_read<S, RN>(q0, q1, b_read_addr0, b_read_addr1);
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-            V2 bv[4] = {V2{q0[0], q0[1]}, V2{q0[2], q0[3]}, V2{q1[0], q1[1]}, V2{q1[2], q1[3]}};
-#pragma unroll
-            for (int r = 0; r < RM; ++r)
-            {
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(
-                        acc[r][c], a_pipe[S][r], bv[c]);
-            }
+            do_compute_slot<RN, RM>(acc, a_pipe[S], q0, q1);
         };
 
         if (my_iters >= 4)
@@ -1432,39 +1962,93 @@ struct Int8NNWavePrivateLsuPipeline
             }
         }
 
+
+
         if constexpr (LSU == 1)
         {
-            const unsigned sc_bytes =
-                __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 4u);
-            const long long rem_rows = static_cast<long long>(d.m) - mb;
-            if (rem_rows <= 0)
-                return;
-            const unsigned long long rem_bytes =
-                static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
-            const unsigned cr_bytes =
-                rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
-            const auto cr        = resource(d.c + static_cast<long long>(mb) * d.sc, cr_bytes);
-            const unsigned vaddr = static_cast<unsigned>(lane / 16) * sc_bytes +
-                                   static_cast<unsigned>(nb_wave + (lane % 16)) * 4u;
-            static_for<0, RM, 1>{}([&](auto r_idx) {
-                constexpr int r = decltype(r_idx)::value;
-                static_for<0, 4, 1>{}([&](auto j_idx) {
-                    constexpr int j = decltype(j_idx)::value;
-                    if (r * 16 + j * 4 < rem_rows)
-                    {
-                        const unsigned soff = __builtin_amdgcn_readfirstlane(
-                            static_cast<unsigned>(r * 16 + j * 4) * sc_bytes);
-                        static_for<0, RN, 1>{}([&](auto c_idx) {
-                            constexpr int c = decltype(c_idx)::value;
-                            if (nb_wave + c * 16 < d.n)
-                            {
-                                buffer_store_int32<static_cast<unsigned>(c * 64)>(
-                                    acc[r][c][j], vaddr, cr, soff);
-                            }
-                        });
-                    }
+            if (d.scale_mode == 0)
+            {
+                const unsigned sc_bytes =
+                    __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 4u);
+                const long long rem_rows = static_cast<long long>(d.m) - mb;
+                if (rem_rows <= 0)
+                    return;
+                const unsigned long long rem_bytes =
+                    static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
+                const unsigned cr_bytes =
+                    rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
+                const auto cr        = resource(static_cast<int*>(d.c) + static_cast<long long>(mb) * d.sc, cr_bytes);
+                const unsigned vaddr = static_cast<unsigned>(lane / 16) * sc_bytes +
+                                       static_cast<unsigned>(nb_wave + (lane % 16)) * 4u;
+                static_for<0, RM, 1>{}([&](auto r_idx) {
+                    constexpr int r = decltype(r_idx)::value;
+                    static_for<0, 4, 1>{}([&](auto j_idx) {
+                        constexpr int j = decltype(j_idx)::value;
+                        if (r * 16 + j * 4 < rem_rows)
+                        {
+                            const unsigned soff = __builtin_amdgcn_readfirstlane(
+                                static_cast<unsigned>(r * 16 + j * 4) * sc_bytes);
+                            static_for<0, RN, 1>{}([&](auto c_idx) {
+                                constexpr int c = decltype(c_idx)::value;
+                                if (nb_wave + c * 16 < d.n)
+                                {
+                                    buffer_store_int32<static_cast<unsigned>(c * 64)>(
+                                        acc[r][c][j], vaddr, cr, soff);
+                                }
+                            });
+                        }
+                    });
                 });
-            });
+            }
+            else
+            {
+                const unsigned sc_bytes =
+                    __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 2u);
+                const long long rem_rows = static_cast<long long>(d.m) - mb;
+                if (rem_rows <= 0)
+                    return;
+                const unsigned long long rem_bytes =
+                    static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
+                const unsigned cr_bytes =
+                    rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
+                const auto cr        = resource(static_cast<bf16_t*>(d.c) + static_cast<long long>(mb) * d.sc, cr_bytes);
+                const unsigned vaddr = static_cast<unsigned>(lane / 16) * sc_bytes +
+                                       static_cast<unsigned>(nb_wave + (lane % 16)) * 2u;
+                float sb[RN];
+                static_for<0, RN, 1>{}([&](auto c_idx) {
+                    constexpr int c = decltype(c_idx)::value;
+                    const int col = nb_wave + c * 16 + (lane % 16);
+                    sb[c] = (col < d.n) ? d.scale_b[col] : 0.0f;
+                });
+                static_for<0, RM, 1>{}([&](auto r_idx) {
+                    constexpr int r = decltype(r_idx)::value;
+                    static_for<0, 4, 1>{}([&](auto j_idx) {
+                        constexpr int j = decltype(j_idx)::value;
+                        const int cur_row = r * 16 + j * 4 + (lane / 16);
+                        if (cur_row < rem_rows)
+                        {
+                            const float sa = d.scale_a[mb + cur_row];
+                            const unsigned soff = __builtin_amdgcn_readfirstlane(
+                                static_cast<unsigned>(r * 16 + j * 4) * sc_bytes);
+                            static_for<0, RN, 1>{}([&](auto c_idx) {
+                                constexpr int c = decltype(c_idx)::value;
+                                const int col = nb_wave + c * 16 + (lane % 16);
+                                uint16_t val = 0;
+                                if (col < d.n)
+                                {
+                                    const float f = static_cast<float>(acc[r][c][j]) * (sa * sb[c]);
+                                    val = bit_cast<uint16_t>(int8_nn_scale_bf16(f));
+                                }
+                                    // Each lane already owns one adjacent BF16 column.
+                                // Avoid a cross-lane exchange and half-wave store mask.
+                                if (col < d.n)
+                                    buffer_store_short<static_cast<unsigned>(c * 32)>(
+                                        val, vaddr, cr, soff);
+                            });
+                        }
+                    });
+                });
+            }
         }
         else
         {
@@ -1491,20 +2075,123 @@ struct Int8NNWavePrivateLsuPipeline
                 }
             }
             asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-            const int valid_rows  = (d.m - mb) < BM ? (d.m - mb) : BM;
-            const int total_elems = valid_rows > 0 ? valid_rows * BN : 0;
-            for (int idx = tid; idx < total_elems; idx += Threads)
+            const long long rem_rows = static_cast<long long>(d.m) - mb;
+            if (rem_rows <= 0)
+                return;
+            const int valid_rows  = rem_rows < BM ? static_cast<int>(rem_rows) : BM;
+            constexpr int ColsPerThread = 4;
+            constexpr int ThreadsPerRow = BN / ColsPerThread;
+            constexpr int RowsPerPass   = Threads / ThreadsPerRow;
+            constexpr int TotalPasses   = (BM + RowsPerPass - 1) / RowsPerPass;
+
+            const int col_local = (tid % ThreadsPerRow) * ColsPerThread;
+            const int row_base  = (tid / ThreadsPerRow);
+
+            if (d.scale_mode == 0)
             {
-                const int col_local = idx % BN;
-                if (nb + col_local < d.n)
-                {
-                    const int row_local = idx / BN;
-                    int sum             = red_lds[idx];
+                const unsigned sc_bytes =
+                    __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 4u);
+                const unsigned long long rem_bytes =
+                    static_cast<unsigned long long>(rem_rows) * static_cast<unsigned>(sc_bytes);
+                const unsigned cr_bytes =
+                    rem_bytes > 0xffffffffull ? 0xffffffffu : static_cast<unsigned>(rem_bytes);
+                const auto cr         = resource(static_cast<int*>(d.c) + static_cast<long long>(mb) * d.sc, cr_bytes);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wundefined-reinterpret-cast"
 #pragma unroll
-                    for (int s = 1; s < LSU; ++s)
-                        sum += red_lds[s * (BM * BN) + idx];
-                    d.c[static_cast<long long>(mb + row_local) * d.sc + nb + col_local] = sum;
+                for (int p = 0; p < TotalPasses; ++p)
+                {
+                    const int row_local = p * RowsPerPass + row_base;
+                    if (row_local < valid_rows)
+                    {
+                        const int idx = row_local * BN + col_local;
+                        V4 sum        = *reinterpret_cast<const V4*>(&red_lds[idx]);
+#pragma unroll
+                        for (int s = 1; s < LSU; ++s)
+                        {
+                            const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * BN) + idx]);
+                            sum[0] += term[0];
+                            sum[1] += term[1];
+                            sum[2] += term[2];
+                            sum[3] += term[3];
+                        }
+                        const unsigned vaddr = static_cast<unsigned>(row_local) * sc_bytes +
+                                               static_cast<unsigned>(nb + col_local) * 4u;
+                        if (nb + col_local + 4 <= d.n)
+                        {
+                            buffer_store_dwordx4(sum, vaddr, cr, 0);
+                        }
+                        else
+                        {
+#pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                if (nb + col_local + c < d.n)
+                                    buffer_store_int32<0>(
+                                        sum[c], vaddr + static_cast<unsigned>(c * 4), cr, 0);
+                            }
+                        }
+                    }
                 }
+#pragma clang diagnostic pop
+            }
+            else
+            {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wundefined-reinterpret-cast"
+#pragma unroll
+                for (int p = 0; p < TotalPasses; ++p)
+                {
+                    const int row_local = p * RowsPerPass + row_base;
+                    if (row_local < valid_rows)
+                    {
+                        const int idx = row_local * BN + col_local;
+                        V4 sum        = *reinterpret_cast<const V4*>(&red_lds[idx]);
+#pragma unroll
+                        for (int s = 1; s < LSU; ++s)
+                        {
+                            const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * BN) + idx]);
+                            sum[0] += term[0];
+                            sum[1] += term[1];
+                            sum[2] += term[2];
+                            sum[3] += term[3];
+                        }
+                        const float sa = d.scale_a[mb + row_local];
+                        auto* out_row = static_cast<bf16_t*>(d.c) +
+                                        static_cast<long long>(mb + row_local) * d.sc;
+                        const int n = nb + col_local;
+                        if (n + 3 < d.n)
+                        {
+                            using F4 = ext_vector_t<float, 4>;
+                            F4 sb;
+                            __builtin_memcpy(&sb, d.scale_b + n, sizeof(sb));
+                            uint64_t packed = 0;
+#pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                const float f = static_cast<float>(sum[c]) * (sa * sb[c]);
+                                const uint16_t value = bit_cast<uint16_t>(int8_nn_scale_bf16(f));
+                                packed |= static_cast<uint64_t>(value) << (c * 16);
+                            }
+                            __builtin_memcpy(out_row + n, &packed, sizeof(packed));
+                        }
+                        else
+                        {
+#pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                if (n + c < d.n)
+                                {
+                                    const float f = static_cast<float>(sum[c]) *
+                                                    (sa * d.scale_b[n + c]);
+                                    out_row[n + c] = int8_nn_scale_bf16(f);
+                                }
+                            }
+                        }
+                    }
+                }
+#pragma clang diagnostic pop
             }
         }
     }
@@ -1523,10 +2210,15 @@ template <int BM            = 256,
           bool Pad          = false,
           int EpiTiles      = 2,
           int EpiSwizzle    = 0,
-          int LongKPolicy   = 0>
+          int LongKPolicy   = 0,
+          int ScalePolicy   = 1>
 inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                    const stream_config& s)
 {
+    static_assert(ScalePolicy == 1 || ScalePolicy == 2);
+    static_assert(ScalePolicy != 2 ||
+                  (EpiTiles == 2 && EpiSwizzle == 0 &&
+                   (LongKPolicy == 4 || LongKPolicy == 5 || LongKPolicy == 6)));
     if (args.empty())
         return -1;
     for (const auto& d : args)
@@ -1555,7 +2247,37 @@ inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                          Pad,
                                          EpiTiles,
                                          EpiSwizzle,
-                                         LongKPolicy>(args, s);
+                                         LongKPolicy,
+                                         ScalePolicy>(args, s);
+    }
+    // Specialize only the three no-spill large-tile schedules used by scale.
+    // Other configurations keep one shared instance and their existing mapping.
+    if constexpr (LongKPolicy == 4 || LongKPolicy == 5 || LongKPolicy == 6)
+    {
+        bool uniform_scale = args[0].scale_mode == 1;
+        for (const auto& d : args)
+            uniform_scale = uniform_scale && d.scale_mode == 1;
+        if (uniform_scale)
+        {
+            return launch_int8_nn_grid<BM,
+                                       BN,
+                                       WM * WN * 64,
+                                       Int8NNMatrixPipeline<BM,
+                                                            BN,
+                                                            WM,
+                                                            WN,
+                                                            Direct,
+                                                            Slots,
+                                                            Swizzle,
+                                                            OperandAhead,
+                                                            V7Schedule,
+                                                            Band,
+                                                            Pad,
+                                                            EpiTiles,
+                                                            EpiSwizzle,
+                                                            LongKPolicy,
+                                                            ScalePolicy>>(args, s);
+        }
     }
     return launch_int8_nn_grid<BM,
                                BN,
@@ -1576,7 +2298,7 @@ inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                                     LongKPolicy>>(args, s);
 }
 
-template <int BM, int BN, int WM, int WN, int Band = 1>
+template <int BM, int BN, int WM, int WN, int Band = 1, int StoreColumns = 0>
 inline float launch_int8_nn_decode_matrix64(const std::vector<Int8NNDecodeArgs>& args,
                                             const stream_config& s)
 {
@@ -1586,13 +2308,19 @@ inline float launch_int8_nn_decode_matrix64(const std::vector<Int8NNDecodeArgs>&
         if (d.k < 512 || d.k % 64 != 0 || d.n % BN != 0 || d.sa != d.k || d.sb != d.n ||
             reinterpret_cast<uintptr_t>(d.a) % 16 || reinterpret_cast<uintptr_t>(d.b) % 16)
             return launch_int8_nn_mmac(args, s);
-    return launch_int8_nn_grid<BM,
-                               BN,
-                               WM * WN * 64,
-                               Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band>>(args, s);
+    if constexpr (StoreColumns == 4)
+        for (const auto& d : args)
+            if (d.scale_mode != 1 || d.sc % 4 || reinterpret_cast<uintptr_t>(d.c) % 8)
+                return launch_int8_nn_decode_matrix64<BM, BN, WM, WN, Band>(args, s);
+
+    using Pipeline = std::conditional_t<
+        StoreColumns == 0,
+        Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band>,
+        Int8NNDecodeRowColTilePipeline<BM, BN, WM, WN, Band, StoreColumns>>;
+    return launch_int8_nn_grid<BM, BN, WM * WN * 64, Pipeline>(args, s);
 }
 
-template <int BM, int BN, int WN, int LSU, int Band = 1>
+template <int BM, int BN, int WN, int LSU, int Band = 1, bool SlcB = false>
 inline float launch_int8_nn_wave_private_lsu(const std::vector<Int8NNDecodeArgs>& args,
                                              const stream_config& s)
 {
@@ -1602,10 +2330,12 @@ inline float launch_int8_nn_wave_private_lsu(const std::vector<Int8NNDecodeArgs>
         if (d.k < 64 || d.k % 16 != 0 || d.n % 16 != 0 || d.sa != d.k || d.sb != d.n ||
             reinterpret_cast<uintptr_t>(d.a) % 8 || reinterpret_cast<uintptr_t>(d.b) % 16)
             return launch_int8_nn_mmac(args, s);
-    return launch_int8_nn_grid<BM,
-                               BN,
-                               WN * LSU * 64,
-                               Int8NNWavePrivateLsuPipeline<BM, BN, WN, LSU, Band>>(args, s);
+    return launch_int8_nn_grid<
+        BM,
+        BN,
+        WN * LSU * 64,
+        Int8NNWavePrivateLsuPipeline<BM, BN, WN, LSU, Band, SlcB>>(args, s);
 }
+
 
 } // namespace ck_tile

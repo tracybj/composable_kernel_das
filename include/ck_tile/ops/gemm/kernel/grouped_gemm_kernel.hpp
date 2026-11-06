@@ -83,7 +83,10 @@ struct GroupedGemmHostArgsImpl
                                          index_t K_,
                                          index_t stride_A_,
                                          index_t stride_B_,
-                                         index_t stride_E_)
+                                         index_t stride_E_,
+                                         const void* scale_a_ptr_ = nullptr,
+                                         const void* scale_b_ptr_ = nullptr,
+                                         int scale_mode_ = 0)
         : a_ptr(a_ptr_),
           b_ptr(b_ptr_),
           ds_ptr{},
@@ -95,7 +98,10 @@ struct GroupedGemmHostArgsImpl
           stride_B(stride_B_),
           stride_Ds{},
           stride_E(stride_E_),
-          k_batch(k_batch_)
+          k_batch(k_batch_),
+          scale_a_ptr(scale_a_ptr_),
+          scale_b_ptr(scale_b_ptr_),
+          scale_mode(scale_mode_)
     {
     }
 
@@ -149,6 +155,9 @@ struct GroupedGemmHostArgsImpl
     };
 
     index_t k_batch;
+    const void* scale_a_ptr = nullptr;
+    const void* scale_b_ptr = nullptr;
+    int scale_mode = 0;
 };
 
 using GroupedGemmHostArgs = GroupedGemmHostArgsImpl<0>;

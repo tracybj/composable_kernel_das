@@ -25,8 +25,7 @@ struct Int8NNMmacPipeline
         V4 acc[RM][RN]{};
         for (int kb = 0; kb < d.k; kb += BK)
         {
-#pragma unroll
-            for (int l = tid * 4; l < BM * BK; l += 256 * 4)
+for (int l = tid * 4; l < BM * BK; l += 256 * 4)
             {
                 const int row = l / BK, kk = l % BK;
                 unsigned v = 0;
@@ -35,8 +34,7 @@ struct Int8NNMmacPipeline
                         d.a + static_cast<long long>(mb + row) * d.sa + kb + kk);
                 *reinterpret_cast<unsigned*>(as + row * Pitch + kk) = v;
             }
-#pragma unroll
-            for (int l = tid * 4; l < BK * BN; l += 256 * 4)
+for (int l = tid * 4; l < BK * BN; l += 256 * 4)
             {
                 const int kk = l / BN, col = l % BN;
                 unsigned v = 0;
@@ -71,10 +69,28 @@ struct Int8NNMmacPipeline
             }
             block_sync_lds();
         }
-#pragma unroll
-        for (int r = 0; r < RM; ++r)
+        if (d.scale_mode == 0)
         {
-            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+#pragma unroll
+            for (int r = 0; r < RM; ++r)
+            {
+                const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+#pragma unroll
+                for (int c = 0; c < RN; ++c)
+                {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                        if (m < d.m && n < d.n)
+                            static_cast<int*>(d.c)[static_cast<long long>(m) * d.sc + n] = acc[r][c][j];
+                    }
+                }
+            }
+        }
+        else
+        {
+            float sb[RN][4];
 #pragma unroll
             for (int c = 0; c < RN; ++c)
             {
@@ -82,8 +98,29 @@ struct Int8NNMmacPipeline
                 for (int j = 0; j < 4; ++j)
                 {
                     const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                    if (m < d.m && n < d.n)
-                        d.c[static_cast<long long>(m) * d.sc + n] = acc[r][c][j];
+                    sb[c][j] = n < d.n ? d.scale_b[n] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < RM; ++r)
+            {
+                const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
+                if (m >= d.m)
+                    continue;
+                const float sa = d.scale_a[m];
+                auto* out_row = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+#pragma unroll
+                for (int c = 0; c < RN; ++c)
+                {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                        if (n < d.n)
+                        {
+                            out_row[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
+                        }
+                    }
                 }
             }
         }

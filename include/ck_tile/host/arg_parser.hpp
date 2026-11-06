@@ -114,24 +114,41 @@ class ArgParser
             else
             {
                 std::string text(cur_arg + 1);
+                if(!text.empty() && text[0] == '-')
+                {
+                    text = text.substr(1);
+                }
                 if(text == "?")
                 {
                     print();
                     return false;
                 }
                 auto pos = text.find('=');
+                std::string key;
+                std::string value;
                 if(pos == std::string::npos)
                 {
-                    printf("arg should be [key]=[value] pair, here:%s\n", text.c_str());
-                    return false;
+                    if(i + 1 < argc && argv[i + 1][0] != '-')
+                    {
+                        key   = text;
+                        value = argv[++i];
+                    }
+                    else
+                    {
+                        printf("arg should be [key]=[value] pair, here:%s\n", text.c_str());
+                        return false;
+                    }
                 }
-                if(pos >= (text.size() - 1))
+                else
                 {
-                    printf("cant find value after \"=\", here:%s\n", text.c_str());
-                    return false;
+                    if(pos >= (text.size() - 1))
+                    {
+                        printf("cant find value after \"=\", here:%s\n", text.c_str());
+                        return false;
+                    }
+                    key   = text.substr(0, pos);
+                    value = text.substr(pos + 1);
                 }
-                auto key   = text.substr(0, pos);
-                auto value = text.substr(pos + 1);
                 if(input_map.count(key) == 0)
                 {
                     printf("no such arg:%s\n", key.c_str());
