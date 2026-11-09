@@ -8,7 +8,7 @@
 
 namespace ck_tile {
 // Upper bound including reserved retired variant IDs.
-inline constexpr int kInt8NNVariantCount = 110;
+inline constexpr int kInt8NNVariantCount = 145;
 // Fixed validated configurations. Retired numeric IDs stay reserved.
 // Tile parameters vary by shape; ordinary dispatch never autotunes.
 inline const char* int8_nn_variant_name(int variant)
@@ -406,12 +406,6 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 2, false, 2, 0, 5>(args, s);
     case 95:
         return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 4, false, 2, 0, 5>(args, s);
-    case 96:
-        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 4, 2>(args, s);
-    case 97:
-        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 5, 2>(args, s);
-    case 98:
-        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 6, 2>(args, s);
     case 109:
         return launch_int8_nn_decode_matrix64<64, 128, 2, 2, 1, 4>(args, s);
     default:

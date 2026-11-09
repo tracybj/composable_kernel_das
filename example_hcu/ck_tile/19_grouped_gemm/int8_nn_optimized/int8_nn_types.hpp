@@ -12,16 +12,9 @@ CK_TILE_DEVICE bf16_t int8_nn_scale_bf16(float value)
 {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__)) && \
     CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD
-    const uint32_t bits    = bit_cast<uint32_t>(value);
-    const uint32_t rounded = bits + 0x7fffU + ((bits >> 16) & 1U);
-    const uint32_t special = bits | ((bits & 0xffffU) != 0 ? 0x10000U : 0U);
-    uint32_t result;
-    asm("v_cmp_u_f32 vcc, %1, %1\n"
-        "v_cndmask_b32 %0, %2, %3, vcc\n"
-        : "=v"(result)
-        : "v"(value), "v"(rounded), "v"(special)
-        : "vcc");
-    return bit_cast<bf16_t>(static_cast<uint16_t>(result >> 16));
+    uint32_t bits = bit_cast<uint32_t>(value);
+    bits += 0x7fffU + ((bits >> 16) & 1U);
+    return bit_cast<bf16_t>(static_cast<uint16_t>(bits >> 16));
 #else
     return type_convert<bf16_t>(value);
 #endif

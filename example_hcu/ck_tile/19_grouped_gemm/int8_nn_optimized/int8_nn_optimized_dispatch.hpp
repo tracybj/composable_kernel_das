@@ -492,7 +492,10 @@ bool try_int8_nn_optimized(const Args& args, const stream_config& s, float& ms)
             else if (f.M <= 16)
                 variant = 73; // v32_wp_16x128_lsu2 (0.086 ms, 1.05x BlasLt)
             else if (f.M <= 32)
-                variant = 89; // v32_wp_32x128_w4_lsu1 (0.123 ms, 1.86x speedup)
+                variant = f.M == 32 && shape_index >= 0 &&
+                                  kInt8NNTunedVariants_Scale[shape_index] == 74
+                              ? 74
+                              : 89;
             else if (f.M <= 64)
                 variant = shape_index >= 0 && kInt8NNTunedVariants_Scale[shape_index] == 109
                               ? 109

@@ -5,11 +5,13 @@
 
 namespace ck_tile {
 
-// 1. Scalar scale multiply & conversion to BF16 (raw uint16_t bit pattern)
+// 1. Scalar scale multiply & fast conversion to BF16 (raw uint16_t bit pattern)
 CK_TILE_DEVICE uint16_t scale_elem_to_bf16(int32_t acc, float sa, float sb)
 {
     const float f = static_cast<float>(acc) * (sa * sb);
-    return bit_cast<uint16_t>(int8_nn_scale_bf16(f));
+    uint32_t b = bit_cast<uint32_t>(f);
+    b += 0x7fffU + ((b >> 16) & 1U);
+    return static_cast<uint16_t>(b >> 16);
 }
 
 // 2. 2-element BF16 packed to uint32 (4 bytes)
@@ -27,15 +29,35 @@ CK_TILE_DEVICE uint64_t pack_4x_bf16(uint16_t b0, uint16_t b1, uint16_t b2, uint
 }
 
 // 4. Vectorized 4-element scale multiply and pack to uint64 (64-bit store)
+// Optimized: pre-multiplies scales, parallel float convert, and fast 22-instruction packing
 template <typename V4Type>
 CK_TILE_DEVICE uint64_t scale_vec4_to_bf16x4_packed(
     const V4Type& v, float sa, const ext_vector_t<float, 4>& sb4)
 {
-    const uint16_t b0 = scale_elem_to_bf16(v[0], sa, sb4[0]);
-    const uint16_t b1 = scale_elem_to_bf16(v[1], sa, sb4[1]);
-    const uint16_t b2 = scale_elem_to_bf16(v[2], sa, sb4[2]);
-    const uint16_t b3 = scale_elem_to_bf16(v[3], sa, sb4[3]);
-    return pack_4x_bf16(b0, b1, b2, b3);
+    const float c0 = sa * sb4[0];
+    const float c1 = sa * sb4[1];
+    const float c2 = sa * sb4[2];
+    const float c3 = sa * sb4[3];
+
+    const float f0 = static_cast<float>(v[0]) * c0;
+    const float f1 = static_cast<float>(v[1]) * c1;
+    const float f2 = static_cast<float>(v[2]) * c2;
+    const float f3 = static_cast<float>(v[3]) * c3;
+
+    uint32_t b0 = bit_cast<uint32_t>(f0);
+    uint32_t b1 = bit_cast<uint32_t>(f1);
+    uint32_t b2 = bit_cast<uint32_t>(f2);
+    uint32_t b3 = bit_cast<uint32_t>(f3);
+
+    b0 += 0x7fffU + ((b0 >> 16) & 1U);
+    b1 += 0x7fffU + ((b1 >> 16) & 1U);
+    b2 += 0x7fffU + ((b2 >> 16) & 1U);
+    b3 += 0x7fffU + ((b3 >> 16) & 1U);
+
+    const uint32_t p0 = (b1 & 0xffff0000U) | (b0 >> 16);
+    const uint32_t p1 = (b3 & 0xffff0000U) | (b2 >> 16);
+
+    return (static_cast<uint64_t>(p1) << 32) | static_cast<uint64_t>(p0);
 }
 
 // 5. Sliced Scale Tile Policy using CK-Tile Repeat dimension and vector loading

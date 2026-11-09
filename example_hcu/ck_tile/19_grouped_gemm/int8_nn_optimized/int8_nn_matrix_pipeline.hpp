@@ -233,85 +233,6 @@ struct Int8NNMatrixPipeline
             }
         }
     }
-    // Scale in FP32 and round to BF16 before redistribution. The register
-    // ownership is HCU MMAC's layout; AMD MFMA distributions are not reused.
-    CK_TILE_DEVICE static void scale_before_lds_shuffle(const Int8NNDecodeArgs& d,
-                                                       V4 (&acc)[RM][RN],
-                                                       unsigned char* storage,
-                                                       int mb,
-                                                       int nb,
-                                                       int lane,
-                                                       int wave,
-                                                       int wm,
-                                                       int wn)
-    {
-        auto* epi = reinterpret_cast<uint16_t*>(storage) + wave * EpiWaveInts;
-        float scale_a[RM];
-#pragma unroll
-        for (int r = 0; r < RM; ++r)
-        {
-            const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
-            scale_a[r] = m < d.m ? d.scale_a[m] : 0.0f;
-        }
-#pragma unroll
-        for (int c0 = 0; c0 < RN; c0 += 2)
-        {
-            float scale_b[2][4];
-#pragma unroll
-            for (int c = 0; c < 2; ++c)
-            {
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                {
-                    const int n = nb + wn * RN * 16 + (c0 + c) * 16 + lane / 16 + j * 4;
-                    scale_b[c][j] = n < d.n ? d.scale_b[n] : 0.0f;
-                }
-            }
-#pragma unroll
-            for (int r = 0; r < RM; ++r)
-            {
-#pragma unroll
-                for (int c = 0; c < 2; ++c)
-                {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                    {
-                        const float f = static_cast<float>(acc[r][c0 + c][j]) *
-                                        (scale_a[r] * scale_b[c][j]);
-                        epi[(lane % 16) * EpiPitch + c * 16 + lane / 16 + j * 4] =
-                            bit_cast<uint16_t>(int8_nn_scale_bf16(f));
-                    }
-                }
-                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#pragma unroll
-                for (int q = 0; q < 2; ++q)
-                {
-                    const int linear = lane * 4 + q * 256;
-                    const int row = linear / 32;
-                    const int col = linear % 32;
-                    uint64_t packed;
-                    __builtin_memcpy(&packed, epi + row * EpiPitch + col, sizeof(packed));
-                    const int m = mb + wm * RM * 16 + r * 16 + row;
-                    const int n = nb + wn * RN * 16 + c0 * 16 + col;
-                    if (m < d.m && n + 3 < d.n)
-                    {
-                        auto* out = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc + n;
-                        __builtin_memcpy(out, &packed, sizeof(packed));
-                    }
-                    else if (m < d.m)
-                    {
-#pragma unroll
-                        for (int k = 0; k < 4; ++k)
-                            if (n + k < d.n)
-                                static_cast<bf16_t*>(d.c)[static_cast<long long>(m) * d.sc + n + k] =
-                                    bit_cast<bf16_t>(static_cast<uint16_t>(packed >> (k * 16)));
-                    }
-                }
-                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-            }
-        }
-    }
-
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
     {
         __shared__ __align__(16) unsigned char storage[LdsBytes];
@@ -1008,12 +929,7 @@ struct Int8NNMatrixPipeline
             }
             if constexpr (EpiTiles == 2 && EpiSwizzle == 0)
             {
-                if constexpr (ScaleOutput == 2)
-                {
-                    scale_before_lds_shuffle(d, acc, storage, mb, nb, lane, wave, wm, wn);
-                }
-                else
-                {
+
     
                     // Retain the validated wave-local C shuffle and 16B global stores.
                     auto* epi = reinterpret_cast<int*>(storage) + wave * EpiWaveInts;
@@ -1099,18 +1015,48 @@ struct Int8NNMatrixPipeline
                             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                         }
                     }
-                }
             }
             else
             {
                 // Retain the validated wave-local C shuffle and 16B global stores.
                 auto* epi = reinterpret_cast<int*>(storage) + wave * EpiWaveInts;
+                using F4 = ext_vector_t<float, 4>;
+                F4 scale_b_cached[RN / EpiTiles][EpiTiles];
+                if (ScaleOutput == 1 || (ScaleOutput < 0 && d.scale_mode == 1))
+                {
+#pragma unroll
+                    for (int c_idx = 0; c_idx < RN / EpiTiles; ++c_idx)
+                    {
+                        const int c0 = c_idx * EpiTiles;
+#pragma unroll
+                        for (int q = 0; q < EpiTiles; ++q)
+                        {
+                            const int linear = lane * 4 + q * 256;
+                            const int col = linear % (16 * EpiTiles);
+                            const int n = nb + wn * RN * 16 + c0 * 16 + col;
+                            scale_b_cached[c_idx][q] = SlicedScaleTilePolicy<4>::load_scale_b_vector(d.scale_b, n, d.n);
+                        }
+                    }
+                }
 #pragma unroll
                 for (int r = 0; r < RM; ++r)
                 {
-#pragma unroll
-                    for (int c0 = 0; c0 < RN; c0 += EpiTiles)
+                    float scale_a_cached[EpiTiles];
+                    if (ScaleOutput == 1 || (ScaleOutput < 0 && d.scale_mode == 1))
                     {
+#pragma unroll
+                        for (int q = 0; q < EpiTiles; ++q)
+                        {
+                            const int linear = lane * 4 + q * 256;
+                            const int row = linear / (16 * EpiTiles);
+                            const int m = mb + wm * RM * 16 + r * 16 + row;
+                            scale_a_cached[q] = (m < d.m) ? d.scale_a[m] : 0.0f;
+                        }
+                    }
+#pragma unroll
+                    for (int c_idx = 0; c_idx < RN / EpiTiles; ++c_idx)
+                    {
+                        const int c0 = c_idx * EpiTiles;
 #pragma unroll
                         for (int c = 0; c < EpiTiles; ++c)
                         {
@@ -1143,13 +1089,11 @@ struct Int8NNMatrixPipeline
                             {
                                 if (m < d.m)
                                 {
-                                    const float sa = d.scale_a[m];
+                                    const float sa = scale_a_cached[q];
                                     auto* out_row = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
                                     if (!Pad || n + 3 < d.n)
                                     {
-                                        using F4 = ext_vector_t<float, 4>;
-                                        const F4 sb4 = SlicedScaleTilePolicy<4>::load_scale_b_vector(d.scale_b, n, d.n);
-                                        const uint64_t p64 = scale_vec4_to_bf16x4_packed(v, sa, sb4);
+                                        const uint64_t p64 = scale_vec4_to_bf16x4_packed(v, sa, scale_b_cached[c_idx][q]);
                                         __builtin_memcpy(out_row + n, &p64, sizeof(p64));
                                     }
                                     else
@@ -1159,7 +1103,7 @@ struct Int8NNMatrixPipeline
                                         {
                                             if (n + k < d.n)
                                             {
-                                                const float sb = d.scale_b[n + k];
+                                                const float sb = scale_b_cached[c_idx][q][k];
                                                 out_row[n + k] = bit_cast<bf16_t>(scale_elem_to_bf16(v[k], sa, sb));
                                             }
                                         }
@@ -2210,15 +2154,10 @@ template <int BM            = 256,
           bool Pad          = false,
           int EpiTiles      = 2,
           int EpiSwizzle    = 0,
-          int LongKPolicy   = 0,
-          int ScalePolicy   = 1>
+          int LongKPolicy   = 0>
 inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                    const stream_config& s)
 {
-    static_assert(ScalePolicy == 1 || ScalePolicy == 2);
-    static_assert(ScalePolicy != 2 ||
-                  (EpiTiles == 2 && EpiSwizzle == 0 &&
-                   (LongKPolicy == 4 || LongKPolicy == 5 || LongKPolicy == 6)));
     if (args.empty())
         return -1;
     for (const auto& d : args)
@@ -2247,9 +2186,9 @@ inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                          Pad,
                                          EpiTiles,
                                          EpiSwizzle,
-                                         LongKPolicy,
-                                         ScalePolicy>(args, s);
+                                         LongKPolicy>(args, s);
     }
+
     // Specialize only the three no-spill large-tile schedules used by scale.
     // Other configurations keep one shared instance and their existing mapping.
     if constexpr (LongKPolicy == 4 || LongKPolicy == 5 || LongKPolicy == 6)
@@ -2276,7 +2215,7 @@ inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                                             EpiTiles,
                                                             EpiSwizzle,
                                                             LongKPolicy,
-                                                            ScalePolicy>>(args, s);
+                                                            1>>(args, s);
         }
     }
     return launch_int8_nn_grid<BM,
