@@ -485,25 +485,9 @@ bool try_int8_nn_optimized(const Args& args, const stream_config& s, float& ms)
     }
     else if (f.scale_mode == 1)
     {
-        if (args.size() == 64 && f.N == 2048 && f.K == 512)
+        if (shape_index >= 0)
         {
-            if (f.M <= 8)
-                variant = 74; // v32_wp_32x128_lsu2 (0.060-0.070 ms, 1.30-1.43x BlasLt)
-            else if (f.M <= 16)
-                variant = 73; // v32_wp_16x128_lsu2 (0.086 ms, 1.05x BlasLt)
-            else if (f.M <= 32)
-                variant = f.M == 32 && shape_index >= 0 &&
-                                  kInt8NNTunedVariants_Scale[shape_index] == 74
-                              ? 74
-                              : 89;
-            else if (f.M <= 64)
-                variant = shape_index >= 0 && kInt8NNTunedVariants_Scale[shape_index] == 109
-                              ? 109
-                              : 70;
-            else if (f.M <= 256)
-                variant = 92; // matrix_128x128_w4_pad (0.152 ms for M=128, 0.224 ms for M=256: 1.31-1.34x BlasLt)
-            else
-                variant = 57; // prefill_longk_sticky_hoist (1.41-5.54 ms for M=2048..16384: 1.01-1.21x BlasLt)
+            variant = kInt8NNTunedVariants_Scale[shape_index];
         }
         else if (args.size() == 64 && f.N == 256 && f.K == 512)
         {
@@ -517,10 +501,6 @@ bool try_int8_nn_optimized(const Args& args, const stream_config& s, float& ms)
                 variant = 92; // matrix_128x128_w4_pad (0.043-0.045 ms: 1.06-1.74x BlasLt)
             else
                 variant = 57; // prefill_longk_sticky_hoist (0.22-1.54 ms: 1.27-1.76x BlasLt)
-        }
-        else if (shape_index >= 0)
-        {
-            variant = kInt8NNTunedVariants_Scale[shape_index];
         }
         else
         {
