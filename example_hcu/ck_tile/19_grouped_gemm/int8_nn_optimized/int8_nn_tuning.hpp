@@ -8,7 +8,7 @@
 
 namespace ck_tile {
 // Upper bound including reserved retired variant IDs.
-inline constexpr int kInt8NNVariantCount = 145;
+inline constexpr int kInt8NNVariantCount = 171;
 // Fixed validated configurations. Retired numeric IDs stay reserved.
 // Tile parameters vary by shape; ordinary dispatch never autotunes.
 inline const char* int8_nn_variant_name(int variant)
@@ -135,6 +135,10 @@ inline const char* int8_nn_variant_name(int variant)
         return "prefill_scale_prelds_address";
     case 109:
         return "rowcol_decode_tile4";
+    case 158:
+        return "probe_wp_swap_bk64_phased_wait";
+    case 170:
+        return "probe_wp_swap_bk64_phased_reduce32";
     default:
         return "invalid";
     }
@@ -161,7 +165,7 @@ inline float launch_int8_nn_variant(int variant,
     case 9:
         return launch_int8_nn_vector_prefetch(args, s);
     case 14:
-        return launch_int8_nn_double_lds(args, s);
+        return launch_int8_nn_mmac(args, s);
     case 33:
         return launch_int8_nn_vector_prefetch<16, 64, 1, 4, 128>(args, s);
     case 34:
@@ -408,6 +412,11 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 4, false, 2, 0, 5>(args, s);
     case 109:
         return launch_int8_nn_decode_matrix64<64, 128, 2, 2, 1, 4>(args, s);
+    // Explicit experiments with the same phased main loop and different LDS reductions.
+    case 158:
+        return launch_int8_nn_wave_private_swap<2, true, 2, 2, 0, true>(args, s);
+    case 170:
+        return launch_int8_nn_wave_private_swap_phased_reduce32(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }
