@@ -1760,12 +1760,17 @@ struct Int8NNWavePrivateLsuPipeline
         }
     }
 
-    template <bool SwapOperands = false, bool HalfReduction = false, int BReadMode = 0, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false>
+    template <bool SwapOperands = false, bool HalfReduction = false, int BReadMode = 0, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false, bool ScaledPairLoad = false>
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
 
     {
         static_assert(!SwapOperands || (BM == 32 && BN == 128 && WN == 2 && LSU == 2));
         static_assert(!HalfReduction || SwapOperands);
+        static_assert(!ScaledPairLoad || (BM == 32 && BN == 64 && WN == 1 && LSU == 4));
+        constexpr bool CacheScaleB = ScaledPairLoad;
+        constexpr bool FixedScaleTile = ScaledPairLoad;
+        constexpr int ReductionStride = BN;
+        constexpr int ProbeLoads = LoadsPerIter - (ScaledPairLoad ? 1 : 0);
         constexpr int SharedABytes = LSU * (PairStages ? 4 : 2) * 32 * 32;
         constexpr int HalfRedBytes = BM * BN * sizeof(int);
         constexpr int StorageBytes =
@@ -1852,6 +1857,7 @@ struct Int8NNWavePrivateLsuPipeline
         const int my_iters     = (lk < total_stages) ? ((total_stages - 1 - lk) / LSU + 1) : 0;
 
         V2 a_pipe[4][RM];
+        V4 a_wide[4];
         V2 b_pipe[2][RN];
         V4 b_wide[PrefetchMode == 2 ? 4 : 2][2];
         // Reserve the existing reduction storage and reuse its prefix for A.
@@ -1936,7 +1942,8 @@ struct Int8NNWavePrivateLsuPipeline
 
 
         auto issue_global = [&](int it, int slot, bool check_k_tail) {
-            const int st          = lk + it * LSU;
+            const int st = ScaledPairLoad ? (lk + (it / 2) * LSU) * 2 + (it % 2)
+                                             : lk + it * LSU;
             const unsigned a_soff = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(st * 32));
             const unsigned b_soff =
                 __builtin_amdgcn_readfirstlane(static_cast<unsigned>(st) * b_step32);
@@ -1983,19 +1990,32 @@ struct Int8NNWavePrivateLsuPipeline
                 direct_load_scalar<SlcB>(br, b_vaddr0, b_soff, s_lds);
                 if constexpr (RN > 2)
                     direct_load_scalar<SlcB>(br, b_vaddr1, b_soff, s_lds + 1024u);
-                if (!check_k_tail || st * 32 + 32 <= d.k)
+                if constexpr (ScaledPairLoad)
                 {
-    #pragma unroll
-                    for (int r = 0; r < RM; ++r)
-                        load_a_vgpr(a_pipe[slot][r], ar, a_vaddr[r], a_soff);
+                    const unsigned row = mb + lane % 16 + ((lane & 16) != 0 ? 16 : 0);
+                    const unsigned col = (lane / 32) * 16;
+                    const unsigned address = row * d.sa + col;
+                    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
+                                 : "=v"(a_wide[slot])
+                                 : "v"(address), "s"(ar), "s"(a_soff)
+                                 : "memory");
                 }
                 else
                 {
-    #pragma unroll
-                    for (int r = 0; r < RM; ++r)
+                    if (!check_k_tail || st * 32 + 32 <= d.k)
                     {
-                        const unsigned vaddr_tail = (st * 32 + kl < d.k) ? a_vaddr[r] : 0x80000000u;
-                        load_a_vgpr(a_pipe[slot][r], ar, vaddr_tail, a_soff);
+        #pragma unroll
+                        for (int r = 0; r < RM; ++r)
+                            load_a_vgpr(a_pipe[slot][r], ar, a_vaddr[r], a_soff);
+                    }
+                    else
+                    {
+        #pragma unroll
+                        for (int r = 0; r < RM; ++r)
+                        {
+                            const unsigned vaddr_tail = (st * 32 + kl < d.k) ? a_vaddr[r] : 0x80000000u;
+                            load_a_vgpr(a_pipe[slot][r], ar, vaddr_tail, a_soff);
+                        }
                     }
                 }
             }
@@ -2006,7 +2026,18 @@ struct Int8NNWavePrivateLsuPipeline
             constexpr int S = decltype(slot_c)::value;
             do_issue_lds_read<S, RN>(q0, q1, b_read_addr0, b_read_addr1);
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-            do_compute_slot<RN, RM>(acc, a_pipe[S], q0, q1);
+            if constexpr (ScaledPairLoad)
+            {
+                const auto data = a_wide[S];
+                const bool high = (lane & 16) != 0;
+                const int x = __shfl_xor(high ? data[0] : data[2], 16, 64);
+                const int y = __shfl_xor(high ? data[1] : data[3], 16, 64);
+                V2 av[RM] = {high ? V2{x, y} : V2{data[0], data[1]},
+                             high ? V2{data[2], data[3]} : V2{x, y}};
+                do_compute_slot<RN, RM>(acc, av, q0, q1);
+            }
+            else
+                do_compute_slot<RN, RM>(acc, a_pipe[S], q0, q1);
         };
 
         if constexpr (PairStages)
@@ -2155,7 +2186,7 @@ struct Int8NNWavePrivateLsuPipeline
                     constexpr int p = decltype(p_idx)::value;
                     issue_global(iter + p + 3, (p + 3) % 4, false);
                     __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_waitcnt vmcnt(%0)" ::"n"(3 * LoadsPerIter) : "memory");
+                    asm volatile("s_waitcnt vmcnt(%0)" ::"n"(3 * ProbeLoads) : "memory");
                     __builtin_amdgcn_sched_barrier(0);
                     consume_slot(number<p>{});
                     __builtin_amdgcn_sched_barrier(0);
@@ -2170,16 +2201,16 @@ struct Int8NNWavePrivateLsuPipeline
                     {
                         issue_global(it + 3, (p + 3) % 4, it + 3 == my_iters - 1);
                         __builtin_amdgcn_sched_barrier(0);
-                        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(3 * LoadsPerIter) : "memory");
+                        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(3 * ProbeLoads) : "memory");
                     }
                     else
                     {
                         __builtin_amdgcn_sched_barrier(0);
                         const int rem_flight = (my_iters - 1) - it;
                         if (rem_flight == 2)
-                            asm volatile("s_waitcnt vmcnt(%0)" ::"n"(2 * LoadsPerIter) : "memory");
+                            asm volatile("s_waitcnt vmcnt(%0)" ::"n"(2 * ProbeLoads) : "memory");
                         else if (rem_flight == 1)
-                            asm volatile("s_waitcnt vmcnt(%0)" ::"n"(1 * LoadsPerIter) : "memory");
+                            asm volatile("s_waitcnt vmcnt(%0)" ::"n"(1 * ProbeLoads) : "memory");
                         else
                             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
                     }
@@ -2208,7 +2239,7 @@ struct Int8NNWavePrivateLsuPipeline
 
         if constexpr (LSU == 1)
         {
-            if (d.scale_mode == 0)
+            if (!FixedScaleTile && d.scale_mode == 0)
             {
                 const unsigned sc_bytes =
                     __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 4u);
@@ -2334,7 +2365,7 @@ struct Int8NNWavePrivateLsuPipeline
             }
             else
             {
-                const int slice_base   = lk * (BM * BN_Stride);
+                const int slice_base   = lk * (BM * ReductionStride);
                 const int n_local_base = wn * 64 + (lane % 16);
 #pragma unroll
                 for (int r = 0; r < RM; ++r)
@@ -2350,7 +2381,7 @@ struct Int8NNWavePrivateLsuPipeline
                             {
                                 const int raw_col = n_local_base + c * 16;
                                 const int lds_col = raw_col ^ ((m_local & 7) * 4);
-                                red_lds[slice_base + m_local * BN_Stride + lds_col] =
+                                red_lds[slice_base + m_local * ReductionStride + lds_col] =
                                     acc[r][c][j];
                             }
                         }
@@ -2370,7 +2401,7 @@ struct Int8NNWavePrivateLsuPipeline
             const int col_local = (tid % ThreadsPerRow) * ColsPerThread;
             const int row_base  = (tid / ThreadsPerRow);
 
-            if (d.scale_mode == 0)
+            if (!FixedScaleTile && d.scale_mode == 0)
             {
                 const unsigned sc_bytes =
                     __builtin_amdgcn_readfirstlane(static_cast<unsigned>(d.sc) * 4u);
@@ -2392,14 +2423,14 @@ __builtin_amdgcn_sched_barrier(0);
                         if (nb + col_local >= d.n)
                             continue;
                         const int lds_col = col_local ^ ((row_local & 7) * 4);
-                        const int idx = row_local * BN_Stride + lds_col;
+                        const int idx = row_local * ReductionStride + lds_col;
                         V4 sum        = *reinterpret_cast<const V4*>(&red_lds[idx]);
                         if constexpr (!HalfReduction)
                         {
 #pragma unroll
                             for (int s = 1; s < LSU; ++s)
                             {
-                                const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * BN_Stride) + idx]);
+                                const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * ReductionStride) + idx]);
                                 sum[0] += term[0];
                                 sum[1] += term[1];
                                 sum[2] += term[2];
@@ -2430,24 +2461,34 @@ __builtin_amdgcn_sched_barrier(0);
             {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wundefined-reinterpret-cast"
-__builtin_amdgcn_sched_barrier(0);
+                __builtin_amdgcn_sched_barrier(0);
+                using ScaleVector = ext_vector_t<float, 4>;
+                ScaleVector cached_scale_b{};
+                if constexpr (CacheScaleB)
+                    __builtin_memcpy(&cached_scale_b, d.scale_b + nb + col_local,
+                                     sizeof(cached_scale_b));
+                V4 output_resource{};
+                if constexpr (ScaledPairLoad)
+                    output_resource = resource(
+                        static_cast<bf16_t*>(d.c) + static_cast<long long>(mb) * d.sc,
+                        static_cast<unsigned>(valid_rows * d.sc * sizeof(bf16_t)));
 #pragma unroll
                 for (int p = 0; p < TotalPasses; ++p)
                 {
                     const int row_local = p * RowsPerPass + row_base;
-                    if (row_local < valid_rows)
+                    if (FixedScaleTile || row_local < valid_rows)
                     {
-                        if (nb + col_local >= d.n)
+                        if (!FixedScaleTile && nb + col_local >= d.n)
                             continue;
                         const int lds_col = col_local ^ ((row_local & 7) * 4);
-                        const int idx = row_local * BN_Stride + lds_col;
+                        const int idx = row_local * ReductionStride + lds_col;
                         V4 sum        = *reinterpret_cast<const V4*>(&red_lds[idx]);
                         if constexpr (!HalfReduction)
                         {
 #pragma unroll
                             for (int s = 1; s < LSU; ++s)
                             {
-                                const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * BN_Stride) + idx]);
+                                const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * ReductionStride) + idx]);
                                 sum[0] += term[0];
                                 sum[1] += term[1];
                                 sum[2] += term[2];
@@ -2458,11 +2499,14 @@ __builtin_amdgcn_sched_barrier(0);
                         auto* out_row = static_cast<bf16_t*>(d.c) +
                                         static_cast<long long>(mb + row_local) * d.sc;
                         const int n = nb + col_local;
-                        if (n + 3 < d.n)
+                        if (FixedScaleTile || n + 3 < d.n)
                         {
                             using F4 = ext_vector_t<float, 4>;
                             F4 sb;
-                            __builtin_memcpy(&sb, d.scale_b + n, sizeof(sb));
+                            if constexpr (CacheScaleB)
+                                sb = cached_scale_b;
+                            else
+                                __builtin_memcpy(&sb, d.scale_b + n, sizeof(sb));
                             uint64_t packed = 0;
 #pragma unroll
                             for (int c = 0; c < 4; ++c)
@@ -2471,6 +2515,16 @@ __builtin_amdgcn_sched_barrier(0);
                                 const uint16_t value = bit_cast<uint16_t>(int8_nn_scale_bf16(f));
                                 packed |= static_cast<uint64_t>(value) << (c * 16);
                             }
+                            if constexpr (ScaledPairLoad)
+                            {
+                                const unsigned offset = static_cast<unsigned>(
+                                    (row_local * d.sc + n) * sizeof(bf16_t));
+                                asm volatile("buffer_store_dwordx2 %0, %1, %2, 0 offen"
+                                             :
+                                             : "v"(packed), "v"(offset), "s"(output_resource)
+                                             : "memory");
+                            }
+                            else
                             __builtin_memcpy(out_row + n, &packed, sizeof(packed));
                         }
                         else
@@ -2493,6 +2547,31 @@ __builtin_amdgcn_sched_barrier(0);
         }
     }
 };
+
+// Scale-specific M32 fast path keeps B's native matrix LDS reads and XOR reduction.
+struct Int8NNScaledPairDecode : Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, true>
+{
+    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
+    {
+        Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, true>::template operator()<
+            false, false, 0, false, 0, 0, 0, false, true>(args);
+    }
+};
+
+inline float launch_int8_nn_scaled_pair_decode(
+    const std::vector<Int8NNDecodeArgs>& args, const stream_config& s)
+{
+    if (args.empty())
+        return -1;
+    for (const auto& d : args)
+        if (d.scale_mode != 1 || d.m != 32 || d.n % 64 || d.k < 512 || d.k % 256 ||
+            d.sa != d.k || d.sb != d.n || d.sc != d.n ||
+            reinterpret_cast<uintptr_t>(d.a) % 16 || reinterpret_cast<uintptr_t>(d.b) % 16 ||
+            reinterpret_cast<uintptr_t>(d.c) % 8)
+            return launch_int8_nn_grid<32, 64, 256,
+                Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, true>>(args, s);
+    return launch_int8_nn_grid<32, 64, 256, Int8NNScaledPairDecode>(args, s);
+}
 
 template <int BReadMode, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false>
 struct Int8NNWavePrivateSwap32x128 : Int8NNWavePrivateLsuPipeline<32, 128, 2, 2>

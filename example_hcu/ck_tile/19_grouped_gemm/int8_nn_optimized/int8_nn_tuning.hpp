@@ -8,7 +8,7 @@
 
 namespace ck_tile {
 // Upper bound including reserved retired variant IDs.
-inline constexpr int kInt8NNVariantCount = 171;
+inline constexpr int kInt8NNVariantCount = 184;
 // Fixed validated configurations. Retired numeric IDs stay reserved.
 // Tile parameters vary by shape; ordinary dispatch never autotunes.
 inline const char* int8_nn_variant_name(int variant)
@@ -139,6 +139,8 @@ inline const char* int8_nn_variant_name(int variant)
         return "probe_wp_swap_bk64_phased_wait";
     case 170:
         return "probe_wp_swap_bk64_phased_reduce32";
+    case 183:
+        return "scaled_wp_32x64_pair16";
     default:
         return "invalid";
     }
@@ -417,6 +419,8 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_wave_private_swap<2, true, 2, 2, 0, true>(args, s);
     case 170:
         return launch_int8_nn_wave_private_swap_phased_reduce32(args, s);
+    case 183:
+        return launch_int8_nn_scaled_pair_decode(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }
