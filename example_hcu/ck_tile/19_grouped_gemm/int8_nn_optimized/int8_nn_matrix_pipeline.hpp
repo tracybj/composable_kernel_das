@@ -1621,7 +1621,7 @@ struct Int8NNWavePrivateLsuPipeline
     static constexpr int RN            = BN / (WN * 16);
     static constexpr int WaveSlotBytes = (RN == 4) ? 2048 : 1024;
     static constexpr int MainLdsBytes  = Waves * 4 * WaveSlotBytes;
-    static constexpr int BN_Stride     = BN + 4;
+    static constexpr int BN_Stride     = BN;
     static constexpr int RedLdsBytes   = (LSU > 1) ? (LSU * BM * BN_Stride * 4) : 0;
     static constexpr int LdsBytes      = MainLdsBytes > RedLdsBytes ? MainLdsBytes : RedLdsBytes;
     static constexpr int LoadsPerIter  = (RN == 4 ? 2 : 1) + RM;
@@ -2348,7 +2348,9 @@ struct Int8NNWavePrivateLsuPipeline
 #pragma unroll
                             for (int c = 0; c < RN; ++c)
                             {
-                                red_lds[slice_base + m_local * BN_Stride + n_local_base + c * 16] =
+                                const int raw_col = n_local_base + c * 16;
+                                const int lds_col = raw_col ^ ((m_local & 7) * 4);
+                                red_lds[slice_base + m_local * BN_Stride + lds_col] =
                                     acc[r][c][j];
                             }
                         }
@@ -2389,7 +2391,7 @@ __builtin_amdgcn_sched_barrier(0);
                     {
                         if (nb + col_local >= d.n)
                             continue;
-                        const int lds_col = LayoutMode == 3 ? (col_local ^ ((row_local & 7) * 4)) : col_local;
+                        const int lds_col = col_local ^ ((row_local & 7) * 4);
                         const int idx = row_local * BN_Stride + lds_col;
                         V4 sum        = *reinterpret_cast<const V4*>(&red_lds[idx]);
                         if constexpr (!HalfReduction)
@@ -2437,7 +2439,7 @@ __builtin_amdgcn_sched_barrier(0);
                     {
                         if (nb + col_local >= d.n)
                             continue;
-                        const int lds_col = LayoutMode == 3 ? (col_local ^ ((row_local & 7) * 4)) : col_local;
+                        const int lds_col = col_local ^ ((row_local & 7) * 4);
                         const int idx = row_local * BN_Stride + lds_col;
                         V4 sum        = *reinterpret_cast<const V4*>(&red_lds[idx]);
                         if constexpr (!HalfReduction)
