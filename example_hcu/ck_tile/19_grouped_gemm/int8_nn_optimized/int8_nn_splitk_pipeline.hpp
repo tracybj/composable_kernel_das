@@ -76,7 +76,7 @@ inline float launch_int8_nn_splitk(const std::vector<Int8NNDecodeArgs>& args,
                                    hipMemcpyHostToDevice,
                                    s.stream_id_));
     constexpr int bm = Compact ? CompactM : 64, threads = Compact ? 128 : 256;
-    using Compute = Int8NNPrefetchPipeline<bm, 64, Compact ? 1 : 2, 2, 64>;
+    using Compute = Int8NNScalarPrefetchPipeline<bm, 64, Compact ? 1 : 2, 2, 64>;
     const dim3 grid{static_cast<unsigned>((d.n + 63) / 64),
                     static_cast<unsigned>((d.m + bm - 1) / bm),
                     static_cast<unsigned>(segments.size())};

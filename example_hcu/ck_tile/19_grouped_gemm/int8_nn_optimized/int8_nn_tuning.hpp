@@ -15,12 +15,6 @@ inline const char* int8_nn_variant_name(int variant)
 {
     switch (variant)
     {
-    case 1:
-        return "prefetch";
-    case 3:
-        return "prefetch128";
-    case 4:
-        return "prefetch_scalar128";
     case 5:
         return "compact32";
     case 6:
@@ -152,12 +146,6 @@ inline float launch_int8_nn_variant(int variant,
 {
     switch (variant)
     {
-    case 1:
-        return launch_int8_nn_prefetch(args, s);
-    case 3:
-        return launch_int8_nn_prefetch_tile<128, 128, 2, 2>(args, s);
-    case 4:
-        return launch_int8_nn_scalar_prefetch_tile<128, 128, 2, 2>(args, s);
     case 5:
         return launch_int8_nn_scalar_prefetch_tile<16, 32, 1, 2, 32>(args, s);
     case 6:
