@@ -8,7 +8,7 @@
 
 namespace ck_tile {
 // Upper bound including reserved retired variant IDs.
-inline constexpr int kInt8NNVariantCount = 184;
+inline constexpr int kInt8NNVariantCount = 190;
 // Fixed validated configurations. Retired numeric IDs stay reserved.
 // Tile parameters vary by shape; ordinary dispatch never autotunes.
 inline const char* int8_nn_variant_name(int variant)
@@ -135,6 +135,18 @@ inline const char* int8_nn_variant_name(int variant)
         return "probe_wp_swap_bk64_phased_reduce32";
     case 183:
         return "scaled_wp_32x64_pair16";
+    case 184:
+        return "vector_a_wp_32x64_lsu4";
+    case 185:
+        return "v75_epilogue_pipe";
+    case 186:
+        return "v75_epilogue_slc";
+    case 187:
+        return "v75_epilogue_ptr";
+    case 188:
+        return "vector_a_epilogue_pipe";
+    case 189:
+        return "vector_a_epilogue_slc";
     default:
         return "invalid";
     }
@@ -409,6 +421,18 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_wave_private_swap_phased_reduce32(args, s);
     case 183:
         return launch_int8_nn_scaled_pair_decode(args, s);
+    case 184:
+        return launch_int8_nn_vector_a_decode<false, true, true, 0>(args, s);
+    case 185:
+        return launch_int8_nn_vector_a_decode<false, false, false, 1>(args, s);
+    case 186:
+        return launch_int8_nn_vector_a_decode<false, false, false, 2>(args, s);
+    case 187:
+        return launch_int8_nn_vector_a_decode<false, false, false, 3>(args, s);
+    case 188:
+        return launch_int8_nn_vector_a_decode<false, true, false, 1>(args, s);
+    case 189:
+        return launch_int8_nn_vector_a_decode<false, true, false, 2>(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }

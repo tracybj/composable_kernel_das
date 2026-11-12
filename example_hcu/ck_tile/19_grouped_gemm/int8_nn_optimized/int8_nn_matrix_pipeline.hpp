@@ -1760,17 +1760,18 @@ struct Int8NNWavePrivateLsuPipeline
         }
     }
 
-    template <bool SwapOperands = false, bool HalfReduction = false, int BReadMode = 0, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false, bool ScaledPairLoad = false>
+    template <bool SwapOperands = false, bool HalfReduction = false, int BReadMode = 0, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false, bool ScaledPairLoad = false, bool VectorLoadA = false, bool PairK = false, int EpilogueMode = 0>
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
 
     {
         static_assert(!SwapOperands || (BM == 32 && BN == 128 && WN == 2 && LSU == 2));
         static_assert(!HalfReduction || SwapOperands);
         static_assert(!ScaledPairLoad || (BM == 32 && BN == 64 && WN == 1 && LSU == 4));
+        static_assert(!VectorLoadA || (BM == 32 && BN == 64 && WN == 1 && LSU == 4));
         constexpr bool CacheScaleB = ScaledPairLoad;
-        constexpr bool FixedScaleTile = ScaledPairLoad;
+        constexpr bool FixedScaleTile = ScaledPairLoad && !VectorLoadA;
         constexpr int ReductionStride = BN;
-        constexpr int ProbeLoads = LoadsPerIter - (ScaledPairLoad ? 1 : 0);
+        constexpr int ProbeLoads = LoadsPerIter - ((ScaledPairLoad || VectorLoadA) ? 1 : 0);
         constexpr int SharedABytes = LSU * (PairStages ? 4 : 2) * 32 * 32;
         constexpr int HalfRedBytes = BM * BN * sizeof(int);
         constexpr int StorageBytes =
@@ -1942,7 +1943,7 @@ struct Int8NNWavePrivateLsuPipeline
 
 
         auto issue_global = [&](int it, int slot, bool check_k_tail) {
-            const int st = ScaledPairLoad ? (lk + (it / 2) * LSU) * 2 + (it % 2)
+            const int st = (ScaledPairLoad || (VectorLoadA && PairK)) ? (lk + (it / 2) * LSU) * 2 + (it % 2)
                                              : lk + it * LSU;
             const unsigned a_soff = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(st * 32));
             const unsigned b_soff =
@@ -1990,7 +1991,7 @@ struct Int8NNWavePrivateLsuPipeline
                 direct_load_scalar<SlcB>(br, b_vaddr0, b_soff, s_lds);
                 if constexpr (RN > 2)
                     direct_load_scalar<SlcB>(br, b_vaddr1, b_soff, s_lds + 1024u);
-                if constexpr (ScaledPairLoad)
+                if constexpr (ScaledPairLoad || VectorLoadA)
                 {
                     const unsigned row = mb + lane % 16 + ((lane & 16) != 0 ? 16 : 0);
                     const unsigned col = (lane / 32) * 16;
@@ -2026,7 +2027,7 @@ struct Int8NNWavePrivateLsuPipeline
             constexpr int S = decltype(slot_c)::value;
             do_issue_lds_read<S, RN>(q0, q1, b_read_addr0, b_read_addr1);
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-            if constexpr (ScaledPairLoad)
+            if constexpr (ScaledPairLoad || VectorLoadA)
             {
                 const auto data = a_wide[S];
                 const bool high = (lane & 16) != 0;
@@ -2424,33 +2425,88 @@ __builtin_amdgcn_sched_barrier(0);
                             continue;
                         const int lds_col = col_local ^ ((row_local & 7) * 4);
                         const int idx = row_local * ReductionStride + lds_col;
-                        V4 sum        = *reinterpret_cast<const V4*>(&red_lds[idx]);
-                        if constexpr (!HalfReduction)
+                        V4 sum;
+                        if constexpr (EpilogueMode != 0 && LSU == 4 && !HalfReduction)
                         {
-#pragma unroll
-                            for (int s = 1; s < LSU; ++s)
+                            const V4 t0 = *reinterpret_cast<const V4*>(&red_lds[idx]);
+                            const V4 t1 = *reinterpret_cast<const V4*>(&red_lds[1 * (BM * ReductionStride) + idx]);
+                            const V4 t2 = *reinterpret_cast<const V4*>(&red_lds[2 * (BM * ReductionStride) + idx]);
+                            const V4 t3 = *reinterpret_cast<const V4*>(&red_lds[3 * (BM * ReductionStride) + idx]);
+                            sum = V4{t0[0] + t1[0] + t2[0] + t3[0],
+                                     t0[1] + t1[1] + t2[1] + t3[1],
+                                     t0[2] + t1[2] + t2[2] + t3[2],
+                                     t0[3] + t1[3] + t2[3] + t3[3]};
+                        }
+                        else
+                        {
+                            sum = *reinterpret_cast<const V4*>(&red_lds[idx]);
+                            if constexpr (!HalfReduction)
                             {
-                                const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * ReductionStride) + idx]);
-                                sum[0] += term[0];
-                                sum[1] += term[1];
-                                sum[2] += term[2];
-                                sum[3] += term[3];
+#pragma unroll
+                                for (int s = 1; s < LSU; ++s)
+                                {
+                                    const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * ReductionStride) + idx]);
+                                    sum[0] += term[0];
+                                    sum[1] += term[1];
+                                    sum[2] += term[2];
+                                    sum[3] += term[3];
+                                }
                             }
                         }
                         const unsigned vaddr = static_cast<unsigned>(row_local) * sc_bytes +
                                                static_cast<unsigned>(nb + col_local) * 4u;
-                        if (nb + col_local + 4 <= d.n)
+                        if constexpr (EpilogueMode == 3)
                         {
-                            buffer_store_dwordx4(sum, vaddr, cr, 0);
+                            auto* out_row = static_cast<int*>(d.c) + static_cast<long long>(mb + row_local) * d.sc;
+                            if (nb + col_local + 4 <= d.n)
+                            {
+                                __builtin_memcpy(out_row + nb + col_local, &sum, sizeof(sum));
+                            }
+                            else
+                            {
+#pragma unroll
+                                for (int c = 0; c < 4; ++c)
+                                {
+                                    if (nb + col_local + c < d.n)
+                                        out_row[nb + col_local + c] = sum[c];
+                                }
+                            }
+                        }
+                        else if constexpr (EpilogueMode == 2)
+                        {
+                            if (nb + col_local + 4 <= d.n)
+                            {
+                                asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc"
+                                             :
+                                             : "v"(sum), "v"(vaddr), "s"(cr)
+                                             : "memory");
+                            }
+                            else
+                            {
+#pragma unroll
+                                for (int c = 0; c < 4; ++c)
+                                {
+                                    if (nb + col_local + c < d.n)
+                                        buffer_store_int32<0>(
+                                            sum[c], vaddr + static_cast<unsigned>(c * 4), cr, 0);
+                                }
+                            }
                         }
                         else
                         {
-#pragma unroll
-                            for (int c = 0; c < 4; ++c)
+                            if (nb + col_local + 4 <= d.n)
                             {
-                                if (nb + col_local + c < d.n)
-                                    buffer_store_int32<0>(
-                                        sum[c], vaddr + static_cast<unsigned>(c * 4), cr, 0);
+                                buffer_store_dwordx4(sum, vaddr, cr, 0);
+                            }
+                            else
+                            {
+#pragma unroll
+                                for (int c = 0; c < 4; ++c)
+                                {
+                                    if (nb + col_local + c < d.n)
+                                        buffer_store_int32<0>(
+                                            sum[c], vaddr + static_cast<unsigned>(c * 4), cr, 0);
+                                }
                             }
                         }
                     }
@@ -2571,6 +2627,32 @@ inline float launch_int8_nn_scaled_pair_decode(
             return launch_int8_nn_grid<32, 64, 256,
                 Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, true>>(args, s);
     return launch_int8_nn_grid<32, 64, 256, Int8NNScaledPairDecode>(args, s);
+}
+
+template <bool SlcB = false, bool VectorA = true, bool PairK = false, int EpilogueMode = 0>
+struct Int8NNVectorADecode : Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, SlcB>
+{
+    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
+    {
+        Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, SlcB>::template operator()<
+            false, false, 0, false, 0, 0, 0, false, false, VectorA, PairK, EpilogueMode>(args);
+    }
+};
+
+template <bool SlcB = false, bool VectorA = true, bool PairK = false, int EpilogueMode = 0>
+inline float launch_int8_nn_vector_a_decode(
+    const std::vector<Int8NNDecodeArgs>& args, const stream_config& s)
+{
+    if (args.empty())
+        return -1;
+    for (const auto& d : args)
+        if (d.m != 32 || d.k < 512 || d.k % 256 ||
+            d.sa != d.k || d.sb != d.n || d.sc != d.n ||
+            reinterpret_cast<uintptr_t>(d.a) % 16 || reinterpret_cast<uintptr_t>(d.b) % 16 ||
+            reinterpret_cast<uintptr_t>(d.c) % 4)
+            return launch_int8_nn_grid<32, 64, 256,
+                Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, SlcB>>(args, s);
+    return launch_int8_nn_grid<32, 64, 256, Int8NNVectorADecode<SlcB, VectorA, PairK, EpilogueMode>>(args, s);
 }
 
 template <int BReadMode, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false>

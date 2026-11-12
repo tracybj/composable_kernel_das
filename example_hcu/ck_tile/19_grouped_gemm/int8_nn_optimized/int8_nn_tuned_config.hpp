@@ -56,7 +56,7 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         if (m <= 16)
             return 76; // v32_wp_16x64_lsu4
         if (m == 32)
-            return 75; // v32_wp_32x64_lsu4
+            return 189; // vector_a_epilogue_slc: case_0144 (0.4128 ms, 1.042x BlasLt)
         return (g >= 392) ? 92 : 74;
     }
 
