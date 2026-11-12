@@ -69,7 +69,7 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         {
             if (m == 64 && k == 4096 && g >= 12)
                 return 71; // v32_dec_64x128x64_b4: case_0874 (0.144 ms, 1.77x BlasLt)
-            if (m <= 64)
+            if (m <= 64 && k == 4096)
                 return 70; // v32_dec_64x128x64_b1: case_0882, case_0883, case_0892 beat BlasLt!
         }
         else // Scale=1
