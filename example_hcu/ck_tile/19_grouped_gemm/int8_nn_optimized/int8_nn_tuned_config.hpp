@@ -37,7 +37,7 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     {
         // Native matrix reads with 16-byte tail masking for unaligned N
         if ((n == 1232 || n == 3072) && (g == 196 || g == 392))
-            return 92; // matrix_128x128_w4_pad
+            return 205; // matrix_128x128_w4x2_s2: case_0146 (0.769 ms, +17.6%), case_0154, case_0162
         if (scale_mode != 0)
         {
             // Scale=1 Mid-range tuned routes
