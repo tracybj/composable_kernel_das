@@ -22,7 +22,8 @@ template <int BM,
           int EpiTiles      = 2,
           int EpiSwizzle    = 0,
           int LongKPolicy   = 0,
-          int ScaleOutput   = -1>
+          int ScaleOutput   = -1,
+          int VectorStoreC  = 0>
 struct Int8NNMatrixPipeline
 {
     static constexpr int Threads = WM * WN * 64, BK = 32;
@@ -157,6 +158,84 @@ struct Int8NNMatrixPipeline
                 : "memory");
         }
     }
+    template <unsigned ImmOffset, bool Slc = false>
+    CK_TILE_DEVICE static void buffer_store_dwordx2(V2 val, unsigned vaddr, V4 r, unsigned soffset)
+    {
+        if constexpr (Slc)
+        {
+            if constexpr (ImmOffset == 0)
+            {
+                asm volatile("buffer_store_dwordx2 %0, %1, %2, %3 offen slc"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                             : "memory");
+            }
+            else
+            {
+                asm volatile("buffer_store_dwordx2 %0, %1, %2, %3 offen offset:%4 slc"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset), "n"(ImmOffset)
+                             : "memory");
+            }
+        }
+        else
+        {
+            if constexpr (ImmOffset == 0)
+            {
+                asm volatile("buffer_store_dwordx2 %0, %1, %2, %3 offen"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                             : "memory");
+            }
+            else
+            {
+                asm volatile("buffer_store_dwordx2 %0, %1, %2, %3 offen offset:%4"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset), "n"(ImmOffset)
+                             : "memory");
+            }
+        }
+    }
+
+    template <unsigned ImmOffset, bool Slc = false>
+    CK_TILE_DEVICE static void buffer_store_dwordx4(V4 val, unsigned vaddr, V4 r, unsigned soffset)
+    {
+        if constexpr (Slc)
+        {
+            if constexpr (ImmOffset == 0)
+            {
+                asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen slc"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                             : "memory");
+            }
+            else
+            {
+                asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen offset:%4 slc"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset), "n"(ImmOffset)
+                             : "memory");
+            }
+        }
+        else
+        {
+            if constexpr (ImmOffset == 0)
+            {
+                asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset)
+                             : "memory");
+            }
+            else
+            {
+                asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen offset:%4"
+                             :
+                             : "v"(val), "v"(vaddr), "s"(r), "s"(soffset), "n"(ImmOffset)
+                             : "memory");
+            }
+        }
+    }
+
     template <unsigned ImmOffset, bool Slc = false>
     CK_TILE_DEVICE static void buffer_store_int32(int val, unsigned vaddr, V4 r, unsigned soffset)
     {
@@ -533,8 +612,35 @@ struct Int8NNMatrixPipeline
                                 static_cast<unsigned>(r * 16 + j * 4) * sc_bytes);
                             static_for<0, RN, 1>{}([&](auto c_idx) {
                                 constexpr int c = decltype(c_idx)::value;
-                                buffer_store_int32<static_cast<unsigned>(c * 64), UseSlcC>(
-                                    acc[r][c][j], vaddr, cr, soff);
+                                if constexpr (VectorStoreC == 4)
+                                {
+                                    int v0 = acc[r][c][j];
+                                    int v1 = __shfl_xor(v0, 1, 64);
+                                    int v2 = __shfl_xor(v0, 2, 64);
+                                    int v3 = __shfl_xor(v1, 2, 64);
+                                    if ((lane & 3) == 0)
+                                    {
+                                        V4 vec{v0, v1, v2, v3};
+                                        buffer_store_dwordx4<static_cast<unsigned>(c * 64), UseSlcC>(
+                                            vec, vaddr, cr, soff);
+                                    }
+                                }
+                                else if constexpr (VectorStoreC == 2)
+                                {
+                                    int v0 = acc[r][c][j];
+                                    int v1 = __shfl_xor(v0, 1, 64);
+                                    if ((lane & 1) == 0)
+                                    {
+                                        V2 vec{v0, v1};
+                                        buffer_store_dwordx2<static_cast<unsigned>(c * 64), UseSlcC>(
+                                            vec, vaddr, cr, soff);
+                                    }
+                                }
+                                else
+                                {
+                                    buffer_store_int32<static_cast<unsigned>(c * 64), UseSlcC>(
+                                        acc[r][c][j], vaddr, cr, soff);
+                                }
                             });
                         }
                     });
@@ -2748,7 +2854,8 @@ template <int BM            = 256,
           bool Pad          = false,
           int EpiTiles      = 2,
           int EpiSwizzle    = 0,
-          int LongKPolicy   = 0>
+          int LongKPolicy   = 0,
+          int VectorStoreC  = 0>
 inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                    const stream_config& s)
 {
@@ -2780,7 +2887,8 @@ inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                          Pad,
                                          EpiTiles,
                                          EpiSwizzle,
-                                         LongKPolicy>(args, s);
+                                         LongKPolicy,
+                                         VectorStoreC>(args, s);
     }
 
     // Specialize only the three no-spill large-tile schedules used by scale.
@@ -2809,7 +2917,8 @@ inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                                             EpiTiles,
                                                             EpiSwizzle,
                                                             LongKPolicy,
-                                                            1>>(args, s);
+                                                            1,
+                                                            VectorStoreC>>(args, s);
         }
     }
     return launch_int8_nn_grid<BM,
@@ -2828,7 +2937,9 @@ inline float launch_int8_nn_matrix(const std::vector<Int8NNDecodeArgs>& args,
                                                     Pad,
                                                     EpiTiles,
                                                     EpiSwizzle,
-                                                    LongKPolicy>>(args, s);
+                                                    LongKPolicy,
+                                                    -1,
+                                                    VectorStoreC>>(args, s);
 }
 
 template <int BM, int BN, int WM, int WN, int Band = 1, int StoreColumns = 0>

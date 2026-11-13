@@ -29,7 +29,11 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         if (k == 1024 && n == 4096 && m >= 8192 && scale_mode == 0)
             return 201; // case_0138: WM=2,WN=4,Band=1,LongK=11 (+5.0% speedup)
         if (k <= 768)
+        {
+            if (scale_mode == 0 && (m >= 4096 || static_cast<long long>(g) * m >= 32768))
+                return 195; // v32_pf_256_slcc_b2: SLC bypass on C writeback (+3%~16% speedup across large C outputs)
             return (scale_mode == 0) ? 59 : 58;
+        }
         return 58;     // v32_pf_256_noslc_b1: workhorse Ring4Deep Direct Epilogue
     }
 

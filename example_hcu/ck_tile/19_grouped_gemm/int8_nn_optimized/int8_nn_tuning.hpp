@@ -8,7 +8,7 @@
 
 namespace ck_tile {
 // Upper bound including reserved retired variant IDs.
-inline constexpr int kInt8NNVariantCount = 215;
+inline constexpr int kInt8NNVariantCount = 225;
 // Fixed validated configurations. Retired numeric IDs stay reserved.
 // Tile parameters vary by shape; ordinary dispatch never autotunes.
 inline const char* int8_nn_variant_name(int variant)
@@ -193,6 +193,18 @@ inline const char* int8_nn_variant_name(int variant)
         return "matrix_128x128_nb1";
     case 213:
         return "matrix_128x128_nb2";
+    case 215:
+        return "v32_pf_256_slcc_b2_vec2";
+    case 216:
+        return "v32_pf_256_slcc_b2_vec4";
+    case 217:
+        return "v32_pf_256_w2x4_slcc_b1_vec2";
+    case 218:
+        return "v32_pf_256_w2x4_slcc_b1_vec4";
+    case 219:
+        return "v32_pf_256_w2x4_slca_b1_vec2";
+    case 220:
+        return "v32_pf_256_w2x4_slca_b1_vec4";
     default:
         return "invalid";
     }
@@ -525,6 +537,18 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_matrix<128, 128, 2, 2, true, 2, true, false, false, 1, true, 2, 0, 3>(args, s);
     case 213:
         return launch_int8_nn_matrix<128, 128, 2, 2, true, 2, true, false, false, 1, true, 2, 0, 4>(args, s);
+    case 215:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 2, false, 0, 2, 16, 2>(args, s);
+    case 216:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 2, false, 0, 2, 16, 4>(args, s);
+    case 217:
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 16, 2>(args, s);
+    case 218:
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 16, 4>(args, s);
+    case 219:
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 11, 2>(args, s);
+    case 220:
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 11, 4>(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }
