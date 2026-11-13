@@ -21,7 +21,11 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         if (k >= 4096)
             return (scale_mode == 0 && n <= 3072) ? 58 : 63;
         if (k == 1536)
-            return (m >= 16384 && n <= 3072 && scale_mode == 0) ? 58 : 66; // case_0202: v58 (2.75 ms) beats BlasLt (2.87 ms)
+        {
+            if (m >= 16384 && n <= 3072 && scale_mode == 0) return 58;
+            if (scale_mode == 0 && n == 4096 && m >= 4096) return 201; // case_0300..0306 & siblings: WM=2,WN=4,Band=1,LongK=11
+            return 66;
+        }
         if (k <= 768)
             return (scale_mode == 0) ? 59 : 58;
         return 58;     // v32_pf_256_noslc_b1: workhorse Ring4Deep Direct Epilogue
