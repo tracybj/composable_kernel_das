@@ -144,8 +144,13 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     }
     else // Scale=0
     {
-        if (n == 1536 && k == 2048 && m == 32 && g == 8)
-            return 78; // case_0677 (0.0332 ms)
+        if (n == 1536 && k == 2048)
+        {
+            if (m == 32 && g == 8)
+                return 78; // case_0677 (0.0332 ms)
+            if (m <= 16 && g == 8)
+                return 80; // case_0673..0676: v32_wp_16x64_lsu4_slcb (0.0276 ms, +24%~28% speedup)
+        }
         // Scale=0: 64x128 b1 pipeline is the universal high-performing decoder
         return 70;
     }
