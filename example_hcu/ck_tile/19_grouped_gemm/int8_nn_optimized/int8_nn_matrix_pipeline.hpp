@@ -1147,7 +1147,7 @@ struct Int8NNMatrixPipeline
 };
 
 // BK=64 4-Slot Direct-to-LDS Matrix Pipeline for Decode M=1..256 (64x128x64 & 128x128x64)
-template <int BM, int BN, int WM, int WN, int Band = 1>
+template <int BM, int BN, int WM, int WN, int Band = 1, int StoreColumns = 0>
 struct Int8NNDecodeMatrix64Pipeline
 {
     static constexpr int Threads    = WM * WN * 64;
@@ -1227,7 +1227,6 @@ struct Int8NNDecodeMatrix64Pipeline
         }
     }
 
-    template <int StoreColumns = 0>
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
     {
         __shared__ __align__(16) unsigned char storage[LdsBytes];
@@ -1601,18 +1600,67 @@ struct Int8NNDecodeMatrix64Pipeline
     }
 };
 
-// Separate entry type keeps the original DecodeMatrix64 kernel symbol intact.
-template <int BM, int BN, int WM, int WN, int Band, int StoreColumns>
-struct Int8NNDecodeRowColTilePipeline : Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band>
+// Alias for row/col tile decode variant specifying StoreColumns
+template <int BM, int BN, int WM, int WN, int Band = 1, int StoreColumns = 0>
+using Int8NNDecodeRowColTilePipeline = Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band, StoreColumns>;
+
+// Compile-time configuration options for Int8NNWavePrivateLsuPipeline
+struct DefaultWavePrivateOptions
 {
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
-    {
-        Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band>::template operator()<StoreColumns>(args);
-    }
+    static constexpr bool SwapOperands    = false;
+    static constexpr bool HalfReduction   = false;
+    static constexpr int  BReadMode       = 0;
+    static constexpr bool PairStages      = false;
+    static constexpr int  DppMode         = 0;
+    static constexpr int  PrefetchMode    = 0;
+    static constexpr int  LayoutMode      = 0;
+    static constexpr bool PhasedWait      = false;
+    static constexpr bool ScaledPairLoad  = false;
+    static constexpr bool VectorLoadA     = false;
+    static constexpr bool PairK           = false;
+    static constexpr int  EpilogueMode    = 0;
+};
+
+struct ScaledPairDecodeOptions : DefaultWavePrivateOptions
+{
+    static constexpr bool ScaledPairLoad = true;
+};
+
+template <bool VectorA_ = true, bool PairK_ = false, int EpilogueMode_ = 0>
+struct VectorADecodeOptions : DefaultWavePrivateOptions
+{
+    static constexpr bool VectorLoadA  = VectorA_;
+    static constexpr bool PairK        = PairK_;
+    static constexpr int  EpilogueMode = EpilogueMode_;
+};
+
+template <int BReadMode_, bool PairStages_ = false, int DppMode_ = 0, int PrefetchMode_ = 0, int LayoutMode_ = 0, bool PhasedWait_ = false>
+struct WavePrivateSwapOptions : DefaultWavePrivateOptions
+{
+    static constexpr bool SwapOperands    = true;
+    static constexpr bool HalfReduction   = true;
+    static constexpr int  BReadMode       = BReadMode_;
+    static constexpr bool PairStages      = PairStages_;
+    static constexpr int  DppMode         = DppMode_;
+    static constexpr int  PrefetchMode    = PrefetchMode_;
+    static constexpr int  LayoutMode      = LayoutMode_;
+    static constexpr bool PhasedWait      = PhasedWait_;
+};
+
+struct WavePrivateSwapPhasedReduce32Options : DefaultWavePrivateOptions
+{
+    static constexpr bool SwapOperands    = true;
+    static constexpr bool HalfReduction   = false;
+    static constexpr int  BReadMode       = 2;
+    static constexpr bool PairStages      = true;
+    static constexpr int  DppMode         = 2;
+    static constexpr int  PrefetchMode    = 2;
+    static constexpr int  LayoutMode      = 0;
+    static constexpr bool PhasedWait      = true;
 };
 
 // Single-Kernel Zero-Barrier Wave-Private Direct-to-LDS B + Direct-VGPR A + Intra-WG LSU
-template <int BM, int BN, int WN, int LSU, int Band = 1, bool SlcB = false>
+template <int BM, int BN, int WN, int LSU, int Band = 1, bool SlcB = false, class Options = DefaultWavePrivateOptions>
 struct Int8NNWavePrivateLsuPipeline
 {
     static constexpr int Waves         = WN * LSU;
@@ -1760,10 +1808,20 @@ struct Int8NNWavePrivateLsuPipeline
         }
     }
 
-    template <bool SwapOperands = false, bool HalfReduction = false, int BReadMode = 0, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false, bool ScaledPairLoad = false, bool VectorLoadA = false, bool PairK = false, int EpilogueMode = 0>
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
-
     {
+        constexpr bool SwapOperands    = Options::SwapOperands;
+        constexpr bool HalfReduction   = Options::HalfReduction;
+        constexpr int  BReadMode       = Options::BReadMode;
+        constexpr bool PairStages      = Options::PairStages;
+        constexpr int  DppMode         = Options::DppMode;
+        constexpr int  PrefetchMode    = Options::PrefetchMode;
+        constexpr int  LayoutMode      = Options::LayoutMode;
+        constexpr bool PhasedWait      = Options::PhasedWait;
+        constexpr bool ScaledPairLoad  = Options::ScaledPairLoad;
+        constexpr bool VectorLoadA     = Options::VectorLoadA;
+        constexpr bool PairK           = Options::PairK;
+        constexpr int  EpilogueMode    = Options::EpilogueMode;
         static_assert(!SwapOperands || (BM == 32 && BN == 128 && WN == 2 && LSU == 2));
         static_assert(!HalfReduction || SwapOperands);
         static_assert(!ScaledPairLoad || (BM == 32 && BN == 64 && WN == 1 && LSU == 4));
@@ -2604,15 +2662,9 @@ __builtin_amdgcn_sched_barrier(0);
     }
 };
 
-// Scale-specific M32 fast path keeps B's native matrix LDS reads and XOR reduction.
-struct Int8NNScaledPairDecode : Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, true>
-{
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
-    {
-        Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, true>::template operator()<
-            false, false, 0, false, 0, 0, 0, false, true>(args);
-    }
-};
+// Type aliases for wave-private pipeline variants
+using Int8NNScaledPairDecode =
+    Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, true, ScaledPairDecodeOptions>;
 
 inline float launch_int8_nn_scaled_pair_decode(
     const std::vector<Int8NNDecodeArgs>& args, const stream_config& s)
@@ -2630,14 +2682,8 @@ inline float launch_int8_nn_scaled_pair_decode(
 }
 
 template <bool SlcB = false, bool VectorA = true, bool PairK = false, int EpilogueMode = 0>
-struct Int8NNVectorADecode : Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, SlcB>
-{
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
-    {
-        Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, SlcB>::template operator()<
-            false, false, 0, false, 0, 0, 0, false, false, VectorA, PairK, EpilogueMode>(args);
-    }
-};
+using Int8NNVectorADecode =
+    Int8NNWavePrivateLsuPipeline<32, 64, 1, 4, 1, SlcB, VectorADecodeOptions<VectorA, PairK, EpilogueMode>>;
 
 template <bool SlcB = false, bool VectorA = true, bool PairK = false, int EpilogueMode = 0>
 inline float launch_int8_nn_vector_a_decode(
@@ -2656,13 +2702,8 @@ inline float launch_int8_nn_vector_a_decode(
 }
 
 template <int BReadMode, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false>
-struct Int8NNWavePrivateSwap32x128 : Int8NNWavePrivateLsuPipeline<32, 128, 2, 2>
-{
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
-    {
-        Int8NNWavePrivateLsuPipeline<32, 128, 2, 2>::template operator()<true, true, BReadMode, PairStages, DppMode, PrefetchMode, LayoutMode, PhasedWait>(args);
-    }
-};
+using Int8NNWavePrivateSwap32x128 =
+    Int8NNWavePrivateLsuPipeline<32, 128, 2, 2, 1, false, WavePrivateSwapOptions<BReadMode, PairStages, DppMode, PrefetchMode, LayoutMode, PhasedWait>>;
 
 template <int BReadMode, bool PairStages = false, int DppMode = 0, int PrefetchMode = 0, int LayoutMode = 0, bool PhasedWait = false>
 inline float launch_int8_nn_wave_private_swap(const std::vector<Int8NNDecodeArgs>& args,
@@ -2678,14 +2719,8 @@ inline float launch_int8_nn_wave_private_swap(const std::vector<Int8NNDecodeArgs
     return launch_int8_nn_grid<32, 128, 256, Int8NNWavePrivateSwap32x128<BReadMode, PairStages, DppMode, PrefetchMode, LayoutMode, PhasedWait>>(args, s);
 }
 
-struct Int8NNWavePrivateSwapPhasedReduce32 : Int8NNWavePrivateLsuPipeline<32, 128, 2, 2>
-{
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
-    {
-        Int8NNWavePrivateLsuPipeline<32, 128, 2, 2>::template operator()<
-            true, false, 2, true, 2, 2, 0, true>(args);
-    }
-};
+using Int8NNWavePrivateSwapPhasedReduce32 =
+    Int8NNWavePrivateLsuPipeline<32, 128, 2, 2, 1, false, WavePrivateSwapPhasedReduce32Options>;
 
 inline float launch_int8_nn_wave_private_swap_phased_reduce32(
     const std::vector<Int8NNDecodeArgs>& args, const stream_config& s)
@@ -2811,10 +2846,7 @@ inline float launch_int8_nn_decode_matrix64(const std::vector<Int8NNDecodeArgs>&
             if (d.scale_mode != 1 || d.sc % 4 || reinterpret_cast<uintptr_t>(d.c) % 8)
                 return launch_int8_nn_decode_matrix64<BM, BN, WM, WN, Band>(args, s);
 
-    using Pipeline = std::conditional_t<
-        StoreColumns == 0,
-        Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band>,
-        Int8NNDecodeRowColTilePipeline<BM, BN, WM, WN, Band, StoreColumns>>;
+    using Pipeline = Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band, StoreColumns>;
     return launch_int8_nn_grid<BM, BN, WM * WN * 64, Pipeline>(args, s);
 }
 
