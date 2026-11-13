@@ -37,7 +37,20 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     {
         // Native matrix reads with 16-byte tail masking for unaligned N
         if ((n == 1232 || n == 3072) && (g == 196 || g == 392))
-            return 205; // matrix_128x128_w4x2_s2: case_0146 (0.769 ms, +17.6%), case_0154, case_0162
+            return 208; // matrix_128x128_w2x4_s4: case_0146 (0.800 ms), case_0154, case_0162 (2.554 ms, +5.4%)
+
+        // BK=64 decode specialization for M=128, K=2048
+        if (m == 128 && k == 2048 && n == 1024)
+            return 72; // v32_dec_128x128x64_b1: case_0613, case_0622, case_0630, case_0638 (+15%~25% speedup)
+        if (m == 128 && k == 2048 && n == 1536 && (g == 4 || g == 16))
+            return 72; // v32_dec_128x128x64_b1: case_0670, case_0688 (+8%~18% speedup)
+
+        // M=256, N=2048 short K
+        if (m == 256 && n == 2048 && k == 768 && g <= 8 && scale_mode == 0)
+            return 201; // v32_pf_256_w2x4_slca_b1: case_0075 (+10.5% speedup)
+        if (m == 256 && n == 2048 && k == 512 && g <= 8 && scale_mode == 0)
+            return 200; // v32_pf_256_w2x4_slca_b2: case_0034 (+6.3% speedup)
+
         if (scale_mode != 0)
         {
             // Scale=1 Mid-range tuned routes
