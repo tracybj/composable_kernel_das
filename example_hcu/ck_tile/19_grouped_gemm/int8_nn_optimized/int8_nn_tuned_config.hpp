@@ -111,7 +111,7 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
             if (m == 32 && g == 8)
                 return 78;  // case_0677 -> v78
             if (m == 32 && g == 16)
-                return 75;  // case_0668 -> v75
+                return 189; // case_0668 -> v189: vector_a_epilogue_slc (0.0588 ms beats v75 0.0622 ms)
             if (m <= 16 && g == 8)
                 return 76;  // case_0673~0676 -> v76
         }
