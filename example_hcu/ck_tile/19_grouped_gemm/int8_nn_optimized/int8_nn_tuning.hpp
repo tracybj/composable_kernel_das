@@ -29,8 +29,6 @@ inline const char* int8_nn_variant_name(int variant)
         return "vector_m16_k128";
     case 34:
         return "vector_m16_w4";
-    case 35:
-        return "splitk4_vector";
     case 42:
         return "prefill_v7_128x256_w8_b4";
     case 43:
@@ -196,8 +194,6 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_vector_prefetch<16, 64, 1, 4, 128>(args, s);
     case 34:
         return launch_int8_nn_vector_prefetch<16, 64, 1, 4, 64>(args, s);
-    case 35:
-        return launch_int8_nn_splitk_vector<4, 16, 64, 1, 4, 64>(args, s);
     case 42:
         return launch_int8_nn_matrix<128, 256, 2, 4, true, 4, true, false, true, 4>(args, s);
     case 43:
