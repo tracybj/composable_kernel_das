@@ -88,8 +88,8 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     {
         if (g >= 392)
             return 93; // matrix_64x128_w4_pad
-        if (m == 64)
-            return (scale_mode == 0 && k == 4096 && g >= 12) ? 71 : 70; // BM64xBN128 single-CTA M-coverage (+33%~43% speedup)
+        if (m == 64 && k % 64 == 0)
+            return (scale_mode == 0 && k == 4096 && g >= 12) ? 71 : 70; // BM64xBN128 single-CTA M-coverage for aligned K
         if (scale_mode == 0)
         {
             if (m <= 64 && k == 4096)
