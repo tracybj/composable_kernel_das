@@ -19,11 +19,23 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         if (k >= 6144)
             return 63; // v32_pf_256_noslc_nb8: deep K buffering for long K
         if (k >= 4096)
+        {
+            if (scale_mode == 0 && n == 4096)
+                return 65; // v32_pf_256_slca_b1: case_0966 (3.458 ms, 1.022x BlasLt, +2.2% faster)
             return (scale_mode == 0 && n <= 3072) ? 58 : 63;
+        }
+        if (k == 2048 && n == 4096 && scale_mode == 0)
+        {
+            return (g <= 4) ? 66 : 65; // case_0339 (18.137 ms, 0.998x BlasLt), case_0346 (2.293 ms, +1.2% speedup)
+        }
         if (k == 1536)
         {
             if (m >= 16384 && n <= 3072 && scale_mode == 0) return 58;
-            if (scale_mode == 0 && n == 4096 && m >= 4096) return (g <= 8) ? 200 : 201; // case_0300..0306 & siblings: Band=2 for small G, Band=1 for large G
+            if (scale_mode == 0 && n == 4096 && m >= 4096)
+            {
+                if (m == 8192 && g <= 4) return 66; // case_0301 (1.027 ms, 0.983x BlasLt)
+                return (g <= 8) ? 200 : 201; // case_0300..0306 & siblings: Band=2 for small G, Band=1 for large G
+            }
             return 66;
         }
         if (k == 1024 && n == 4096 && m >= 8192 && scale_mode == 0)
@@ -41,6 +53,10 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     // Uses 128x256 tile configurations.
     if (m >= 128)
     {
+        // Specialized 128x128 4-slot Band=2 pipeline for unaligned K=1232, N=3072
+        if (n == 3072 && k == 1232 && (g == 196 || g == 392))
+            return 203; // matrix_128x128_s4_b2: case_0597 (1.3066 ms, +3.8% speedup, 1.628x BlasLt)
+
         // Native matrix reads with 16-byte tail masking for unaligned N
         if ((n == 1232 || n == 3072) && (g == 196 || g == 392))
             return 208; // matrix_128x128_w2x4_s4: case_0146 (0.800 ms), case_0154, case_0162 (2.554 ms, +5.4%)
