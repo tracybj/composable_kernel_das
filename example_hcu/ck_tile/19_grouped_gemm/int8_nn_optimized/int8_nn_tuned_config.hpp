@@ -28,6 +28,8 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
                 return 65; // v32_pf_256_slca_b1: case_0966 (3.458 ms, 1.022x BlasLt, +2.2% faster)
             return (scale_mode == 0 && n <= 3072) ? 58 : 63;
         }
+        if (k == 2048 && n == 8192 && m >= 2048 && scale_mode == 0)
+            return 234; // v32_pf_256_w4x2_slcc_b1_lds20: case_0497 (19.05 ms, 1.112x BlasLt, +10.6%), case_0498 (+7.5%)
         if (k == 2048 && n == 4096 && scale_mode == 0)
         {
             if (m >= 8192 && g >= 8)

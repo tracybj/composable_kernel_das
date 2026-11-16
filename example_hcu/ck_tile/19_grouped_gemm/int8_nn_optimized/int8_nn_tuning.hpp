@@ -229,6 +229,10 @@ inline const char* int8_nn_variant_name(int variant)
         return "v32_pf_256_w4x2_slca_b1_cr23";
     case 232:
         return "v32_pf_256_w4x2_slca_b1_lds20";
+    case 233:
+        return "v32_pf_256_w4x2_noslc_b1_lds20";
+    case 234:
+        return "v32_pf_256_w4x2_slcc_b1_lds20";
     default:
         return "invalid";
     }
@@ -597,6 +601,10 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 0, 2, 11, 23>(args, s);
     case 232:
         return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 0, 2, 11, 20>(args, s);
+    case 233:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 0, 2, 15, 20>(args, s);
+    case 234:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 0, 2, 16, 20>(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }
