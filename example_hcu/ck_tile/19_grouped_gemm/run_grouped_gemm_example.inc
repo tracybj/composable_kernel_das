@@ -496,7 +496,8 @@ float invoke_gemm(int n_warmup,
     if constexpr(std::is_same_v<ADataType, ck_tile::int8_t> &&
                  std::is_same_v<BDataType, ck_tile::int8_t> &&
                  std::is_same_v<AccDataType, int32_t> &&
-                 (std::is_same_v<CDataType, int32_t> || std::is_same_v<CDataType, ck_tile::bf16_t>) &&
+                 (std::is_same_v<CDataType, ck_tile::bf16_t> ||
+                  std::is_same_v<CDataType, ck_tile::fp16_t>) &&
                  std::is_same_v<ALayout, ck_tile::tensor_layout::gemm::RowMajor> &&
                  std::is_same_v<BLayout, ck_tile::tensor_layout::gemm::RowMajor> &&
                  std::is_same_v<CLayout, ck_tile::tensor_layout::gemm::RowMajor> &&
@@ -507,7 +508,7 @@ float invoke_gemm(int n_warmup,
         const bool timed = n_repeat > 0;
         const auto stream = ck_tile::stream_config{
             nullptr, timed, 1, timed ? n_warmup : 0, timed ? n_repeat : 1};
-        if(ck_tile::try_int8_nn_optimized(args, stream, optimized_ms))
+        if(ck_tile::try_int8_nn_optimized<CDataType>(args, stream, optimized_ms))
             return optimized_ms;
     }
 #endif
@@ -726,17 +727,6 @@ int run_grouped_gemm_example_with_layouts(int argc,
     const int kbatch      = arg_parser.get_int("kbatch");
     const bool debug      = arg_parser.get_bool("debug");
     bool validate         = arg_parser.get_bool("validate");
-#if defined(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE) && \
-    defined(CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED)
-    constexpr bool int8_nn_reference_types =
-        std::is_same_v<ADataType, ck_tile::int8_t> &&
-        std::is_same_v<BDataType, ck_tile::int8_t> && std::is_same_v<CDataType, int32_t> &&
-        std::is_same_v<ALayout, ck_tile::tensor_layout::gemm::RowMajor> &&
-        std::is_same_v<BLayout, ck_tile::tensor_layout::gemm::RowMajor> &&
-        std::is_same_v<CLayout, ck_tile::tensor_layout::gemm::RowMajor>;
-    const bool use_int8_gpu_reference = int8_nn_reference_types && validate &&
-                                        std::getenv("CK_INT8_GPU_VALIDATE");
-#endif
     const std::string int4_const = arg_parser.get_str("int4_const");
     const std::string int4_const_a = arg_parser.get_str("int4_const_a");
     const std::string int4_const_b = arg_parser.get_str("int4_const_b");
@@ -803,12 +793,14 @@ int run_grouped_gemm_example_with_layouts(int argc,
     b_k_n_dev_buf.reserve(group_count);
     c_m_n_dev_buf.reserve(group_count);
 
-    const int scale_mode = arg_parser.get_int("scale");
+    constexpr bool is_scaled_int8_nn =
+        std::is_same_v<ADataType, ck_tile::int8_t> && std::is_same_v<BDataType, ck_tile::int8_t> &&
+        (std::is_same_v<CDataType, ck_tile::bf16_t> || std::is_same_v<CDataType, ck_tile::fp16_t>);
     std::vector<std::unique_ptr<ck_tile::DeviceMem>> scale_a_dev_buf;
     std::vector<std::unique_ptr<ck_tile::DeviceMem>> scale_b_dev_buf;
     std::vector<std::vector<float>> scale_a_host;
     std::vector<std::vector<float>> scale_b_host;
-    if(scale_mode == 1)
+    if constexpr(is_scaled_int8_nn)
     {
         scale_a_dev_buf.reserve(group_count);
         scale_b_dev_buf.reserve(group_count);
@@ -889,12 +881,6 @@ int run_grouped_gemm_example_with_layouts(int argc,
             }
             else
             {
-#if defined(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE) && \
-    defined(CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED)
-                if(use_int8_gpu_reference)
-                    a_m_k_tensors[i].SetZero();
-                else
-#endif
                 ck_tile::FillUniformDistributionIntegerValue<ADataType>{-20, 20}(a_m_k_tensors[i]);
             }
         } else {
@@ -930,12 +916,6 @@ int run_grouped_gemm_example_with_layouts(int argc,
             }
             else
             {
-#if defined(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE) && \
-    defined(CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED)
-                if(use_int8_gpu_reference)
-                    b_k_n_tensors[i].SetZero();
-                else
-#endif
                 ck_tile::FillUniformDistributionIntegerValue<BDataType>{-20, 20}(b_k_n_tensors[i]);
             }
         } else {
@@ -994,46 +974,13 @@ int run_grouped_gemm_example_with_layouts(int argc,
         const void* p_b = b_k_n_dev_buf[i]->GetDeviceBuffer();
         void* p_c       = c_m_n_dev_buf[i]->GetDeviceBuffer();
 
-#if defined(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE) && \
-    defined(CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED)
-        if constexpr(int8_nn_reference_types)
-        {
-            if(use_int8_gpu_reference)
-            {
-                int8_nn_reference::initialize(const_cast<void*>(p_a),
-                    a_m_k_tensors[i].mData.size(), 0x11939u + i);
-                int8_nn_reference::initialize(const_cast<void*>(p_b),
-                    b_k_n_tensors[i].mData.size(), 0x23872u + i);
-                if(std::getenv("CK_INT8_CPU_CROSSCHECK"))
-                {
-                    a_m_k_dev_buf[i]->FromDevice(a_m_k_tensors[i].data());
-                    b_k_n_dev_buf[i]->FromDevice(b_k_n_tensors[i].data());
-                }
-            }
-        }
-#endif
 
-        const void* p_sa = (scale_mode == 1) ? scale_a_dev_buf[i]->GetDeviceBuffer() : nullptr;
-        const void* p_sb = (scale_mode == 1) ? scale_b_dev_buf[i]->GetDeviceBuffer() : nullptr;
+        const void* p_sa = is_scaled_int8_nn ? scale_a_dev_buf[i]->GetDeviceBuffer() : nullptr;
+        const void* p_sb = is_scaled_int8_nn ? scale_b_dev_buf[i]->GetDeviceBuffer() : nullptr;
         gemm_descs.push_back(
-            {p_a, p_b, p_c, kbatch, M, N, K, stride_As[i], stride_Bs[i], stride_Cs[i], p_sa, p_sb, scale_mode});
+            {p_a, p_b, p_c, kbatch, M, N, K, stride_As[i], stride_Bs[i], stride_Cs[i], p_sa, p_sb, is_scaled_int8_nn ? 1 : 0});
     }
 
-#if defined(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE) && \
-    defined(CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED)
-    if constexpr(int8_nn_reference_types)
-    {
-        if(use_int8_gpu_reference)
-            if(const char* routes = std::getenv("CK_INT8_NN_SCREEN"))
-                return int8_nn_reference::screen_all(routes, gemm_descs, [&](bool timed) {
-                    return invoke_gemm<GemmConfig, ADataType, BDataType, ck_tile::tuple<>,
-                                       AccDataType, CDataType, ALayout, BLayout,
-                                       ck_tile::tuple<>, CLayout>(timed ? warmup : 0,
-                                                                 timed ? repeat : 0, group_count,
-                                                                 gemm_descs);
-                });
-    }
-#endif
     float ave_time = invoke_gemm<GemmConfig,
                                  ADataType,
                                  BDataType,
@@ -1072,18 +1019,6 @@ int run_grouped_gemm_example_with_layouts(int argc,
         std::cout << "Timing: off, one correctness launch, " << op_name << std::endl;
     }
 
-#if defined(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE) && \
-    defined(CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED)
-    if constexpr(int8_nn_reference_types)
-    {
-        if(use_int8_gpu_reference)
-        {
-            const bool gpu_pass = int8_nn_reference::check_all(gemm_descs);
-            if(!gpu_pass || !std::getenv("CK_INT8_CPU_CROSSCHECK"))
-                return gpu_pass;
-        }
-    }
-#endif
     for(int i = 0; i < group_count; i++)
     {
         c_m_n_dev_buf[i]->FromDevice(c_m_n_tensors[i].data());
@@ -1097,57 +1032,39 @@ int run_grouped_gemm_example_with_layouts(int argc,
 #if defined(CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED)
             if constexpr(std::is_same_v<ADataType, ck_tile::int8_t> &&
                          std::is_same_v<BDataType, ck_tile::int8_t> &&
-                         std::is_same_v<AccDataType, int32_t>)
+                         std::is_same_v<AccDataType, int32_t> &&
+                         (std::is_same_v<CDataType, ck_tile::bf16_t> ||
+                          std::is_same_v<CDataType, ck_tile::fp16_t>))
             {
-                if constexpr(std::is_same_v<CDataType, int32_t>)
-                {
-                    ck_tile::HostTensor<CDataType> reference(ck_tile::host_tensor_descriptor(
-                        Ms[i], Ns[i], stride_Cs[i], is_row_major(CLayout{})));
-                    reference.SetZero();
-                    ck_tile::reference_gemm<ADataType, BDataType, AccDataType, CDataType>(
-                        a_m_k_tensors[i], b_k_n_tensors[i], reference);
-                    std::size_t mismatches = 0;
-                    for(ck_tile::index_t m = 0; m < Ms[i]; ++m)
-                        for(ck_tile::index_t n = 0; n < Ns[i]; ++n)
-                        {
-                            const auto offset = reference.GetOffsetFromMultiIndex(m, n);
-                            mismatches += c_m_n_tensors[i].mData[offset] != reference.mData[offset];
-                        }
-                    pass &= mismatches == 0;
-                    std::cout << "CPU_VERIFY group=" << i << " checked="
-                              << static_cast<std::size_t>(Ms[i]) * Ns[i]
-                              << " mismatches=" << mismatches << " reference=CK_INT32_exact"
-                              << std::endl;
-                    continue;
-                }
-                else if constexpr(std::is_same_v<CDataType, ck_tile::bf16_t>)
-                {
-                    ck_tile::HostTensor<int32_t> ref_acc(ck_tile::host_tensor_descriptor(
-                        Ms[i], Ns[i], stride_Cs[i], is_row_major(CLayout{})));
-                    ref_acc.SetZero();
-                    ck_tile::reference_gemm<ADataType, BDataType, int32_t, int32_t>(
-                        a_m_k_tensors[i], b_k_n_tensors[i], ref_acc);
-                    std::size_t mismatches = 0;
-                    for(ck_tile::index_t m = 0; m < Ms[i]; ++m)
-                        for(ck_tile::index_t n = 0; n < Ns[i]; ++n)
-                        {
-                            const auto offset = ref_acc.GetOffsetFromMultiIndex(m, n);
-                            const float sa = scale_a_host[i][m];
-                            const float sb = scale_b_host[i][n];
-                            const float exp_f = static_cast<float>(ref_acc.mData[offset]) * (sa * sb);
-                            const ck_tile::bf16_t exp_bf = ck_tile::type_convert<ck_tile::bf16_t>(exp_f);
-                            const ck_tile::bf16_t act_bf = c_m_n_tensors[i].mData[offset];
-                            const int diff = std::abs(static_cast<int>(static_cast<uint16_t>(act_bf)) - static_cast<int>(static_cast<uint16_t>(exp_bf)));
-                            if(diff > 1)
-                                ++mismatches;
-                        }
-                    pass &= mismatches == 0;
-                    std::cout << "CPU_VERIFY group=" << i << " checked="
-                              << static_cast<std::size_t>(Ms[i]) * Ns[i]
-                              << " mismatches=" << mismatches << " reference=CK_BF16_scale"
-                              << std::endl;
-                    continue;
-                }
+                ck_tile::HostTensor<int32_t> ref_acc(ck_tile::host_tensor_descriptor(
+                    Ms[i], Ns[i], stride_Cs[i], is_row_major(CLayout{})));
+                ref_acc.SetZero();
+                ck_tile::reference_gemm<ADataType, BDataType, int32_t, int32_t>(
+                    a_m_k_tensors[i], b_k_n_tensors[i], ref_acc);
+                std::size_t mismatches = 0;
+                for(ck_tile::index_t m = 0; m < Ms[i]; ++m)
+                    for(ck_tile::index_t n = 0; n < Ns[i]; ++n)
+                    {
+                        const auto offset = ref_acc.GetOffsetFromMultiIndex(m, n);
+                        const float sa = scale_a_host[i][m];
+                        const float sb = scale_b_host[i][n];
+                        const float exp_f = static_cast<float>(ref_acc.mData[offset]) * (sa * sb);
+                        const CDataType exp_val = ck_tile::type_convert<CDataType>(exp_f);
+                        const CDataType act_val = c_m_n_tensors[i].mData[offset];
+                        const int diff = std::abs(
+                            static_cast<int>(ck_tile::bit_cast<uint16_t>(act_val)) -
+                            static_cast<int>(ck_tile::bit_cast<uint16_t>(exp_val)));
+                        if(diff > 1)
+                            ++mismatches;
+                    }
+                pass &= mismatches == 0;
+                std::cout << "CPU_VERIFY group=" << i << " checked="
+                          << static_cast<std::size_t>(Ms[i]) * Ns[i]
+                          << " mismatches=" << mismatches
+                          << (std::is_same_v<CDataType, ck_tile::bf16_t> ? " reference=CK_BF16_scale"
+                                                                         : " reference=CK_FP16_scale")
+                          << std::endl;
+                continue;
             }
 #endif
             float max_accumulated_value = 0.0f;

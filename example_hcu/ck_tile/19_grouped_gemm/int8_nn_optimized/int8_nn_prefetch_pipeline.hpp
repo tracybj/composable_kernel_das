@@ -8,7 +8,7 @@
 namespace ck_tile {
 // Scalar B LDS transpose with next-K register prefetch. Tile and wave geometry
 // are parameters; compact two-wave configurations reuse this same pipeline.
-template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64>
+template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64, typename OutDataType = bf16_t>
 struct Int8NNScalarPrefetchPipeline
 {
     static constexpr int BK = KB, Pitch = KB + 8;
@@ -136,17 +136,14 @@ struct Int8NNScalarPrefetchPipeline
             block_sync_lds();
         }
         float sb[RN][4];
-        if (d.scale_mode != 0)
+#pragma unroll
+        for (int c = 0; c < RN; ++c)
         {
 #pragma unroll
-            for (int c = 0; c < RN; ++c)
+            for (int j = 0; j < 4; ++j)
             {
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                {
-                    const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                    sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
-                }
+                const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
             }
         }
 #pragma unroll
@@ -155,9 +152,8 @@ struct Int8NNScalarPrefetchPipeline
             const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
             if (m >= d.m)
                 continue;
-            const float sa = (d.scale_mode != 0) ? d.scale_a[m] : 0.0f;
-            auto* out_row_bf16 = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
-            auto* out_row_int  = static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc;
+            const float sa = d.scale_a[m];
+            auto* out_row = static_cast<OutDataType*>(d.c) + static_cast<long long>(m) * d.sc;
 #pragma unroll
             for (int c = 0; c < RN; ++c)
             {
@@ -166,26 +162,21 @@ struct Int8NNScalarPrefetchPipeline
                 {
                     const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
                     if (n < d.n)
-                    {
-                        if (d.scale_mode == 0)
-                            out_row_int[n] = acc[r][c][j];
-                        else
-                            out_row_bf16[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
-                    }
+                        out_row[n] = bit_cast<OutDataType>(scale_elem_to_u16<OutDataType>(acc[r][c][j], sa, sb[c][j]));
                 }
             }
         }
     }
 };
 
-template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64>
+template <typename OutDataType = bf16_t, int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64>
 inline float launch_int8_nn_scalar_prefetch_tile(const std::vector<Int8NNDecodeArgs>& args,
                                                  const stream_config& s)
 {
     return launch_int8_nn_grid<BM,
                                BN,
                                WM * WN * 64,
-                               Int8NNScalarPrefetchPipeline<BM, BN, WM, WN, KB>>(args, s);
+                               Int8NNScalarPrefetchPipeline<BM, BN, WM, WN, KB, OutDataType>>(args, s);
 }
 #ifndef CK_INT8_NN_BM
 #define CK_INT8_NN_BM 64
@@ -196,10 +187,12 @@ inline float launch_int8_nn_scalar_prefetch_tile(const std::vector<Int8NNDecodeA
 #ifndef CK_INT8_NN_BK
 #define CK_INT8_NN_BK 64
 #endif
+template <typename OutDataType = bf16_t>
 inline float launch_int8_nn_scalar_prefetch(const std::vector<Int8NNDecodeArgs>& args,
                                             const stream_config& s)
 {
-    return launch_int8_nn_scalar_prefetch_tile<CK_INT8_NN_BM,
+    return launch_int8_nn_scalar_prefetch_tile<OutDataType,
+                                               CK_INT8_NN_BM,
                                                CK_INT8_NN_BN,
                                                CK_INT8_NN_WM,
                                                CK_INT8_NN_WN,
@@ -214,7 +207,7 @@ namespace ck_tile {
 // One 16-byte global vector replaces four scalar dword loads. Four K rows are
 // transposed within wave registers, then packed B dwords are committed to LDS.
 // The next global tile is prefetched while current LDS operands feed MMAC.
-template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int BK = 64>
+template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int BK = 64, typename OutDataType = bf16_t>
 struct Int8NNVectorPrefetchPipeline
 {
     static constexpr int Threads = 64 * WM * WN, Step = Threads * 16, Pitch = BK + 8;
@@ -314,17 +307,14 @@ struct Int8NNVectorPrefetchPipeline
             block_sync_lds();
         }
         float sb[RN][4];
-        if (d.scale_mode != 0)
+#pragma unroll
+        for (int c = 0; c < RN; ++c)
         {
 #pragma unroll
-            for (int c = 0; c < RN; ++c)
+            for (int j = 0; j < 4; ++j)
             {
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                {
-                    const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                    sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
-                }
+                const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
+                sb[c][j] = (n < d.n) ? d.scale_b[n] : 0.0f;
             }
         }
 #pragma unroll
@@ -333,9 +323,8 @@ struct Int8NNVectorPrefetchPipeline
             const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
             if (m >= d.m)
                 continue;
-            const float sa = (d.scale_mode != 0) ? d.scale_a[m] : 0.0f;
-            auto* out_row_bf16 = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
-            auto* out_row_int  = static_cast<int*>(d.c) + static_cast<long long>(m) * d.sc;
+            const float sa = d.scale_a[m];
+            auto* out_row = static_cast<OutDataType*>(d.c) + static_cast<long long>(m) * d.sc;
 #pragma unroll
             for (int c = 0; c < RN; ++c)
             {
@@ -344,18 +333,13 @@ struct Int8NNVectorPrefetchPipeline
                 {
                     const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
                     if (n < d.n)
-                    {
-                        if (d.scale_mode == 0)
-                            out_row_int[n] = acc[r][c][j];
-                        else
-                            out_row_bf16[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
-                    }
+                        out_row[n] = bit_cast<OutDataType>(scale_elem_to_u16<OutDataType>(acc[r][c][j], sa, sb[c][j]));
                 }
             }
         }
     }
 };
-template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int BK = 64>
+template <typename OutDataType = bf16_t, int BM = 64, int BN = 64, int WM = 2, int WN = 2, int BK = 64>
 inline float launch_int8_nn_vector_prefetch(const std::vector<Int8NNDecodeArgs>& args,
                                             const stream_config& s)
 {
@@ -363,12 +347,12 @@ inline float launch_int8_nn_vector_prefetch(const std::vector<Int8NNDecodeArgs>&
     {
         if (reinterpret_cast<std::uintptr_t>(d.a) % 16 ||
             reinterpret_cast<std::uintptr_t>(d.b) % 16 || d.k % 16 || d.n % 16)
-            return launch_int8_nn_mmac(args, s);
+            return launch_int8_nn_mmac<OutDataType>(args, s);
     }
     return launch_int8_nn_grid<BM,
                                BN,
                                WM * WN * 64,
-                               Int8NNVectorPrefetchPipeline<BM, BN, WM, WN, BK>>(args, s);
+                               Int8NNVectorPrefetchPipeline<BM, BN, WM, WN, BK, OutDataType>>(args, s);
 }
 } // namespace ck_tile
 

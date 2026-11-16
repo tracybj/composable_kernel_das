@@ -7,7 +7,7 @@
 namespace ck_tile {
 // NN-only block pipeline: coalesced global vectors -> A LDS / transposed B LDS
 // -> packed MMAC operands. Four waves cover a 64x64 output tile.
-template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64>
+template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64, typename OutDataType = bf16_t>
 struct Int8NNMmacPipeline
 {
     static constexpr int BK = KB, Pitch = KB + 8;
@@ -69,26 +69,6 @@ for (int l = tid * 4; l < BK * BN; l += 256 * 4)
             }
             block_sync_lds();
         }
-        if (d.scale_mode == 0)
-        {
-#pragma unroll
-            for (int r = 0; r < RM; ++r)
-            {
-                const int m = mb + wm * RM * 16 + r * 16 + lane % 16;
-#pragma unroll
-                for (int c = 0; c < RN; ++c)
-                {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                    {
-                        const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
-                        if (m < d.m && n < d.n)
-                            static_cast<int*>(d.c)[static_cast<long long>(m) * d.sc + n] = acc[r][c][j];
-                    }
-                }
-            }
-        }
-        else
         {
             float sb[RN][4];
 #pragma unroll
@@ -108,7 +88,7 @@ for (int l = tid * 4; l < BK * BN; l += 256 * 4)
                 if (m >= d.m)
                     continue;
                 const float sa = d.scale_a[m];
-                auto* out_row = static_cast<bf16_t*>(d.c) + static_cast<long long>(m) * d.sc;
+                auto* out_row = static_cast<OutDataType*>(d.c) + static_cast<long long>(m) * d.sc;
 #pragma unroll
                 for (int c = 0; c < RN; ++c)
                 {
@@ -118,7 +98,7 @@ for (int l = tid * 4; l < BK * BN; l += 256 * 4)
                         const int n = nb + wn * RN * 16 + c * 16 + lane / 16 + j * 4;
                         if (n < d.n)
                         {
-                            out_row[n] = bit_cast<bf16_t>(scale_elem_to_bf16(acc[r][c][j], sa, sb[c][j]));
+                            out_row[n] = bit_cast<OutDataType>(scale_elem_to_u16<OutDataType>(acc[r][c][j], sa, sb[c][j]));
                         }
                     }
                 }
@@ -127,11 +107,11 @@ for (int l = tid * 4; l < BK * BN; l += 256 * 4)
     }
 };
 
-template <int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64>
+template <typename OutDataType = bf16_t, int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64>
 inline float launch_int8_nn_mmac_tile(const std::vector<Int8NNDecodeArgs>& args,
                                       const stream_config& s)
 {
-    return launch_int8_nn_grid<BM, BN, 256, Int8NNMmacPipeline<BM, BN, WM, WN, KB>>(args, s);
+    return launch_int8_nn_grid<BM, BN, 256, Int8NNMmacPipeline<BM, BN, WM, WN, KB, OutDataType>>(args, s);
 }
 #ifndef CK_INT8_NN_BM
 #define CK_INT8_NN_BM 64
@@ -142,9 +122,11 @@ inline float launch_int8_nn_mmac_tile(const std::vector<Int8NNDecodeArgs>& args,
 #ifndef CK_INT8_NN_BK
 #define CK_INT8_NN_BK 64
 #endif
+template <typename OutDataType = bf16_t>
 inline float launch_int8_nn_mmac(const std::vector<Int8NNDecodeArgs>& args, const stream_config& s)
 {
-    return launch_int8_nn_mmac_tile<CK_INT8_NN_BM,
+    return launch_int8_nn_mmac_tile<OutDataType,
+                                    CK_INT8_NN_BM,
                                     CK_INT8_NN_BN,
                                     CK_INT8_NN_WM,
                                     CK_INT8_NN_WN,

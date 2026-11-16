@@ -42,10 +42,10 @@ int grouped_gemm_example_run_int8(std::string a_layout, std::string b_layout, in
 {
     using Row = ck_tile::tensor_layout::gemm::RowMajor;
     auto [result, arg_parser] = create_args(argc, argv);
-    const int scale_mode = result ? arg_parser.get_int("scale") : 0;
+    const std::string out_prec = result ? arg_parser.get_str("out_prec") : "bf16";
     if(a_layout == "R" && b_layout == "R")
     {
-        if(scale_mode == 1)
+        if(out_prec == "bf16")
         {
             return run_grouped_gemm_example_with_layouts<GroupedGemmInt8NNConfig,
                                                          ck_tile::int8_t,
@@ -56,8 +56,18 @@ int grouped_gemm_example_run_int8(std::string a_layout, std::string b_layout, in
                                                          Row,
                                                          Row>(argc, argv);
         }
-        return run_gemm_example_prec_type<GroupedGemmInt8NNConfig, ck_tile::int8_t>(
-            a_layout, b_layout, argc, argv);
+        if(out_prec == "fp16")
+        {
+            return run_grouped_gemm_example_with_layouts<GroupedGemmInt8NNConfig,
+                                                         ck_tile::int8_t,
+                                                         ck_tile::int8_t,
+                                                         ck_tile::fp16_t,
+                                                         int32_t,
+                                                         Row,
+                                                         Row,
+                                                         Row>(argc, argv);
+        }
+        throw std::invalid_argument("Unsupported out_prec for INT8 NN: " + out_prec);
     }
     return run_gemm_example_prec_type<GemmConfigComputeV7<ck_tile::int8_t>, ck_tile::int8_t>(
         a_layout, b_layout, argc, argv);

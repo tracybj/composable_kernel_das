@@ -4,20 +4,29 @@
 #include "ck_tile/core.hpp"
 #include "ck_tile/host.hpp"
 #include <hip/hip_runtime.h>
+#include <type_traits>
 #include <vector>
 namespace ck_tile {
-// Preserve STANDARD BF16 RNE, including NaN sign/payload/sticky bits, without
-// splitting and restoring EXEC for each runtime output element.
-CK_TILE_DEVICE bf16_t int8_nn_scale_bf16(float value)
+// Convert float to OutDataType (bf16_t or fp16_t/half_t).
+// Preserve STANDARD BF16 RNE without splitting and restoring EXEC per element.
+template <typename OutDataType>
+CK_TILE_DEVICE OutDataType int8_nn_scale_out(float value)
 {
+    if constexpr (std::is_same_v<OutDataType, bf16_t>)
+    {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__)) && \
     CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD
-    uint32_t bits = bit_cast<uint32_t>(value);
-    bits += 0x7fffU + ((bits >> 16) & 1U);
-    return bit_cast<bf16_t>(static_cast<uint16_t>(bits >> 16));
+        uint32_t bits = bit_cast<uint32_t>(value);
+        bits += 0x7fffU + ((bits >> 16) & 1U);
+        return bit_cast<bf16_t>(static_cast<uint16_t>(bits >> 16));
 #else
-    return type_convert<bf16_t>(value);
+        return type_convert<bf16_t>(value);
 #endif
+    }
+    else
+    {
+        return type_convert<OutDataType>(value);
+    }
 }
 
 struct Int8NNDecodeArgs
@@ -27,7 +36,6 @@ struct Int8NNDecodeArgs
     void* c;
     const float* scale_a;
     const float* scale_b;
-    int scale_mode;
     int m, n, k, sa, sb, sc;
 };
 } // namespace ck_tile
