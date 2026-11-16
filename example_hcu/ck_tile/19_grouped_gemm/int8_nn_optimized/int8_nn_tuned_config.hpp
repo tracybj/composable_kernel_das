@@ -64,7 +64,7 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     {
         // Specialized 128x128 4-slot Band=2 pipeline for unaligned K=1232, N=3072
         if (n == 3072 && k == 1232 && (g == 196 || g == 392))
-            return 203; // matrix_128x128_s4_b2: case_0597 (1.3066 ms, +3.8% speedup, 1.628x BlasLt)
+            return 203; // matrix_128x128_s4_b2: handles K=1232 tail for both Scale=0 and Scale=1
 
         // Native matrix reads with 16-byte tail masking for unaligned N
         if ((n == 1232 || n == 3072) && (g == 196 || g == 392))
@@ -91,6 +91,8 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
                 return 57; // case_1025 -> 57
             if (m == 256 && n == 4096 && k == 7168)
                 return (g <= 8) ? 56 : 69; // case_1095 -> 56, case_1104 -> 69
+            if (m == 256 && k <= 1536)
+                return (n == 2048 && g >= 32) ? 67 : 56; // +15%~+35% over v69 across Scale=1 K<=1536
         }
         if (m == 128 && k <= 1536 && (scale_mode != 0 || (n == 2048 && g <= 8)))
             return 67; // v32_pf_128_noslc_b1: +13%~+36% across Scale=1 K<=1536, +6%~+18% Scale=0 N=2048 G<=8
@@ -115,7 +117,7 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     {
         if (g >= 392)
             return 93; // matrix_64x128_w4_pad
-        if (k % 64 != 0)
+        if (k % 64 != 0 || (scale_mode != 0 && k == 1536 && m <= 16 && g <= 16))
             return (m <= 16) ? 73 : 74;
         return 70; // v32_dec_64x128x64_b1: unified zero-K-reduction winner across K in {1536, 3072, 4096}, M<=64, Scale=0/1
     }
@@ -150,11 +152,7 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         if (m == 8)
             return (n >= 4096) ? 109 : 70;
         if (m <= 64)
-        {
-            if (m == 32 && n <= 2048)
-                return 74; // v32_wp_32x128_lsu2
-            return 109;    // rowcol_decode_tile4 (64x128 with StoreColumns=4)
-        }
+            return 109; // rowcol_decode_tile4 (64x128 with StoreColumns=4): +33%~+49% on M=32 N=2048 K=4096 s1
         return 70;
     }
     else // Scale=0
