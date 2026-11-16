@@ -152,7 +152,11 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         if (m == 8)
             return (n >= 4096) ? 109 : 70;
         if (m <= 64)
-            return 109; // rowcol_decode_tile4 (64x128 with StoreColumns=4): +33%~+49% on M=32 N=2048 K=4096 s1
+        {
+            if (m == 32 && n <= 2048 && k <= 768)
+                return 74; // v32_wp_32x128_lsu2: short-K <=768 beats BK64 v109
+            return 109; // rowcol_decode_tile4 (64x128 with StoreColumns=4): +17%~+31% on K>=1536 M=32 N<=2048 s1
+        }
         return 70;
     }
     else // Scale=0
