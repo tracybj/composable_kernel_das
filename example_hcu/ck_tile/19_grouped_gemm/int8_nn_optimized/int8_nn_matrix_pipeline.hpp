@@ -517,74 +517,89 @@ struct Int8NNMatrixPipeline
             const int wn_s   = wave_s % WN;
             const int mb_s   = __builtin_amdgcn_readfirstlane(mb);
             const int nb_s   = __builtin_amdgcn_readfirstlane(nb);
-            constexpr int LdsEpiPitch    = 36;
-            constexpr int LdsEpiWaveInts = 16 * LdsEpiPitch;
-            auto* epi = reinterpret_cast<int*>(storage) + wave_s * LdsEpiWaveInts;
-            using F4 = ext_vector_t<float, 4>;
-            F4 scale_b4[RN / 2];
-#pragma unroll
-            for (int c0 = 0; c0 < RN; c0 += 2)
-            {
-                const int epi_col = (lane * 4) % 32;
-                const int n = nb_s + wn_s * RN * 16 + c0 * 16 + epi_col;
-                scale_b4[c0 / 2] = SlicedScaleTilePolicy<4>::load_scale_b_vector(d.scale_b, n, d.n);
-            }
+            constexpr int LdsEpiPitch   = 40; // uint16_t elements (80 bytes/row, 16B aligned)
+            constexpr int LdsEpiWaveU16 = 16 * LdsEpiPitch;
+            static_assert(2 * WM * WN * LdsEpiWaveU16 * static_cast<int>(sizeof(uint16_t)) <= LdsBytes);
+            auto* epi0 = reinterpret_cast<uint16_t*>(storage) + wave_s * (2 * LdsEpiWaveU16);
+            auto* epi1 = epi0 + LdsEpiWaveU16;
+
+            float sa_r[RM];
+            const int m_acc = mb_s + wm_s * RM * 16 + (lane % 16);
 #pragma unroll
             for (int r = 0; r < RM; ++r)
             {
-                float scale_a2[2];
-#pragma unroll
-                for (int q = 0; q < 2; ++q)
+                const int m = m_acc + r * 16;
+                sa_r[r]     = (m < d.m) ? d.scale_a[m] : 0.0f;
+            }
+
+            const int epi_row = lane / 4;
+            const int epi_col = (lane % 4) * 8;
+            auto read_store_tile_16b = [&](int r, int c0, const uint16_t* src) {
+                const int m = mb_s + wm_s * RM * 16 + r * 16 + epi_row;
+                const int n = nb_s + wn_s * RN * 16 + c0 * 16 + epi_col;
+                V4 v128;
+                __builtin_memcpy(&v128, src + epi_row * LdsEpiPitch + epi_col, sizeof(v128));
+                if (m < d.m)
                 {
-                    const int epi_row = (lane * 4 + q * 256) / 32;
-                    const int m = mb_s + wm_s * RM * 16 + r * 16 + epi_row;
-                    scale_a2[q] = m < d.m ? d.scale_a[m] : 0.0f;
+                    auto* out_row = static_cast<OutDataType*>(d.c) + static_cast<long long>(m) * d.sc;
+                    if (!Pad || n + 7 < d.n)
+                    {
+                        __builtin_memcpy(out_row + n, &v128, sizeof(v128));
+                    }
+                    else
+                    {
+                        uint16_t vals[8];
+                        __builtin_memcpy(vals, &v128, sizeof(vals));
+#pragma unroll
+                        for (int k = 0; k < 8; ++k)
+                        {
+                            if (n + k < d.n)
+                                out_row[n + k] = bit_cast<OutDataType>(vals[k]);
+                        }
+                    }
                 }
+            };
+
+            static_assert(RM % 2 == 0);
 #pragma unroll
-                for (int c0 = 0; c0 < RN; c0 += 2)
+            for (int c0 = 0; c0 < RN; c0 += 2)
+            {
+                float sb[2][4];
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
                 {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        const int n = nb_s + wn_s * RN * 16 + (c0 + c) * 16 + (lane / 16) + j * 4;
+                        sb[c][j]    = (n < d.n) ? d.scale_b[n] : 0.0f;
+                    }
+                }
+                auto write_tile_u16 = [&](int r, uint16_t* dst) {
+                    const float sa     = sa_r[r];
+                    const int row_base = (lane % 16) * LdsEpiPitch + (lane / 16);
 #pragma unroll
                     for (int c = 0; c < 2; ++c)
                     {
 #pragma unroll
                         for (int j = 0; j < 4; ++j)
-                            epi[(lane % 16) * LdsEpiPitch + c * 16 + lane / 16 + j * 4] =
-                                acc[r][c0 + c][j];
-                    }
-                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#pragma unroll
-                    for (int q = 0; q < 2; ++q)
-                    {
-                        const int linear = lane * 4 + q * 256, epi_row = linear / 32,
-                                  epi_col = linear % 32;
-                        V4 v;
-                        __builtin_memcpy(&v, epi + epi_row * LdsEpiPitch + epi_col, sizeof(v));
-                        const int m = mb_s + wm_s * RM * 16 + r * 16 + epi_row,
-                                  n = nb_s + wn_s * RN * 16 + c0 * 16 + epi_col;
-                        if (m < d.m)
                         {
-                            const float sa = scale_a2[q];
-                            auto* out_row = static_cast<OutDataType*>(d.c) + static_cast<long long>(m) * d.sc;
-                            if (!Pad || n + 3 < d.n)
-                            {
-                                const uint64_t p64 = scale_vec4_to_u16x4_packed<OutDataType>(v, sa, scale_b4[c0 / 2]);
-                                __builtin_memcpy(out_row + n, &p64, sizeof(p64));
-                            }
-                            else
-                            {
-#pragma unroll
-                                for (int k = 0; k < 4; ++k)
-                                {
-                                    if (n + k < d.n)
-                                    {
-                                        out_row[n + k] = bit_cast<OutDataType>(
-                                            scale_elem_to_u16<OutDataType>(v[k], sa, scale_b4[c0 / 2][k]));
-                                    }
-                                }
-                            }
+                            dst[row_base + c * 16 + j * 4] =
+                                scale_elem_to_u16<OutDataType>(acc[r][c0 + c][j], sa, sb[c][j]);
                         }
                     }
+                };
+#pragma unroll
+                for (int r = 0; r < RM; r += 2)
+                {
+                    write_tile_u16(r, epi0);
+                    write_tile_u16(r + 1, epi1);
+                    asm volatile("s_waitcnt lgkmcnt(8)" ::: "memory");
+                    read_store_tile_16b(r, c0, epi0);
                     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    read_store_tile_16b(r + 1, c0, epi1);
+                    if (r + 2 < RM || c0 + 2 < RN)
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                 }
             }
         }
