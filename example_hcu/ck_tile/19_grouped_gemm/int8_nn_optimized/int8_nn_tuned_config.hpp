@@ -23,7 +23,7 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         if (k == 1536)
         {
             if (m >= 16384 && n <= 3072 && scale_mode == 0) return 58;
-            if (scale_mode == 0 && n == 4096 && m >= 4096) return 201; // case_0300..0306 & siblings: WM=2,WN=4,Band=1,LongK=11
+            if (scale_mode == 0 && n == 4096 && m >= 4096) return (g <= 8) ? 200 : 201; // case_0300..0306 & siblings: Band=2 for small G, Band=1 for large G
             return 66;
         }
         if (k == 1024 && n == 4096 && m >= 8192 && scale_mode == 0)
@@ -88,17 +88,15 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     {
         if (g >= 392)
             return 93; // matrix_64x128_w4_pad
+        if (m == 64)
+            return (scale_mode == 0 && k == 4096 && g >= 12) ? 71 : 70; // BM64xBN128 single-CTA M-coverage (+33%~43% speedup)
         if (scale_mode == 0)
         {
-            if (m == 64 && k == 4096 && g >= 12)
-                return 71; // v32_dec_64x128x64_b4: case_0874 (0.144 ms, 1.77x BlasLt)
             if (m <= 64 && k == 4096)
                 return 70; // v32_dec_64x128x64_b1: case_0882, case_0883, case_0892 beat BlasLt!
         }
         else // Scale=1
         {
-            if (m == 64 && k == 4096)
-                return 109; // rowcol_decode_tile4: case_0874, case_0883, case_0892 (0.141 ms, 1.80x BlasLt)
             if (m == 32 && k == 4096)
                 return 78;  // case_0882 -> 78
             if (m <= 16 && k == 4096)
