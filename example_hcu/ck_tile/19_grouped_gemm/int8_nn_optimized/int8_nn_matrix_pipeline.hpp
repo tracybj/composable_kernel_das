@@ -451,7 +451,8 @@ struct Int8NNMatrixPipeline
 #pragma unroll
                     for (int c = 0; c < RN; ++c)
                     {
-                        if constexpr (ScaleOutput == 1 || VectorStoreC == 16 || VectorStoreC == 17)
+                        if constexpr (ScaleOutput == 1 || VectorStoreC == 16 || VectorStoreC == 17 ||
+                                      VectorStoreC == 20)
                             WarpGemmAttributeMmacImplI8I8I32M16N16K32{}(acc[r][c], av[r], bv[c]);
                         else
                             WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][c], av[r], bv[c]);
@@ -599,7 +600,7 @@ struct Int8NNMatrixPipeline
                     }
                 }
             }
-            else if constexpr (VectorStoreC == 16 || VectorStoreC == 17)
+            else if constexpr (VectorStoreC == 16 || VectorStoreC == 17 || VectorStoreC == 20)
             {
                 const int wave_s = __builtin_amdgcn_readfirstlane(wave);
                 const int wm_s   = wave_s / WN;
@@ -653,6 +654,67 @@ struct Int8NNMatrixPipeline
                 const int epi_col0 = static_cast<int>((lane % 8) * 4);
                 const int epi_off0 = epi_row0 * LdsEpiPitch + epi_col0;
                 const int epi_off1 = (epi_row0 + 8) * LdsEpiPitch + epi_col0;
+                if constexpr (VectorStoreC == 20 && RN == 4 && LdsEpiBufs == 2)
+                {
+                    auto lds_write_row = [&](auto r_idx) {
+                        constexpr int r = decltype(r_idx)::value;
+                        static_for<0, 2, 1>{}([&](auto b_idx) {
+                            constexpr int b  = decltype(b_idx)::value;
+                            constexpr int c0 = b * 2;
+                            auto* ep         = epi + b * LdsEpiTileInts;
+                            static_for<0, 2, 1>{}([&](auto c_idx) {
+                                constexpr int c = decltype(c_idx)::value;
+#pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    ep[(lane % 16) * LdsEpiPitch + c * 16 + lane / 16 + j * 4] =
+                                        acc[r][c0 + c][j];
+                            });
+                        });
+                    };
+                    lds_write_row(number<0>{});
+                    static_for<0, RM, 1>{}([&](auto r_idx) {
+                        constexpr int r = decltype(r_idx)::value;
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        V4 v00, v01, v10, v11;
+                        __builtin_memcpy(&v00, epi + epi_off0, sizeof(v00));
+                        __builtin_memcpy(&v01, epi + epi_off1, sizeof(v01));
+                        __builtin_memcpy(&v10, epi + LdsEpiTileInts + epi_off0, sizeof(v10));
+                        __builtin_memcpy(&v11, epi + LdsEpiTileInts + epi_off1, sizeof(v11));
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        if constexpr (r + 1 < RM)
+                            lds_write_row(number<r + 1>{});
+                        if (r * 16 + 15 < rem_rows)
+                        {
+                            const unsigned soff0 = __builtin_amdgcn_readfirstlane(
+                                static_cast<unsigned>(r * 16) * sc_bytes);
+                            const unsigned soff1 = __builtin_amdgcn_readfirstlane(
+                                static_cast<unsigned>(r * 16 + 8) * sc_bytes);
+                            buffer_store_dwordx4<0u, UseSlcC>(v00, vaddr, cr, soff0);
+                            buffer_store_dwordx4<0u, UseSlcC>(v01, vaddr, cr, soff1);
+                            buffer_store_dwordx4<128u, UseSlcC>(v10, vaddr, cr, soff0);
+                            buffer_store_dwordx4<128u, UseSlcC>(v11, vaddr, cr, soff1);
+                        }
+                        else
+                        {
+                            const unsigned soff0 = __builtin_amdgcn_readfirstlane(
+                                static_cast<unsigned>(r * 16) * sc_bytes);
+                            const unsigned soff1 = __builtin_amdgcn_readfirstlane(
+                                static_cast<unsigned>(r * 16 + 8) * sc_bytes);
+                            if (r * 16 + static_cast<int>(lane / 8) < rem_rows)
+                            {
+                                buffer_store_dwordx4<0u, UseSlcC>(v00, vaddr, cr, soff0);
+                                buffer_store_dwordx4<128u, UseSlcC>(v10, vaddr, cr, soff0);
+                            }
+                            if (r * 16 + 8 + static_cast<int>(lane / 8) < rem_rows)
+                            {
+                                buffer_store_dwordx4<0u, UseSlcC>(v01, vaddr, cr, soff1);
+                                buffer_store_dwordx4<128u, UseSlcC>(v11, vaddr, cr, soff1);
+                            }
+                        }
+                    });
+                }
+                else
+                {
                 lds_write_epi(number<0>{});
                 static_for<0, TotalEpiTiles, 1>{}([&](auto t_idx) {
                     constexpr int t   = decltype(t_idx)::value;
@@ -724,6 +786,7 @@ struct Int8NNMatrixPipeline
                     if constexpr (t + 1 < TotalEpiTiles && LdsEpiBufs == 1)
                         lds_write_epi(number<t + 1>{});
                 });
+                }
             }
             else
             {
