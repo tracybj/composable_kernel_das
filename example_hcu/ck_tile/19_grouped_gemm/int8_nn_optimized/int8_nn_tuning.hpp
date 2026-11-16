@@ -194,17 +194,25 @@ inline const char* int8_nn_variant_name(int variant)
     case 213:
         return "matrix_128x128_nb2";
     case 215:
-        return "v32_pf_256_slcc_b2_vec2";
+        return "v32_pf_256_w2x4_slca_b1_lds16";
     case 216:
-        return "v32_pf_256_slcc_b2_vec4";
+        return "v32_pf_256_w2x4_slcac_b1_lds16";
     case 217:
-        return "v32_pf_256_w2x4_slcc_b1_vec2";
+        return "v32_pf_256_w2x4_slcc_b1_lds16";
     case 218:
-        return "v32_pf_256_w2x4_slcc_b1_vec4";
+        return "v32_pf_256_w2x4_noslc_b1_lds16";
     case 219:
-        return "v32_pf_256_w2x4_slca_b1_vec2";
+        return "v32_pf_256_w2x4_slca_b1_gds17";
     case 220:
-        return "v32_pf_256_w2x4_slca_b1_vec4";
+        return "v32_pf_256_w2x4_slcac_b1_gds17";
+    case 221:
+        return "v32_pf_256_w2x4_slcc_b1_gds17";
+    case 222:
+        return "v32_pf_256_w4x2_slca_nb8";
+    case 223:
+        return "v32_pf_256_w4x2_slcc_nb8";
+    case 224:
+        return "v32_pf_256_w4x2_slcc_b1";
     default:
         return "invalid";
     }
@@ -538,17 +546,25 @@ inline float launch_int8_nn_variant(int variant,
     case 213:
         return launch_int8_nn_matrix<128, 128, 2, 2, true, 2, true, false, false, 1, true, 2, 0, 4>(args, s);
     case 215:
-        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 2, false, 0, 2, 16, 2>(args, s);
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 11, 16>(args, s);
     case 216:
-        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 2, false, 0, 2, 16, 4>(args, s);
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 13, 16>(args, s);
     case 217:
-        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 16, 2>(args, s);
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 16, 16>(args, s);
     case 218:
-        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 16, 4>(args, s);
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 15, 16>(args, s);
     case 219:
-        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 11, 2>(args, s);
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 11, 17>(args, s);
     case 220:
-        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 11, 4>(args, s);
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 13, 17>(args, s);
+    case 221:
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 16, 17>(args, s);
+    case 222:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, -8, false, 0, 2, 11, 0>(args, s);
+    case 223:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, -8, false, 0, 2, 16, 0>(args, s);
+    case 224:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 0, 2, 16, 0>(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }

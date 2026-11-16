@@ -17,7 +17,11 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     if (m >= 512)
     {
         if (k >= 6144)
+        {
+            if (scale_mode == 0 && n == 4096 && k == 6144 && m >= 16384)
+                return 222; // v32_pf_256_w4x2_slca_nb8: case_1038 (9.356 ms, 705.1 TOPS, 0.991x BlasLt)
             return 63; // v32_pf_256_noslc_nb8: deep K buffering for long K
+        }
         if (k >= 4096)
         {
             if (scale_mode == 0 && n == 4096)
@@ -33,13 +37,14 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
             if (m >= 16384 && n <= 3072 && scale_mode == 0) return 58;
             if (scale_mode == 0 && n == 4096 && m >= 4096)
             {
-                if (m == 8192 && g <= 4) return 66; // case_0301 (1.027 ms, 0.983x BlasLt)
-                return (g <= 8) ? 200 : 201; // case_0300..0306 & siblings: Band=2 for small G, Band=1 for large G
+                if (m >= 16384) return 217; // v32_pf_256_w2x4_slcc_b1_lds16: +3.2%~5.4% across G=4..48
+                if (m == 8192) return 218; // v32_pf_256_w2x4_noslc_b1_lds16: 1.015x~1.068x BlasLt across G=4..48
+                return (g <= 8) ? 200 : 201; // M == 4096
             }
             return 66;
         }
         if (k == 1024 && n == 4096 && m >= 8192 && scale_mode == 0)
-            return 201; // case_0138: WM=2,WN=4,Band=1,LongK=11 (+5.0% speedup)
+            return 221; // v32_pf_256_w2x4_slcc_b1_gds17: case_0138 (3.007 ms, 1.091x BlasLt, +9.7% speedup)
         if (k <= 768)
         {
             if (scale_mode == 0 && (m >= 4096 || static_cast<long long>(g) * m >= 32768))
