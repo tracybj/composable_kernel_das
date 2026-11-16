@@ -30,14 +30,16 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
         }
         if (k == 2048 && n == 4096 && scale_mode == 0)
         {
-            return (g <= 4) ? 66 : 65; // case_0339 (18.137 ms, 0.998x BlasLt), case_0346 (2.293 ms, +1.2% speedup)
+            if (m >= 8192 && g >= 8)
+                return 232; // v32_pf_256_w4x2_slca_b1_lds20: case_0339 (17.860 ms, 1.013x BlasLt), case_0346 (2.287 ms)
+            return (g <= 4) ? 66 : 65;
         }
         if (k == 1536)
         {
             if (m >= 16384 && n <= 3072 && scale_mode == 0) return 58;
             if (scale_mode == 0 && n == 4096 && m >= 4096)
             {
-                if (m >= 16384) return 216; // v32_pf_256_w2x4_slcc_b1_lds20: batch-2 LDS repack 16B (0.980x~1.016x across G=4..48)
+                if (m >= 16384) return (g <= 8) ? 229 : 216; // v229 cr21 helps small-G (0302/0306/0294); v216 lds20 for G>=12
                 if (m == 8192) return 218; // v32_pf_256_w2x4_noslc_b1_lds16: 1.015x~1.068x BlasLt across G=4..48
                 return (g <= 8) ? 200 : 201; // M == 4096
             }
@@ -88,6 +90,8 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
             if (m == 256 && n == 4096 && k == 7168)
                 return (g <= 8) ? 56 : 69; // case_1095 -> 56, case_1104 -> 69
         }
+        if (m == 128 && n == 2048 && k <= 768 && (scale_mode != 0 || g <= 8))
+            return 67; // v32_pf_128_noslc_b1: +6.8%~+18.0% (Scale=0 G<=8), +13.2%~+36.1% (Scale=1)
         // Scale=0 Mid-range: v69 (128x256 b8) is the champion mid-range kernel across all N and K
         return 69; // v32_dec_128x256_b8
     }
@@ -123,6 +127,8 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
             if (m <= 16 && k == 4096)
                 return 70;
         }
+        if (k == 3072 || (k == 1536 && (m >= 16 || g >= 16)))
+            return 70; // v32_dec_64x128x64_b1: zero K-reduction, +2.5%~+30.9% over v73/v74 across M<=32, Scale=0/1
         if (m <= 16)
             return 73;
         return 74;

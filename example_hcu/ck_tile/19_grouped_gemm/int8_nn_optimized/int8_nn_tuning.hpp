@@ -8,7 +8,7 @@
 
 namespace ck_tile {
 // Upper bound including reserved retired variant IDs.
-inline constexpr int kInt8NNVariantCount = 225;
+inline constexpr int kInt8NNVariantCount = 235;
 // Fixed validated configurations. Retired numeric IDs stay reserved.
 // Tile parameters vary by shape; ordinary dispatch never autotunes.
 inline const char* int8_nn_variant_name(int variant)
@@ -213,6 +213,22 @@ inline const char* int8_nn_variant_name(int variant)
         return "v32_pf_256_w2x4_slcc_b2_gds17";
     case 224:
         return "v32_pf_128x256_w2x2_noslc_b1";
+    case 225:
+        return "v32_wp_32x128_lsu2_halfred";
+    case 226:
+        return "v32_wp_32x64_lsu2_halfred";
+    case 227:
+        return "v32_wp_32x256_w4_lsu1";
+    case 228:
+        return "v32_wp_16x256_w4_lsu1";
+    case 229:
+        return "v32_pf_256_w2x4_slcc_b1_cr21";
+    case 230:
+        return "v32_pf_256_w2x4_slcc_b1_blk22";
+    case 231:
+        return "v32_pf_256_w4x2_slca_b1_cr23";
+    case 232:
+        return "v32_pf_256_w4x2_slca_b1_lds20";
     default:
         return "invalid";
     }
@@ -565,6 +581,22 @@ inline float launch_int8_nn_variant(int variant,
         return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 2, false, 0, 2, 16, 17>(args, s);
     case 224:
         return launch_int8_nn_matrix<128, 256, 2, 2, true, 4, true, false, true, 1, false, 0, 2, 15, 0>(args, s);
+    case 225:
+        return launch_int8_nn_wave_private_lsu<32, 128, 2, 2, 1, false, HalfReductionDirectOptions>(args, s);
+    case 226:
+        return launch_int8_nn_wave_private_lsu<32, 64, 1, 2, 1, false, HalfReductionDirectOptions>(args, s);
+    case 227:
+        return launch_int8_nn_wave_private_lsu<32, 256, 4, 1, 1, false>(args, s);
+    case 228:
+        return launch_int8_nn_wave_private_lsu<16, 256, 4, 1, 1, false>(args, s);
+    case 229:
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 16, 21>(args, s);
+    case 230:
+        return launch_int8_nn_matrix<256, 256, 2, 4, true, 4, true, false, true, 1, false, 0, 2, 16, 22>(args, s);
+    case 231:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 0, 2, 11, 23>(args, s);
+    case 232:
+        return launch_int8_nn_matrix<256, 256, 4, 2, true, 4, true, false, true, 1, false, 0, 2, 11, 20>(args, s);
     default:
         return launch_int8_nn_mmac(args, s);
     }
