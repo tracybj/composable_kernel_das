@@ -92,8 +92,8 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
             if (m == 256 && n == 4096 && k == 7168)
                 return (g <= 8) ? 56 : 69; // case_1095 -> 56, case_1104 -> 69
         }
-        if (m == 128 && n == 2048 && k <= 768 && (scale_mode != 0 || g <= 8))
-            return 67; // v32_pf_128_noslc_b1: +6.8%~+18.0% (Scale=0 G<=8), +13.2%~+36.1% (Scale=1)
+        if (m == 128 && k <= 1536 && (scale_mode != 0 || (n == 2048 && g <= 8)))
+            return 67; // v32_pf_128_noslc_b1: +13%~+36% across Scale=1 K<=1536, +6%~+18% Scale=0 N=2048 G<=8
         // Scale=0 Mid-range: v69 (128x256 b8) is the champion mid-range kernel across all N and K
         return 69; // v32_dec_128x256_b8
     }
@@ -115,25 +115,9 @@ inline int select_int8_nn_variant(int g, int m, int n, int k, int scale_mode)
     {
         if (g >= 392)
             return 93; // matrix_64x128_w4_pad
-        if (m == 64 && k % 64 == 0)
-            return (scale_mode == 0 && k == 4096 && g >= 12) ? 71 : 70; // BM64xBN128 single-CTA M-coverage for aligned K
-        if (scale_mode == 0)
-        {
-            if (m <= 64 && k == 4096)
-                return 70; // v32_dec_64x128x64_b1: case_0882, case_0883, case_0892 beat BlasLt!
-        }
-        else // Scale=1
-        {
-            if (m == 32 && k == 4096)
-                return 78;  // case_0882 -> 78
-            if (m <= 16 && k == 4096)
-                return 70;
-        }
-        if (k == 3072 || (k == 1536 && (m >= 16 || g >= 16)))
-            return 70; // v32_dec_64x128x64_b1: zero K-reduction, +2.5%~+30.9% over v73/v74 across M<=32, Scale=0/1
-        if (m <= 16)
-            return 73;
-        return 74;
+        if (k % 64 != 0)
+            return (m <= 16) ? 73 : 74;
+        return 70; // v32_dec_64x128x64_b1: unified zero-K-reduction winner across K in {1536, 3072, 4096}, M<=64, Scale=0/1
     }
 
     // 5. Decode Tier (Standard Aligned shapes: M <= 64, N % 64 == 0)
