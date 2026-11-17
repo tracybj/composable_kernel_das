@@ -1613,6 +1613,7 @@ struct DefaultWavePrivateOptions
     static constexpr bool VectorLoadA     = false;
     static constexpr bool PairK           = false;
     static constexpr int  EpilogueMode    = 0;
+    static constexpr bool PreloadScale    = true;
 };
 
 struct ScaledPairDecodeOptions : DefaultWavePrivateOptions
@@ -1822,6 +1823,7 @@ struct Int8NNWavePrivateLsuPipeline
         constexpr bool ScaledPairLoad  = Options::ScaledPairLoad;
         constexpr bool VectorLoadA     = Options::VectorLoadA;
         constexpr bool PairK           = Options::PairK;
+        constexpr bool PreloadScale    = Options::PreloadScale;
         static_assert(!SwapOperands || (BM == 32 && BN == 128 && WN == 2 && LSU == 2));
         static_assert(!HalfReduction || (BM == 32 && LSU == 2));
         static_assert(!ScaledPairLoad || (BM == 32 && BN == 64 && WN == 1 && LSU == 4));
@@ -2378,6 +2380,27 @@ struct Int8NNWavePrivateLsuPipeline
             __builtin_amdgcn_sched_barrier(0);
             asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n\ts_barrier" ::: "memory");
             __builtin_amdgcn_sched_barrier(0);
+            constexpr int PreloadColsPerThread = 4;
+            constexpr int PreloadThreadsPerRow = BN / PreloadColsPerThread;
+            constexpr int PreloadRowsPerPass   = Threads / PreloadThreadsPerRow;
+            constexpr int PreloadTotalPasses   = (BM + PreloadRowsPerPass - 1) / PreloadRowsPerPass;
+            const int preload_col_local = (tid % PreloadThreadsPerRow) * PreloadColsPerThread;
+            const int preload_row_base  = (tid / PreloadThreadsPerRow);
+            using PreloadScaleVec = ext_vector_t<float, 4>;
+            PreloadScaleVec preloaded_scale_b{};
+            float preloaded_scale_a[PreloadTotalPasses]{};
+            if constexpr (PreloadScale && !HalfReduction)
+            {
+                if (nb + preload_col_local + 3 < d.n)
+                    __builtin_memcpy(&preloaded_scale_b, d.scale_b + nb + preload_col_local, sizeof(preloaded_scale_b));
+#pragma unroll
+                for (int p = 0; p < PreloadTotalPasses; ++p)
+                {
+                    const int m = mb + p * PreloadRowsPerPass + preload_row_base;
+                    if (m < d.m)
+                        preloaded_scale_a[p] = d.scale_a[m];
+                }
+            }
             auto* red_lds          = reinterpret_cast<int*>(storage);
             if constexpr (HalfReduction)
             {
@@ -2551,7 +2574,9 @@ struct Int8NNWavePrivateLsuPipeline
                                 sum[3] += term[3];
                             }
                         }
-                        const float sa = d.scale_a[mb + row_local];
+                        const float sa = (PreloadScale && LSU > 1 && !HalfReduction)
+                                             ? preloaded_scale_a[p]
+                                             : d.scale_a[mb + row_local];
                         auto* out_row = static_cast<OutDataType*>(d.c) +
                                         static_cast<long long>(mb + row_local) * d.sc;
                         const int n = nb + col_local;
@@ -2559,7 +2584,9 @@ struct Int8NNWavePrivateLsuPipeline
                         {
                             using F4 = ext_vector_t<float, 4>;
                             F4 sb;
-                            if constexpr (CacheScaleB)
+                            if constexpr (PreloadScale && LSU > 1 && !HalfReduction)
+                                sb = preloaded_scale_b;
+                            else if constexpr (CacheScaleB)
                                 sb = cached_scale_b;
                             else
                                 __builtin_memcpy(&sb, d.scale_b + n, sizeof(sb));
