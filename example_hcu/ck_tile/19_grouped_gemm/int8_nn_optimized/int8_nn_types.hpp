@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 #include <type_traits>
 #include <vector>
+#include "int8_nn_problem.hpp"
 namespace ck_tile {
 // Convert float to OutDataType (bf16_t or fp16_t/half_t).
 // Preserve STANDARD BF16 RNE without splitting and restoring EXEC per element.
@@ -29,15 +30,7 @@ CK_TILE_DEVICE OutDataType int8_nn_scale_out(float value)
     }
 }
 
-struct Int8NNDecodeArgs
-{
-    const signed char* a;
-    const signed char* b;
-    void* c;
-    const float* scale_a;
-    const float* scale_b;
-    int m, n, k, sa, sb, sc;
-};
+
 } // namespace ck_tile
 
 #include "int8_nn_scale_policy.hpp"
