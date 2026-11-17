@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
-#include "int8_nn_kernel.hpp"
 #include <algorithm>
 #include <array>
 #include <iostream>

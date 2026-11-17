@@ -107,29 +107,4 @@ for (int l = tid * 4; l < BK * BN; l += 256 * 4)
     }
 };
 
-template <typename OutDataType = bf16_t, int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64>
-inline float launch_int8_nn_mmac_tile(const std::vector<Int8NNDecodeArgs>& args,
-                                      const stream_config& s)
-{
-    return launch_int8_nn_grid<BM, BN, 256, Int8NNMmacPipeline<BM, BN, WM, WN, KB, OutDataType>>(args, s);
-}
-#ifndef CK_INT8_NN_BM
-#define CK_INT8_NN_BM 64
-#define CK_INT8_NN_BN 64
-#define CK_INT8_NN_WM 2
-#define CK_INT8_NN_WN 2
-#endif
-#ifndef CK_INT8_NN_BK
-#define CK_INT8_NN_BK 64
-#endif
-template <typename OutDataType = bf16_t>
-inline float launch_int8_nn_mmac(const std::vector<Int8NNDecodeArgs>& args, const stream_config& s)
-{
-    return launch_int8_nn_mmac_tile<OutDataType,
-                                    CK_INT8_NN_BM,
-                                    CK_INT8_NN_BN,
-                                    CK_INT8_NN_WM,
-                                    CK_INT8_NN_WN,
-                                    CK_INT8_NN_BK>(args, s);
-}
 } // namespace ck_tile

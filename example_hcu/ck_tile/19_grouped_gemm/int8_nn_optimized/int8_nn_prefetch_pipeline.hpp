@@ -169,41 +169,6 @@ struct Int8NNScalarPrefetchPipeline
     }
 };
 
-template <typename OutDataType = bf16_t, int BM = 64, int BN = 64, int WM = 2, int WN = 2, int KB = 64>
-inline float launch_int8_nn_scalar_prefetch_tile(const std::vector<Int8NNDecodeArgs>& args,
-                                                 const stream_config& s)
-{
-    return launch_int8_nn_grid<BM,
-                               BN,
-                               WM * WN * 64,
-                               Int8NNScalarPrefetchPipeline<BM, BN, WM, WN, KB, OutDataType>>(args, s);
-}
-#ifndef CK_INT8_NN_BM
-#define CK_INT8_NN_BM 64
-#define CK_INT8_NN_BN 64
-#define CK_INT8_NN_WM 2
-#define CK_INT8_NN_WN 2
-#endif
-#ifndef CK_INT8_NN_BK
-#define CK_INT8_NN_BK 64
-#endif
-template <typename OutDataType = bf16_t>
-inline float launch_int8_nn_scalar_prefetch(const std::vector<Int8NNDecodeArgs>& args,
-                                            const stream_config& s)
-{
-    return launch_int8_nn_scalar_prefetch_tile<OutDataType,
-                                               CK_INT8_NN_BM,
-                                               CK_INT8_NN_BN,
-                                               CK_INT8_NN_WM,
-                                               CK_INT8_NN_WN,
-                                               CK_INT8_NN_BK>(args, s);
-}
-} // namespace ck_tile
-
-#pragma once
-
-
-namespace ck_tile {
 // One 16-byte global vector replaces four scalar dword loads. Four K rows are
 // transposed within wave registers, then packed B dwords are committed to LDS.
 // The next global tile is prefetched while current LDS operands feed MMAC.
@@ -339,20 +304,4 @@ struct Int8NNVectorPrefetchPipeline
         }
     }
 };
-template <typename OutDataType = bf16_t, int BM = 64, int BN = 64, int WM = 2, int WN = 2, int BK = 64>
-inline float launch_int8_nn_vector_prefetch(const std::vector<Int8NNDecodeArgs>& args,
-                                            const stream_config& s)
-{
-    for (const auto& d : args)
-    {
-        if (reinterpret_cast<std::uintptr_t>(d.a) % 16 ||
-            reinterpret_cast<std::uintptr_t>(d.b) % 16 || d.k % 16 || d.n % 16)
-            return launch_int8_nn_mmac<OutDataType>(args, s);
-    }
-    return launch_int8_nn_grid<BM,
-                               BN,
-                               WM * WN * 64,
-                               Int8NNVectorPrefetchPipeline<BM, BN, WM, WN, BK, OutDataType>>(args, s);
-}
 } // namespace ck_tile
-
