@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 #include "int8_nn_problem.hpp"
-#include "int8_nn_block_policy.hpp"
-#include "int8_nn_scale_policy.hpp"
+#include "int8_nn_policy.hpp"
 
 namespace ck_tile {
 

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
-#include "int8_nn_mmac_pipeline.hpp"
-#include "int8_nn_kernel.hpp"
-#include "int8_nn_prefetch_pipeline.hpp"
 #include "int8_nn_tuning.hpp"
 #include "int8_nn_tuned_config.hpp"
 #include <algorithm>

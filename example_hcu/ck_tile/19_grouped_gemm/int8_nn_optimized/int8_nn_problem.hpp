@@ -5,35 +5,22 @@
 
 namespace ck_tile {
 
-// Host-to-device kernel descriptor for uniform-shape scaled INT8 NN grouped GEMM.
-struct Int8NNDecodeArgs
-{
-    const signed char* a;
-    const signed char* b;
-    void* c;
-    const float* scale_a;
-    const float* scale_b;
-    int m, n, k, sa, sb, sc;
-};
-
-using Int8NNKernelArgs = Int8NNDecodeArgs;
-
 // Compile-time configuration options for Int8NNWavePrivateLsuPipeline.
 struct DefaultWavePrivateOptions
 {
-    static constexpr bool SwapOperands  = false;
-    static constexpr bool HalfReduction = false;
-    static constexpr int  BReadMode     = 0;
-    static constexpr bool PairStages    = false;
-    static constexpr int  DppMode       = 0;
-    static constexpr int  PrefetchMode  = 0;
-    static constexpr int  LayoutMode    = 0;
-    static constexpr bool PhasedWait    = false;
+    static constexpr bool SwapOperands   = false;
+    static constexpr bool HalfReduction  = false;
+    static constexpr int  BReadMode      = 0;
+    static constexpr bool PairStages     = false;
+    static constexpr int  DppMode        = 0;
+    static constexpr int  PrefetchMode   = 0;
+    static constexpr int  LayoutMode     = 0;
+    static constexpr bool PhasedWait     = false;
     static constexpr bool ScaledPairLoad = false;
-    static constexpr bool VectorLoadA   = false;
-    static constexpr bool PairK         = false;
-    static constexpr int  EpilogueMode  = 0;
-    static constexpr bool PreloadScale  = true;
+    static constexpr bool VectorLoadA    = false;
+    static constexpr bool PairK          = false;
+    static constexpr int  EpilogueMode   = 0;
+    static constexpr bool PreloadScale   = true;
 };
 
 struct ScaledPairDecodeOptions : DefaultWavePrivateOptions

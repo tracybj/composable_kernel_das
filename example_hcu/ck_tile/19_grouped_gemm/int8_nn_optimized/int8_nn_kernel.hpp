@@ -1,11 +1,71 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
-#include "int8_nn_types.hpp"
+#include "ck_tile/core.hpp"
+#include "ck_tile/host.hpp"
+#include <hip/hip_runtime.h>
+#include <vector>
+
+namespace ck_tile {
+
+// Host-to-device kernel descriptor for uniform-shape scaled INT8 NN grouped GEMM.
+struct Int8NNDecodeArgs
+{
+    const signed char* a;
+    const signed char* b;
+    void* c;
+    const float* scale_a;
+    const float* scale_b;
+    int m, n, k, sa, sb, sc;
+};
+
+using Int8NNKernelArgs = Int8NNDecodeArgs;
+
+// Kernel wrapper mirroring ck_tile::GroupedGemmKernel: defines GridSize/BlockSize and invokes Pipeline.
+template <int BM, int BN, int Threads, class Pipeline>
+struct Int8NNGemmKernel
+{
+    static constexpr int kBlockSize = Threads;
+
+    CK_TILE_HOST static dim3 GridSize(int g, int m, int n)
+    {
+        return dim3{static_cast<unsigned>((n + BN - 1) / BN),
+                    static_cast<unsigned>((m + BM - 1) / BM),
+                    static_cast<unsigned>(g)};
+    }
+
+    CK_TILE_HOST static dim3 BlockSize() { return dim3{kBlockSize}; }
+
+    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const { Pipeline{}(args); }
+};
+
+template <int BM, int BN, int Threads, class Pipeline>
+inline float launch_int8_nn_grid(const std::vector<Int8NNDecodeArgs>& args, const stream_config& s)
+{
+    using Kernel = Int8NNGemmKernel<BM, BN, Threads, Pipeline>;
+    DeviceMem workspace(args.size() * sizeof(Int8NNDecodeArgs));
+    HIP_CHECK_ERROR(hipMemcpyAsync(workspace.GetDeviceBuffer(),
+                                   args.data(),
+                                   args.size() * sizeof(Int8NNDecodeArgs),
+                                   hipMemcpyHostToDevice,
+                                   s.stream_id_));
+    const dim3 grid = Kernel::GridSize(static_cast<int>(args.size()), args[0].m, args[0].n);
+    return launch_kernel(
+        s,
+        make_kernel<Threads, 1>(Kernel{},
+                                grid,
+                                Kernel::BlockSize(),
+                                0,
+                                static_cast<const Int8NNDecodeArgs*>(workspace.GetDeviceBuffer())));
+}
+
+} // namespace ck_tile
+
+#include "int8_nn_mmac_pipeline.hpp"
+#include "int8_nn_prefetch_pipeline.hpp"
 #include "int8_nn_matrix_pipeline.hpp"
 #include "int8_nn_decode64_pipeline.hpp"
 #include "int8_nn_wave_private_pipeline.hpp"
-#include "int8_nn_mmac_pipeline.hpp"
 
 namespace ck_tile {
 

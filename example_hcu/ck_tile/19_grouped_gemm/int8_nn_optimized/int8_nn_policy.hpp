@@ -3,10 +3,126 @@
 #pragma once
 #include "ck_tile/core.hpp"
 #include <cstdint>
+#include <type_traits>
 
 namespace ck_tile {
 
-// Stateless hardware-primitive policy for gfx936 INT8 NN GEMM pipelines:
+// Convert float to OutDataType (bf16_t or fp16_t/half_t).
+// Preserve STANDARD BF16 RNE without splitting and restoring EXEC per element.
+template <typename OutDataType>
+CK_TILE_DEVICE OutDataType int8_nn_scale_out(float value)
+{
+    if constexpr (std::is_same_v<OutDataType, bf16_t>)
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__)) && \
+    CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD
+        uint32_t bits = bit_cast<uint32_t>(value);
+        bits += 0x7fffU + ((bits >> 16) & 1U);
+        return bit_cast<bf16_t>(static_cast<uint16_t>(bits >> 16));
+#else
+        return type_convert<bf16_t>(value);
+#endif
+    }
+    else
+    {
+        return type_convert<OutDataType>(value);
+    }
+}
+
+// 1. Scalar scale multiply & fast conversion to OutDataType (raw uint16_t bit pattern)
+template <typename OutDataType>
+CK_TILE_DEVICE uint16_t scale_elem_to_u16(int32_t acc, float sa, float sb)
+{
+    const float f = static_cast<float>(acc) * (sa * sb);
+    return bit_cast<uint16_t>(int8_nn_scale_out<OutDataType>(f));
+}
+
+// 2. 2-element 16-bit output packed to uint32 (4 bytes)
+CK_TILE_DEVICE uint32_t pack_2x_u16(uint16_t b0, uint16_t b1)
+{
+    return (static_cast<uint32_t>(b1) << 16) | static_cast<uint32_t>(b0);
+}
+
+// 3. 4-element 16-bit output packed to uint64 (8 bytes)
+CK_TILE_DEVICE uint64_t pack_4x_u16(uint16_t b0, uint16_t b1, uint16_t b2, uint16_t b3)
+{
+    const uint32_t p0 = pack_2x_u16(b0, b1);
+    const uint32_t p1 = pack_2x_u16(b2, b3);
+    return (static_cast<uint64_t>(p1) << 32) | static_cast<uint64_t>(p0);
+}
+
+// 4. Vectorized 4-element scale multiply and pack to uint64 (64-bit store)
+template <typename OutDataType, typename V4Type>
+CK_TILE_DEVICE uint64_t scale_vec4_to_u16x4_packed(
+    const V4Type& v, float sa, const ext_vector_t<float, 4>& sb4)
+{
+    const float c0 = sa * sb4[0];
+    const float c1 = sa * sb4[1];
+    const float c2 = sa * sb4[2];
+    const float c3 = sa * sb4[3];
+
+    const float f0 = static_cast<float>(v[0]) * c0;
+    const float f1 = static_cast<float>(v[1]) * c1;
+    const float f2 = static_cast<float>(v[2]) * c2;
+    const float f3 = static_cast<float>(v[3]) * c3;
+
+    if constexpr (std::is_same_v<OutDataType, bf16_t>)
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__)) && \
+    CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD
+        uint32_t u0 = bit_cast<uint32_t>(f0);
+        uint32_t u1 = bit_cast<uint32_t>(f1);
+        uint32_t u2 = bit_cast<uint32_t>(f2);
+        uint32_t u3 = bit_cast<uint32_t>(f3);
+        u0 += 0x7fffU + ((u0 >> 16) & 1U);
+        u1 += 0x7fffU + ((u1 >> 16) & 1U);
+        u2 += 0x7fffU + ((u2 >> 16) & 1U);
+        u3 += 0x7fffU + ((u3 >> 16) & 1U);
+        return pack_4x_u16(static_cast<uint16_t>(u0 >> 16),
+                           static_cast<uint16_t>(u1 >> 16),
+                           static_cast<uint16_t>(u2 >> 16),
+                           static_cast<uint16_t>(u3 >> 16));
+#else
+        return pack_4x_u16(bit_cast<uint16_t>(type_convert<bf16_t>(f0)),
+                           bit_cast<uint16_t>(type_convert<bf16_t>(f1)),
+                           bit_cast<uint16_t>(type_convert<bf16_t>(f2)),
+                           bit_cast<uint16_t>(type_convert<bf16_t>(f3)));
+#endif
+    }
+    else
+    {
+        return pack_4x_u16(bit_cast<uint16_t>(type_convert<OutDataType>(f0)),
+                           bit_cast<uint16_t>(type_convert<OutDataType>(f1)),
+                           bit_cast<uint16_t>(type_convert<OutDataType>(f2)),
+                           bit_cast<uint16_t>(type_convert<OutDataType>(f3)));
+    }
+}
+
+// 5. Sliced Scale Tile Policy
+template <int TileSize>
+struct SlicedScaleTilePolicy
+{
+    using ScaleVec = ext_vector_t<float, TileSize>;
+
+    CK_TILE_DEVICE static ScaleVec
+    load_scale_b_vector(const float* scale_b, int n_base, int n_max)
+    {
+        ScaleVec sb{};
+        if (n_base + TileSize <= n_max)
+        {
+            __builtin_memcpy(&sb, scale_b + n_base, sizeof(ScaleVec));
+        }
+        else
+        {
+#pragma unroll
+            for (int k = 0; k < TileSize; ++k)
+                sb[k] = (n_base + k < n_max) ? scale_b[n_base + k] : 0.0f;
+        }
+        return sb;
+    }
+};
+
+// 6. Hardware block primitive policy for gfx936 INT8 NN GEMM pipelines:
 // SRD resource descriptors, Direct-to-LDS loads, matrix LDS reads, and buffer stores.
 struct Int8NNBlockPolicy
 {
@@ -49,8 +165,7 @@ struct Int8NNBlockPolicy
                      : "memory");
     }
 
-    CK_TILE_DEVICE static void
-    direct_load_indexed(V4 r, uint64_t pair, unsigned base)
+    CK_TILE_DEVICE static void direct_load_indexed(V4 r, uint64_t pair, unsigned base)
     {
         const unsigned soff = static_cast<unsigned>(pair >> 32);
         const unsigned voff = static_cast<unsigned>(pair);

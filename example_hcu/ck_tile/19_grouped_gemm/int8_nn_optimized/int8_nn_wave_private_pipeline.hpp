@@ -3,8 +3,7 @@
 #pragma once
 #include "int8_nn_problem.hpp"
 #include "int8_nn_tile_partitioner.hpp"
-#include "int8_nn_block_policy.hpp"
-#include "int8_nn_scale_policy.hpp"
+#include "int8_nn_policy.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 
 namespace ck_tile {
