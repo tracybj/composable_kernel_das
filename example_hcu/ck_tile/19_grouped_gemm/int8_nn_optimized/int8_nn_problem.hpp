@@ -4,15 +4,29 @@
 
 namespace ck_tile {
 
+// Fixed widths of the native INT8 MMAC and its operand transfers.
+struct Int8NNNativeMmac
+{
+    static constexpr int M = 16;
+    static constexpr int N = 16;
+    static constexpr int K = 32;
+    static constexpr int WaveSize = 64;
+    static constexpr int ABytesPerLane = K / (WaveSize / M);
+    static constexpr int DirectLoadBytes = sizeof(unsigned) * 4; // buffer_load_dwordx4
+    static constexpr int DirectLoadWaveBytes = WaveSize * DirectLoadBytes;
+    static constexpr int BFragmentsPerMatrixRead = 2; // ds_read_m32x32_b8
+};
+
 // Compile-time block/warp/instruction tile geometry, mirroring ck_tile::TileGemmShape.
 template <int BM_,
           int BN_,
           int BK_,
           int WM_,
           int WN_,
-          int WarpM_ = 16,
-          int WarpN_ = 16,
-          int WarpK_ = 32>
+          int WK_ = 1,
+          int WarpM_ = Int8NNNativeMmac::M,
+          int WarpN_ = Int8NNNativeMmac::N,
+          int WarpK_ = Int8NNNativeMmac::K>
 struct Int8NNTileShape
 {
     static constexpr int kM       = BM_;
@@ -23,8 +37,14 @@ struct Int8NNTileShape
     static constexpr int kWarpM   = WarpM_;
     static constexpr int kWarpN   = WarpN_;
     static constexpr int kWarpK   = WarpK_;
-    static constexpr int NumWarps = kWM * kWN;
-    static constexpr int Threads  = NumWarps * 64;
+    static constexpr int kWK      = WK_;
+    static constexpr int WaveSize = Int8NNNativeMmac::WaveSize;
+    static constexpr int NumWarps = kWM * kWN * kWK;
+    static constexpr int Threads  = NumWarps * WaveSize;
+    static constexpr int AccElementsPerLane = kWarpM * kWarpN / WaveSize;
+    static constexpr int TransposedAccColumnStride = WaveSize / kWarpM;
+    static constexpr int AccRowStride = WaveSize / kWarpN;
+    static constexpr int DirectLoadBlockBytes = Threads * Int8NNNativeMmac::DirectLoadBytes;
     static constexpr int RM       = kM / (kWM * kWarpM);
     static constexpr int RN       = kN / (kWN * kWarpN);
 };
@@ -33,14 +53,6 @@ struct Int8NNTileShape
 // Compile-time configuration options for Int8NNWavePrivateLsuPipeline.
 struct DefaultWavePrivateOptions
 {
-    static constexpr bool SwapOperands   = false;
-    static constexpr bool HalfReduction  = false;
-    static constexpr int  BReadMode      = 0;
-    static constexpr bool PairStages     = false;
-    static constexpr int  DppMode        = 0;
-    static constexpr int  PrefetchMode   = 0;
-    static constexpr int  LayoutMode     = 0;
-    static constexpr bool PhasedWait     = false;
     static constexpr bool ScaledPairLoad = false;
     static constexpr bool VectorLoadA    = false;
     static constexpr bool PairK          = false;
@@ -61,40 +73,77 @@ struct VectorADecodeOptions : DefaultWavePrivateOptions
     static constexpr int  EpilogueMode = EpilogueMode_;
 };
 
-template <int BReadMode_,
-          bool PairStages_  = false,
-          int DppMode_      = 0,
-          int PrefetchMode_ = 0,
-          int LayoutMode_   = 0,
-          bool PhasedWait_  = false>
-struct WavePrivateSwapOptions : DefaultWavePrivateOptions
+// Configuration values shared by the launcher, partitioner and device code.
+template <class Shape, class Output, class Config>
+struct Int8NNProblem
 {
-    static constexpr bool SwapOperands  = true;
-    static constexpr bool HalfReduction = true;
-    static constexpr int  BReadMode     = BReadMode_;
-    static constexpr bool PairStages    = PairStages_;
-    static constexpr int  DppMode       = DppMode_;
-    static constexpr int  PrefetchMode  = PrefetchMode_;
-    static constexpr int  LayoutMode    = LayoutMode_;
-    static constexpr bool PhasedWait    = PhasedWait_;
+    using Tile = Shape;
+    using OutDataType = Output;
+    using ADataType = signed char;
+    using BDataType = signed char;
+    using AccDataType = int;
+    using Options = Config;
 };
 
-struct WavePrivateSwapPhasedReduce32Options : DefaultWavePrivateOptions
+enum class Int8NNMatrixSchedule
 {
-    static constexpr bool SwapOperands  = true;
-    static constexpr bool HalfReduction = false;
-    static constexpr int  BReadMode     = 2;
-    static constexpr bool PairStages    = true;
-    static constexpr int  DppMode       = 2;
-    static constexpr int  PrefetchMode  = 2;
-    static constexpr int  LayoutMode    = 0;
-    static constexpr bool PhasedWait    = true;
+    Standard = 0,
+    HoistedRead = 3,
+    OverlapHoist = 4,
+    StickyHoist = 5,
+    FixedLoad = 6,
+    Ring4Priority = 10,
+    Ring4SlcA = 11,
+    Ring4StorePriority = 12,
+    Ring4SlcAPriority = 13,
+    Ring4 = 15
 };
 
-struct HalfReductionDirectOptions : DefaultWavePrivateOptions
+enum class Int8NNMatrixWriteback
 {
-    static constexpr bool HalfReduction = true;
-    static constexpr int  LayoutMode    = 3;
+    Shuffle2,
+    Shuffle4,
+    RingCompatible
+};
+
+template <bool UseV7, int TileBand, bool PadTail, Int8NNMatrixSchedule Schedule,
+          Int8NNMatrixWriteback Writeback>
+struct Int8NNMatrixOptions
+{
+    static constexpr bool V7Schedule = UseV7;
+    static constexpr int Slots = UseV7 ? 4 : 2;
+    static constexpr int Band = TileBand;
+    static constexpr bool Pad = PadTail;
+    static constexpr bool Direct = true;
+    static constexpr bool Swizzle = true;
+    static constexpr bool OperandAhead = false;
+    static constexpr int EpiTiles = Writeback == Int8NNMatrixWriteback::Shuffle2 ? 2 :
+                                    Writeback == Int8NNMatrixWriteback::Shuffle4 ? 4 : 0;
+    static constexpr int EpiSwizzle = Writeback == Int8NNMatrixWriteback::Shuffle2 ? 0 :
+                                      Writeback == Int8NNMatrixWriteback::Shuffle4 ? 1 : 2;
+    static constexpr int LongKPolicy = static_cast<int>(Schedule);
+    static constexpr bool UseSlcA = Schedule == Int8NNMatrixSchedule::Ring4SlcA ||
+                                    Schedule == Int8NNMatrixSchedule::Ring4SlcAPriority;
+    static constexpr bool RaisePriority = Schedule == Int8NNMatrixSchedule::Ring4Priority ||
+                                          Schedule == Int8NNMatrixSchedule::Ring4StorePriority ||
+                                          Schedule == Int8NNMatrixSchedule::Ring4SlcAPriority;
+    using Short = Int8NNMatrixOptions<false, (Band < 0 ? 1 : Band), Pad, Schedule, Writeback>;
+};
+
+template <int TileBand, int Columns>
+struct Int8NNDecode64Options
+{
+    static constexpr int Band = TileBand;
+    static constexpr int StoreColumns = Columns;
+    static constexpr int Slots = 4;
+};
+
+template <int TileBand, bool UseSlcB, class Schedule = DefaultWavePrivateOptions>
+struct Int8NNWaveOptions : Schedule
+{
+    static constexpr int Band = TileBand;
+    static constexpr bool SlcB = UseSlcB;
+    static constexpr int Slots = 4;
 };
 
 } // namespace ck_tile

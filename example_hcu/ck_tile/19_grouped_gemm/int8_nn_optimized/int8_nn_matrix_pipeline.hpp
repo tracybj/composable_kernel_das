@@ -11,42 +11,60 @@ namespace ck_tile {
 // Dedicated INT8 NN experiment. B stays [K,N] in LDS: the matrix read
 // redistributes a 32x32 byte tile into two native 16x16x32 operand fragments.
 // No prepacked B, host Matmul loop, or shared BF16 pipeline modifications.
-template <int BM,
-          int BN,
-          int WM,
-          int WN,
-          bool Direct,
-          int Slots         = 2,
-          bool Swizzle      = false,
-          bool OperandAhead = false,
-          bool V7Schedule   = false,
-          int Band          = 1,
-          bool Pad          = false,
-          int EpiTiles      = 2,
-          int EpiSwizzle    = 0,
-          int LongKPolicy   = 0,
-          typename OutDataType = bf16_t>
+template <class Problem>
 struct Int8NNMatrixPipeline
 {
-    static constexpr int Threads = WM * WN * 64, BK = 32;
-    static constexpr int RM = BM / (WM * 16), RN = BN / (WN * 16);
+    using Tile = typename Problem::Tile;
+    using OutDataType = typename Problem::OutDataType;
+    static constexpr int BM = Tile::kM, BN = Tile::kN, BK = Tile::kK;
+    static constexpr int WM = Tile::kWM, WN = Tile::kWN;
+    static constexpr int Threads = Tile::Threads;
+    using Native = Int8NNNativeMmac;
+    static constexpr int LoadBytes = Native::DirectLoadBytes;
+    static constexpr int WaveLoadBytes = Native::DirectLoadWaveBytes;
+    static constexpr int BlockLoadBytes = Tile::DirectLoadBlockBytes;
+
+    static constexpr int RM = Tile::RM, RN = Tile::RN;
+    using Config = typename Problem::Options;
+    static constexpr auto Direct = Config::Direct;
+    static constexpr auto Slots = Config::Slots;
+    static constexpr auto Swizzle = Config::Swizzle;
+    static constexpr auto OperandAhead = Config::OperandAhead;
+    static constexpr auto V7Schedule = Config::V7Schedule;
+    static constexpr auto Band = Config::Band;
+    static constexpr auto Pad = Config::Pad;
+    static constexpr auto EpiTiles = Config::EpiTiles;
+    static constexpr auto EpiSwizzle = Config::EpiSwizzle;
+    static constexpr auto LongKPolicy = Config::LongKPolicy;
+    static_assert(BK == Tile::kWarpK);
     static constexpr int ABytes = BM * BK, BBytes = BK * BN, StageBytes = ABytes + BBytes;
-    static constexpr int BSwizzleMask = (BN / 16 - 1) < 7 ? (BN / 16 - 1) : 7;
+    static constexpr int MaxBSwizzleMask = 7; // Rotate the low three K-row bits.
+    static constexpr int BChunksPerRow = BN / LoadBytes;
+    static constexpr int BSwizzleMask =
+        BChunksPerRow - 1 < MaxBSwizzleMask ? BChunksPerRow - 1 : MaxBSwizzleMask;
+    static constexpr int LegacyEpiFragments = 2;
+    static constexpr int LegacyEpiColumns = LegacyEpiFragments * Tile::kWarpN;
+    static constexpr int EpiStoreElements = sizeof(uint64_t) / sizeof(OutDataType);
+    static constexpr int LegacyEpiPasses =
+        Tile::kWarpM * LegacyEpiColumns / (Tile::WaveSize * EpiStoreElements);
+    static constexpr int BFragmentsPerRead = Native::BFragmentsPerMatrixRead;
     static constexpr bool DirectEpi   = (EpiTiles == 0 && EpiSwizzle == 2);
-    static constexpr int EpiPitch     = DirectEpi ? 0 : (EpiSwizzle ? EpiTiles * 16 : 36);
-    static constexpr int EpiWaveInts  = 16 * EpiPitch;
-    static constexpr int EpiBytes     = WM * WN * EpiWaveInts * 4;
+    static constexpr int EpiPitch =
+        DirectEpi ? 0
+                  : (EpiSwizzle ? EpiTiles * Tile::kWarpN : LegacyEpiColumns + EpiStoreElements);
+    static constexpr int EpiWaveInts  = Tile::kWarpM * EpiPitch;
+    static constexpr int EpiBytes     = WM * WN * EpiWaveInts * sizeof(int);
     static constexpr int LdsBytes = StageBytes * Slots > EpiBytes ? StageBytes* Slots : EpiBytes;
     static_assert((EpiTiles == 2 && EpiSwizzle == 0) || (EpiTiles == 4 && EpiSwizzle == 1) ||
                   DirectEpi);
     static_assert(DirectEpi || RN % EpiTiles == 0);
     static_assert(DirectEpi || EpiSwizzle || EpiTiles == 2);
-    static_assert(RN % 2 == 0 && BM % (WM * 16) == 0 && BN % (WN * 16) == 0);
+    static_assert(RN % BFragmentsPerRead == 0 && BM % (WM * Tile::kWarpM) == 0 && BN % (WN * Tile::kWarpN) == 0);
     static_assert(Direct && Swizzle && !OperandAhead);
     static_assert((V7Schedule && Slots == 4) || (!V7Schedule && Slots == 2));
     static_assert(!V7Schedule || (Direct && Slots == 4 && !OperandAhead && !Pad));
-    static_assert(!V7Schedule || (ABytes % (Threads * 16) == 0 || 2 * ABytes == Threads * 16));
-    static_assert(!V7Schedule || (BBytes % (Threads * 16) == 0 || 2 * BBytes == Threads * 16));
+    static_assert(!V7Schedule || (ABytes % BlockLoadBytes == 0 || 2 * ABytes == BlockLoadBytes));
+    static_assert(!V7Schedule || (BBytes % BlockLoadBytes == 0 || 2 * BBytes == BlockLoadBytes));
     static_assert((BN & (BN - 1)) == 0);
     static_assert(Band != 0);
     static_assert(LongKPolicy == 0 || LongKPolicy == 3 || LongKPolicy == 4 || LongKPolicy == 5 ||
@@ -60,6 +78,12 @@ struct Int8NNMatrixPipeline
     static constexpr bool StickyPriority = LongKPolicy == 5;
     static constexpr bool Ring4Deep      = LongKPolicy >= 10;
     static_assert(Band >= 1 || Ring4Deep);
+    static constexpr int RingBLoads   = BBytes / BlockLoadBytes;
+    static constexpr int RingReads    = RM + RN / BFragmentsPerRead;
+    static constexpr int RingLoads    = 1 + RingBLoads;
+    static constexpr int RingTwoLoads = 2 * RingLoads;
+    static_assert(!Ring4Deep || (V7Schedule && Slots == 4 && DirectEpi));
+    static_assert(!Ring4Deep || (ABytes == BlockLoadBytes && (RingBLoads == 1 || RingBLoads == 2)));
     using U4 = ext_vector_t<unsigned, 4>;
     using V2 = ext_vector_t<int, 2>;
     using V4 = ext_vector_t<int, 4>;
@@ -67,9 +91,9 @@ struct Int8NNMatrixPipeline
     {
         const int p = k & BSwizzleMask;
         if constexpr (V7Schedule)
-            return (((p & 3) << 1) | ((p >> 2) & 1)) * 16;
+            return (((p & 3) << 1) | ((p >> 2) & 1)) * LoadBytes;
         else
-            return p * 16;
+            return p * LoadBytes;
     }
 
     CK_TILE_DEVICE static V4 matrix_read(const unsigned char* p)
@@ -335,9 +359,10 @@ struct Int8NNMatrixPipeline
     }
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
     {
-        __shared__ __align__(16) unsigned char storage[LdsBytes];
+        __shared__ __align__(Native::DirectLoadBytes) unsigned char storage[LdsBytes];
         const auto d  = args[blockIdx.z];
-        const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64, wm = wave / WN,
+        const int tid = threadIdx.x, lane = tid % Tile::WaveSize, wave = tid / Tile::WaveSize;
+        const int wm = wave / WN,
                   wn = wave % WN;
         int mi = blockIdx.y, ni = blockIdx.x;
         Int8NNTilePartitioner<BM, BN, Band>::GetOutputTileIndex(mi, ni, d.m, d.n);
@@ -356,54 +381,48 @@ struct Int8NNMatrixPipeline
         V4 acc[RM][RN]{};
         if constexpr (Ring4Deep)
         {
-            static constexpr int BLoads   = BBytes / (Threads * 16);
-            static constexpr int Reads    = RM + RN / 2;
-            static constexpr int Loads    = 1 + BLoads;
-            static constexpr int TwoLoads = 2 * Loads;
-            static_assert(V7Schedule && Slots == 4 && DirectEpi);
-            static_assert(ABytes == Threads * 16 && (BLoads == 1 || BLoads == 2));
-            constexpr bool UseSlcA = (LongKPolicy == 11 || LongKPolicy == 13);
-            constexpr int PrioMode =
-                (LongKPolicy == 10 || LongKPolicy == 12 || LongKPolicy == 13) ? 1 : 0;
 
-            const unsigned row    = (tid * 16) / BK;
-            const unsigned ak     = ((tid * 16) % 32) ^ (((row >> 2) & 1) * 16);
+            const unsigned row    = (tid * LoadBytes) / BK;
+            const unsigned ak     = ((tid * LoadBytes) % BK) ^ (((row >> 2) & 1) * LoadBytes);
             const unsigned index  = static_cast<unsigned>(mb) + row;
             const unsigned offset = index * (static_cast<unsigned>(d.sa) - a_stride_desc) + ak;
             const uint64_t a_pair =
                 static_cast<uint64_t>(index) | (static_cast<uint64_t>(offset) << 32);
-            const unsigned bk       = (tid * 16) / BN;
-            const unsigned bn       = ((tid * 16) % BN) ^ b_xor(bk);
+            const unsigned bk       = (tid * LoadBytes) / BN;
+            const unsigned bn       = ((tid * LoadBytes) % BN) ^ b_xor(bk);
             const unsigned b_offset = bk * d.sb + nb + bn;
             const unsigned base_lds = static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage));
-            const unsigned a_lds    = __builtin_amdgcn_readfirstlane(base_lds + wave * 1024);
-            const unsigned b_lds  = __builtin_amdgcn_readfirstlane(base_lds + ABytes + wave * 1024);
+            const unsigned a_lds    = __builtin_amdgcn_readfirstlane(base_lds + wave * WaveLoadBytes);
+            const unsigned b_lds  = __builtin_amdgcn_readfirstlane(base_lds + ABytes + wave * WaveLoadBytes);
             const unsigned b_step = static_cast<unsigned>(d.sb) * BK;
-            const unsigned b_half_step = static_cast<unsigned>(d.sb) * 16u;
+            const unsigned b_half_step = static_cast<unsigned>(d.sb) * static_cast<unsigned>(BK / 2);
 
             auto load4 = [&](int stage, int slot) {
                 const unsigned slot_bytes = static_cast<unsigned>(slot * StageBytes);
-                direct_load_indexed_ring4<UseSlcA>(
+                direct_load_indexed_ring4<Config::UseSlcA>(
                     ar_indexed, a_pair, static_cast<unsigned>(stage * BK), a_lds + slot_bytes);
                 direct_load_scalar_ring4<false>(
                     br, b_offset, static_cast<unsigned>(stage) * b_step, b_lds + slot_bytes);
-                if constexpr (BLoads == 2)
+                if constexpr (RingBLoads == 2)
                 {
                     direct_load_scalar_ring4<false>(br,
                                                     b_offset,
                                                     static_cast<unsigned>(stage) * b_step +
                                                         b_half_step,
-                                                    b_lds + slot_bytes + 4096u);
+                                                    b_lds + slot_bytes + BlockLoadBytes);
                 }
             };
             auto read_fixed4 = [&](auto slot, V2(&av)[RM], V2(&bv)[RN]) {
                 constexpr unsigned Offset = decltype(slot)::value * StageBytes;
 #pragma unroll
-                for (int c = 0; c < RN; c += 2)
+                for (int c = 0; c < RN; c += BFragmentsPerRead)
                 {
-                    const int n = (wn * RN * 16 + c * 16 + (lane % 2) * 16) ^ b_xor(lane / 2);
+                    const int n =
+                        (wn * RN * Tile::kWarpN + c * Tile::kWarpN +
+                         (lane % BFragmentsPerRead) * LoadBytes) ^
+                        b_xor(lane / BFragmentsPerRead);
                     const unsigned address = static_cast<unsigned>(
-                        reinterpret_cast<uintptr_t>(storage + (lane / 2) * BN + n));
+                        reinterpret_cast<uintptr_t>(storage + (lane / BFragmentsPerRead) * BN + n));
                     V4 v;
                     asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
                                  : "=v"(v)
@@ -412,8 +431,8 @@ struct Int8NNMatrixPipeline
                     bv[c]     = V2{v[0], v[1]};
                     bv[c + 1] = V2{v[2], v[3]};
                 }
-                const int r0_row        = wm * RM * 16 + lane % 16;
-                const int a_k           = (lane / 16) * 8 ^ (((r0_row >> 2) & 1) * 16);
+                const int r0_row        = wm * RM * Tile::kWarpM + lane % Tile::kWarpM;
+                const int a_k           = (lane / Tile::kWarpM) * Native::ABytesPerLane ^ (((r0_row >> 2) & 1) * LoadBytes);
                 const unsigned a_addr0  = static_cast<unsigned>(
                     reinterpret_cast<uintptr_t>(storage + r0_row * BK + a_k));
 #pragma unroll
@@ -421,19 +440,19 @@ struct Int8NNMatrixPipeline
                 {
                     asm volatile("ds_read_b64 %0, %1 offset:%2"
                                  : "=v"(av[r])
-                                 : "v"(a_addr0), "n"(Offset + r * 16 * BK)
+                                 : "v"(a_addr0), "n"(Offset + r * Tile::kWarpM * BK)
                                  : "memory");
                 }
             };
             auto compute4 = [&](V2(&av)[RM], V2(&bv)[RN]) {
-                if constexpr (PrioMode == 1)
+                if constexpr (Config::RaisePriority)
                     asm volatile("s_setprio 1" ::: "memory");
 #pragma unroll
                 for (int r = 0; r < RM; ++r)
 #pragma unroll
                     for (int c = 0; c < RN; ++c)
                         WarpGemmAttributeMmacImplI8I8I32M16N16K32{}(acc[r][c], av[r], bv[c]);
-                if constexpr (PrioMode == 1)
+                if constexpr (Config::RaisePriority)
                     asm volatile("s_setprio 0" ::: "memory");
             };
 
@@ -443,7 +462,7 @@ struct Int8NNMatrixPipeline
             load4(1, 1);
             load4(2, 2);
             load4(3, 3);
-            asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier" ::"n"(TwoLoads) : "memory");
+            asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier" ::"n"(RingTwoLoads) : "memory");
             read_fixed4(number<0>{}, av[0], bv[0]);
             asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
             auto run_group4_deep = [&](auto group) {
@@ -453,13 +472,13 @@ struct Int8NNMatrixPipeline
                     constexpr int cur     = p & 1;
                     constexpr int next    = (p + 1) & 1;
                     constexpr bool IsTail = decltype(tail)::value != 0;
-                    if constexpr (!IsTail || p < 3)
-                        read_fixed4(number<(p + 1) % 4>{}, av[next], bv[next]);
+                    if constexpr (!IsTail || p < Slots - 1)
+                        read_fixed4(number<(p + 1) % Slots>{}, av[next], bv[next]);
                     if constexpr (!IsTail)
-                        load4(stage + 4, p % 4);
+                        load4(stage + Slots, p % Slots);
                     __builtin_amdgcn_sched_barrier(0);
-                    if constexpr (!IsTail || p < 3)
-                        asm volatile("s_waitcnt lgkmcnt(%0)" ::"n"(Reads) : "memory");
+                    if constexpr (!IsTail || p < Slots - 1)
+                        asm volatile("s_waitcnt lgkmcnt(%0)" ::"n"(RingReads) : "memory");
                     else
                         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                     if constexpr (!ComputeAfterBarrier)
@@ -468,9 +487,9 @@ struct Int8NNMatrixPipeline
                         __builtin_amdgcn_sched_barrier(0);
                     }
                     if constexpr (!IsTail)
-                        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(TwoLoads) : "memory");
+                        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(RingTwoLoads) : "memory");
                     else if constexpr (p == 0)
-                        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(Loads) : "memory");
+                        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(RingLoads) : "memory");
                     else
                         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
                     asm volatile("s_barrier" ::: "memory");
@@ -481,13 +500,13 @@ struct Int8NNMatrixPipeline
                     }
                 };
                 int stage = 0;
-                for (; stage + 8 <= stages; stage += 4)
+                for (; stage + 2 * Slots <= stages; stage += Slots)
                 {
-                    static_for<0, 4, 1>{}([&](auto p) {
+                    static_for<0, Slots, 1>{}([&](auto p) {
                         step4(p, number<0>{}, stage + p);
                     });
                 }
-                static_for<0, 4, 1>{}([&](auto p) {
+                static_for<0, Slots, 1>{}([&](auto p) {
                     step4(p, number<1>{}, stage + p);
                 });
             };
@@ -495,7 +514,7 @@ struct Int8NNMatrixPipeline
                 run_group4_deep(number<0>{});
             else
                 run_group4_deep(number<1>{});
-            Int8NNRing4Epilogue<RM, RN, WM, WN, Pad, LdsBytes, OutDataType>::run(
+            Int8NNRing4Epilogue<Tile, Pad, LdsBytes, OutDataType>::run(
                 d, storage, acc, mb, nb, wave, lane);
         }
         else
@@ -514,19 +533,19 @@ struct Int8NNMatrixPipeline
                 {
                     static_assert(BM == 256 && BN == 256 && Threads == 512);
                     const unsigned row   = tid / 2;
-                    const unsigned ak    = ((tid * 16) % 32) ^ (((row >> 2) & 1) * 16);
+                    const unsigned ak    = ((tid * LoadBytes) % BK) ^ (((row >> 2) & 1) * LoadBytes);
                     const unsigned index = mb + row;
                     const unsigned offset =
                         index * (static_cast<unsigned>(d.sa) - a_stride_desc) + ak;
                     fixed.a_pair =
                         static_cast<uint64_t>(index) | (static_cast<uint64_t>(offset) << 32);
-                    const unsigned bk = (tid * 16) / BN;
-                    const unsigned bn = ((tid * 16) % BN) ^ b_xor(bk);
+                    const unsigned bk = (tid * LoadBytes) / BN;
+                    const unsigned bn = ((tid * LoadBytes) % BN) ^ b_xor(bk);
                     fixed.b_offset    = bk * d.sb + nb + bn;
                     const unsigned base =
                         static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage));
-                    fixed.a_lds  = __builtin_amdgcn_readfirstlane(base + wave * 1024);
-                    fixed.b_lds  = __builtin_amdgcn_readfirstlane(base + ABytes + wave * 1024);
+                    fixed.a_lds  = __builtin_amdgcn_readfirstlane(base + wave * WaveLoadBytes);
+                    fixed.b_lds  = __builtin_amdgcn_readfirstlane(base + ABytes + wave * WaveLoadBytes);
                     fixed.b_step = static_cast<unsigned>(d.sb) * BK;
                 }
                 return fixed;
@@ -535,7 +554,7 @@ struct Int8NNMatrixPipeline
                 if constexpr (V7Schedule && LoadPolicy > 0)
                 {
                     static_assert(BM == 256 && BN == 256 && Threads == 512);
-                    static_assert(ABytes == Threads * 16 && BBytes == Threads * 16);
+                    static_assert(ABytes == BlockLoadBytes && BBytes == BlockLoadBytes);
                     if constexpr (LoadPolicy == 2)
                     {
                         direct_load_indexed(ar_indexed,
@@ -550,7 +569,7 @@ struct Int8NNMatrixPipeline
                     else
                     {
                         const unsigned row   = tid / 2;
-                        const unsigned ak    = ((tid * 16) % 32) ^ (((row >> 2) & 1) * 16);
+                        const unsigned ak    = ((tid * LoadBytes) % BK) ^ (((row >> 2) & 1) * LoadBytes);
                         const unsigned index = mb + row;
                         const unsigned offset =
                             index * (static_cast<unsigned>(d.sa) - a_stride_desc) + ak;
@@ -559,12 +578,12 @@ struct Int8NNMatrixPipeline
                         const unsigned base =
                             static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage));
                         const unsigned a_base =
-                            __builtin_amdgcn_readfirstlane(base + slot * StageBytes + wave * 1024);
+                            __builtin_amdgcn_readfirstlane(base + slot * StageBytes + wave * WaveLoadBytes);
                         direct_load_indexed(ar_indexed, pair, stage * BK, a_base);
-                        const unsigned bk     = (tid * 16) / BN;
-                        const unsigned bn     = ((tid * 16) % BN) ^ b_xor(bk);
+                        const unsigned bk     = (tid * LoadBytes) / BN;
+                        const unsigned bn     = ((tid * LoadBytes) % BN) ^ b_xor(bk);
                         const unsigned b_base = __builtin_amdgcn_readfirstlane(
-                            base + slot * StageBytes + ABytes + wave * 1024);
+                            base + slot * StageBytes + ABytes + wave * WaveLoadBytes);
                         direct_load_scalar(br, bk * d.sb + nb + bn, stage * BK * d.sb, b_base);
                     }
                 }
@@ -574,17 +593,17 @@ struct Int8NNMatrixPipeline
                     auto* as = storage + slot * StageBytes;
                     auto* bs = as + ABytes;
 #pragma unroll
-                    for (int q = 0; q < (ABytes + Threads * 16 - 1) / (Threads * 16); ++q)
+                    for (int q = 0; q < (ABytes + BlockLoadBytes - 1) / BlockLoadBytes; ++q)
                     {
-                        const int linear = tid * 16 + q * Threads * 16, row = linear / 32;
-                        const int k = (linear % 32) ^ (Swizzle ? ((row >> 2) & 1) * 16 : 0);
+                        const int linear = tid * LoadBytes + q * BlockLoadBytes, row = linear / BK;
+                        const int k = (linear % BK) ^ (Swizzle ? ((row >> 2) & 1) * LoadBytes : 0);
                         if (linear < ABytes)
                         {
                             if constexpr (Direct)
                             {
                                 const unsigned base = __builtin_amdgcn_readfirstlane(
                                     static_cast<unsigned>(reinterpret_cast<uintptr_t>(as)) +
-                                    wave * 1024 + q * Threads * 16);
+                                    wave * WaveLoadBytes + q * BlockLoadBytes);
                                 if constexpr (V7Schedule)
                                 {
                                     // The host sends M tails and tiny K to the two-slot
@@ -600,7 +619,7 @@ struct Int8NNMatrixPipeline
                                 {
                                     unsigned address = (mb + row) * d.sa + stage * BK + k;
                                     if constexpr (Pad)
-                                        if (mb + row >= d.m || stage * BK + k + 15 >= d.k)
+                                        if (mb + row >= d.m || stage * BK + k + LoadBytes - 1 >= d.k)
                                             address = 0x80000000u;
                                     direct_load(ar, address, base);
                                 }
@@ -617,19 +636,19 @@ struct Int8NNMatrixPipeline
                         }
                     }
 #pragma unroll
-                    for (int q = 0; q < (BBytes + Threads * 16 - 1) / (Threads * 16); ++q)
+                    for (int q = 0; q < (BBytes + BlockLoadBytes - 1) / BlockLoadBytes; ++q)
                     {
-                        const int linear = tid * 16 + q * Threads * 16, k = linear / BN;
+                        const int linear = tid * LoadBytes + q * BlockLoadBytes, k = linear / BN;
                         const int n =
                             (linear % BN) ^
-                            (Swizzle ? (V7Schedule ? b_xor(k) : (k & BSwizzleMask) * 16) : 0);
+                            (Swizzle ? (V7Schedule ? b_xor(k) : (k & BSwizzleMask) * LoadBytes) : 0);
                         if (linear < BBytes)
                         {
                             if constexpr (Direct)
                             {
                                 const unsigned base = __builtin_amdgcn_readfirstlane(
                                     static_cast<unsigned>(reinterpret_cast<uintptr_t>(bs)) +
-                                    wave * 1024 + q * Threads * 16);
+                                    wave * WaveLoadBytes + q * BlockLoadBytes);
                                 if constexpr (V7Schedule)
                                     direct_load_scalar(
                                         br, k * d.sb + nb + n, stage * BK * d.sb, base);
@@ -637,7 +656,7 @@ struct Int8NNMatrixPipeline
                                 {
                                     unsigned address = (stage * BK + k) * d.sb + nb + n;
                                     if constexpr (Pad)
-                                        if (stage * BK + k >= d.k || nb + n + 15 >= d.n)
+                                        if (stage * BK + k >= d.k || nb + n + LoadBytes - 1 >= d.n)
                                             address = 0x80000000u;
                                     direct_load(br, address, base);
                                 }
@@ -667,21 +686,21 @@ struct Int8NNMatrixPipeline
                 const auto* as = storage + slot * StageBytes;
                 const auto* bs = as + ABytes;
 #pragma unroll
-                for (int c = 0; c < RN; c += 2)
+                for (int c = 0; c < RN; c += BFragmentsPerRead)
                 {
                     const int n =
-                        (wn * RN * 16 + c * 16 + (lane % 2) * 16) ^
-                        (Swizzle ? (V7Schedule ? b_xor(lane / 2) : ((lane / 2) & BSwizzleMask) * 16)
+                        (wn * RN * Tile::kWarpN + c * Tile::kWarpN + (lane % BFragmentsPerRead) * LoadBytes) ^
+                        (Swizzle ? (V7Schedule ? b_xor(lane / BFragmentsPerRead) : ((lane / BFragmentsPerRead) & BSwizzleMask) * LoadBytes)
                                  : 0);
-                    const V4 v = matrix_read(bs + (lane / 2) * BN + n);
+                    const V4 v = matrix_read(bs + (lane / BFragmentsPerRead) * BN + n);
                     bv[c]      = V2{v[0], v[1]};
                     bv[c + 1]  = V2{v[2], v[3]};
                 }
 #pragma unroll
                 for (int r = 0; r < RM; ++r)
                 {
-                    const int row = wm * RM * 16 + r * 16 + lane % 16;
-                    const int k   = (lane / 16) * 8 ^ (Swizzle ? ((row >> 2) & 1) * 16 : 0);
+                    const int row = wm * RM * Tile::kWarpM + r * Tile::kWarpM + lane % Tile::kWarpM;
+                    const int k   = (lane / Tile::kWarpM) * Native::ABytesPerLane ^ (Swizzle ? ((row >> 2) & 1) * LoadBytes : 0);
                     if constexpr (V7Schedule)
                     {
                         // Exactly one LGKM event per A fragment for partial waits.
@@ -723,14 +742,14 @@ struct Int8NNMatrixPipeline
             auto read_fixed = [&](auto slot, V2(&av)[RM], V2(&bv)[RN]) {
                 constexpr unsigned Offset = decltype(slot)::value * StageBytes;
 #pragma unroll
-                for (int c = 0; c < RN; c += 2)
+                for (int c = 0; c < RN; c += BFragmentsPerRead)
                 {
                     const int n =
-                        (wn * RN * 16 + c * 16 + (lane % 2) * 16) ^
-                        (Swizzle ? (V7Schedule ? b_xor(lane / 2) : ((lane / 2) & BSwizzleMask) * 16)
+                        (wn * RN * Tile::kWarpN + c * Tile::kWarpN + (lane % BFragmentsPerRead) * LoadBytes) ^
+                        (Swizzle ? (V7Schedule ? b_xor(lane / BFragmentsPerRead) : ((lane / BFragmentsPerRead) & BSwizzleMask) * LoadBytes)
                                  : 0);
                     const unsigned address = static_cast<unsigned>(
-                        reinterpret_cast<uintptr_t>(storage + (lane / 2) * BN + n));
+                        reinterpret_cast<uintptr_t>(storage + (lane / BFragmentsPerRead) * BN + n));
                     V4 v;
                     asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
                                  : "=v"(v)
@@ -742,8 +761,8 @@ struct Int8NNMatrixPipeline
 #pragma unroll
                 for (int r = 0; r < RM; ++r)
                 {
-                    const int row = wm * RM * 16 + r * 16 + lane % 16;
-                    const int k   = (lane / 16) * 8 ^ (Swizzle ? ((row >> 2) & 1) * 16 : 0);
+                    const int row = wm * RM * Tile::kWarpM + r * Tile::kWarpM + lane % Tile::kWarpM;
+                    const int k   = (lane / Tile::kWarpM) * Native::ABytesPerLane ^ (Swizzle ? ((row >> 2) & 1) * LoadBytes : 0);
                     const unsigned address =
                         static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage + row * BK + k));
                     asm volatile("ds_read_b64 %0, %1 offset:%2"
@@ -756,11 +775,14 @@ struct Int8NNMatrixPipeline
                 constexpr unsigned Offset = decltype(slot)::value * StageBytes;
                 constexpr int Half        = decltype(half)::value;
 #pragma unroll
-                for (int c = Half * (RN / 2); c < (Half + 1) * (RN / 2); c += 2)
+                for (int c = Half * (RN / BFragmentsPerRead); c < (Half + 1) * (RN / BFragmentsPerRead); c += BFragmentsPerRead)
                 {
-                    const int n = (wn * RN * 16 + c * 16 + (lane % 2) * 16) ^ b_xor(lane / 2);
+                    const int n =
+                        (wn * RN * Tile::kWarpN + c * Tile::kWarpN +
+                         (lane % BFragmentsPerRead) * LoadBytes) ^
+                        b_xor(lane / BFragmentsPerRead);
                     const unsigned address = static_cast<unsigned>(
-                        reinterpret_cast<uintptr_t>(storage + (lane / 2) * BN + n));
+                        reinterpret_cast<uintptr_t>(storage + (lane / BFragmentsPerRead) * BN + n));
                     V4 v;
                     asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
                                  : "=v"(v)
@@ -772,8 +794,8 @@ struct Int8NNMatrixPipeline
 #pragma unroll
                 for (int r = Half * (RM / 2); r < (Half + 1) * (RM / 2); ++r)
                 {
-                    const int row = wm * RM * 16 + r * 16 + lane % 16;
-                    const int k   = (lane / 16) * 8 ^ (((row >> 2) & 1) * 16);
+                    const int row = wm * RM * Tile::kWarpM + r * Tile::kWarpM + lane % Tile::kWarpM;
+                    const int k   = (lane / Tile::kWarpM) * Native::ABytesPerLane ^ (((row >> 2) & 1) * LoadBytes);
                     const unsigned address =
                         static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage + row * BK + k));
                     asm volatile("ds_read_b64 %0, %1 offset:%2"
@@ -789,7 +811,7 @@ struct Int8NNMatrixPipeline
                 if constexpr (!StickyPriority || Half == 0)
                     asm volatile("s_setprio 3" ::: "memory");
 #pragma unroll
-                for (int c = Half * (RN / 2); c < (Half + 1) * (RN / 2); ++c)
+                for (int c = Half * (RN / BFragmentsPerRead); c < (Half + 1) * (RN / BFragmentsPerRead); ++c)
                 {
 #pragma unroll
                     for (int r = 0; r < RM; ++r)
@@ -804,7 +826,7 @@ struct Int8NNMatrixPipeline
             {
                 // V7 phase discipline: four LDS slots, three operand banks,
                 // read k+2, prefetch k+5, and retain two future VM stages.
-                constexpr int Reads = RM + RN / 2, Step = Threads * 16;
+                constexpr int Reads = RM + RN / BFragmentsPerRead, Step = BlockLoadBytes;
                 V2 av[3][RM], bv[3][RN];
                 for (int st = 0; st < 4; ++st)
                     load(st, st);
@@ -918,64 +940,65 @@ struct Int8NNMatrixPipeline
                     // Retain the validated wave-local C shuffle and 16B global stores.
                     auto* epi = reinterpret_cast<int*>(storage) + wave * EpiWaveInts;
                     using F4 = ext_vector_t<float, 4>;
-                    F4 scale_b4[RN / 2];
+                    F4 scale_b4[RN / LegacyEpiFragments];
 #pragma unroll
-                    for (int c0 = 0; c0 < RN; c0 += 2)
+                    for (int c0 = 0; c0 < RN; c0 += LegacyEpiFragments)
                     {
-                        const int col = (lane * 4) % 32;
-                        const int n = nb + wn * RN * 16 + c0 * 16 + col;
-                        scale_b4[c0 / 2] = SlicedScaleTilePolicy<4>::load_scale_b_vector(d.scale_b, n, d.n);
+                        const int col = (lane * EpiStoreElements) % LegacyEpiColumns;
+                        const int n = nb + wn * RN * Tile::kWarpN + c0 * Tile::kWarpN + col;
+                        scale_b4[c0 / LegacyEpiFragments] = SlicedScaleTilePolicy<EpiStoreElements>::load_scale_b_vector(d.scale_b, n, d.n);
                     }
 #pragma unroll
                     for (int r = 0; r < RM; ++r)
                     {
                         float scale_a2[2];
 #pragma unroll
-                        for (int q = 0; q < 2; ++q)
+                        for (int q = 0; q < LegacyEpiPasses; ++q)
                         {
-                            const int row = (lane * 4 + q * 256) / 32;
-                            const int m = mb + wm * RM * 16 + r * 16 + row;
+                            const int row = (lane * EpiStoreElements + q * Tile::WaveSize * EpiStoreElements) / LegacyEpiColumns;
+                            const int m = mb + wm * RM * Tile::kWarpM + r * Tile::kWarpM + row;
                             scale_a2[q] = m < d.m ? d.scale_a[m] : 0.0f;
                         }
 #pragma unroll
-                        for (int c0 = 0; c0 < RN; c0 += 2)
+                        for (int c0 = 0; c0 < RN; c0 += LegacyEpiFragments)
                         {
 #pragma unroll
-                            for (int c = 0; c < 2; ++c)
+                            for (int c = 0; c < LegacyEpiFragments; ++c)
                             {
 #pragma unroll
-                                for (int j = 0; j < 4; ++j)
-                                    epi[(lane % 16) * EpiPitch + c * 16 + lane / 16 + j * 4] =
+                                for (int j = 0; j < Tile::AccElementsPerLane; ++j)
+                                    epi[(lane % Tile::kWarpM) * EpiPitch + c * Tile::kWarpN + lane / Tile::kWarpM + j * Tile::TransposedAccColumnStride] =
                                         acc[r][c0 + c][j];
                             }
                             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #pragma unroll
-                            for (int q = 0; q < 2; ++q)
+                            for (int q = 0; q < LegacyEpiPasses; ++q)
                             {
-                                const int linear = lane * 4 + q * 256, row = linear / 32,
-                                          col = linear % 32;
+                                const int linear = lane * EpiStoreElements + q * Tile::WaveSize * EpiStoreElements;
+                                const int row = linear / LegacyEpiColumns;
+                                const int col = linear % LegacyEpiColumns;
                                 V4 v;
                                 __builtin_memcpy(&v, epi + row * EpiPitch + col, sizeof(v));
-                                const int m = mb + wm * RM * 16 + r * 16 + row,
-                                          n = nb + wn * RN * 16 + c0 * 16 + col;
+                                const int m = mb + wm * RM * Tile::kWarpM + r * Tile::kWarpM + row,
+                                          n = nb + wn * RN * Tile::kWarpN + c0 * Tile::kWarpN + col;
                                 if (m < d.m)
                                 {
                                     const float sa = scale_a2[q];
                                     auto* out_row = static_cast<OutDataType*>(d.c) + static_cast<long long>(m) * d.sc;
-                                    if (!Pad || n + 3 < d.n)
+                                    if (!Pad || n + EpiStoreElements - 1 < d.n)
                                     {
-                                        const uint64_t p64 = scale_vec4_to_u16x4_packed<OutDataType>(v, sa, scale_b4[c0 / 2]);
+                                        const uint64_t p64 = scale_vec4_to_u16x4_packed<OutDataType>(v, sa, scale_b4[c0 / LegacyEpiFragments]);
                                         __builtin_memcpy(out_row + n, &p64, sizeof(p64));
                                     }
                                     else
                                     {
 #pragma unroll
-                                        for (int k = 0; k < 4; ++k)
+                                        for (int k = 0; k < EpiStoreElements; ++k)
                                         {
                                             if (n + k < d.n)
                                             {
                                                 out_row[n + k] = bit_cast<OutDataType>(
-                                                    scale_elem_to_u16<OutDataType>(v[k], sa, scale_b4[c0 / 2][k]));
+                                                    scale_elem_to_u16<OutDataType>(v[k], sa, scale_b4[c0 / LegacyEpiFragments][k]));
                                             }
                                         }
                                     }
@@ -998,10 +1021,10 @@ struct Int8NNMatrixPipeline
 #pragma unroll
                     for (int q = 0; q < EpiTiles; ++q)
                     {
-                        const int linear = lane * 4 + q * 256;
-                        const int col = linear % (16 * EpiTiles);
-                        const int n = nb + wn * RN * 16 + c0 * 16 + col;
-                        scale_b_cached[c_idx][q] = SlicedScaleTilePolicy<4>::load_scale_b_vector(d.scale_b, n, d.n);
+                        const int linear = lane * EpiStoreElements + q * Tile::WaveSize * EpiStoreElements;
+                        const int col = linear % (EpiTiles * Tile::kWarpN);
+                        const int n = nb + wn * RN * Tile::kWarpN + c0 * Tile::kWarpN + col;
+                        scale_b_cached[c_idx][q] = SlicedScaleTilePolicy<EpiStoreElements>::load_scale_b_vector(d.scale_b, n, d.n);
                     }
                 }
 #pragma unroll
@@ -1011,9 +1034,9 @@ struct Int8NNMatrixPipeline
 #pragma unroll
                     for (int q = 0; q < EpiTiles; ++q)
                     {
-                        const int linear = lane * 4 + q * 256;
-                        const int row = linear / (16 * EpiTiles);
-                        const int m = mb + wm * RM * 16 + r * 16 + row;
+                        const int linear = lane * EpiStoreElements + q * Tile::WaveSize * EpiStoreElements;
+                        const int row = linear / (EpiTiles * Tile::kWarpN);
+                        const int m = mb + wm * RM * Tile::kWarpM + r * Tile::kWarpM + row;
                         scale_a_cached[q] = (m < d.m) ? d.scale_a[m] : 0.0f;
                     }
 #pragma unroll
@@ -1024,29 +1047,30 @@ struct Int8NNMatrixPipeline
                         for (int c = 0; c < EpiTiles; ++c)
                         {
 #pragma unroll
-                            for (int j = 0; j < 4; ++j)
-                                epi[(lane % 16) * EpiPitch +
-                                    ((c * 16 + lane / 16 + j * 4) ^
-                                     (EpiSwizzle ? ((lane % 16) & 7) * 4 : 0))] = acc[r][c0 + c][j];
+                            for (int j = 0; j < Tile::AccElementsPerLane; ++j)
+                                epi[(lane % Tile::kWarpM) * EpiPitch +
+                                    ((c * Tile::kWarpN + lane / Tile::kWarpM + j * Tile::TransposedAccColumnStride) ^
+                                     (EpiSwizzle ? ((lane % Tile::kWarpM) & 7) * 4 : 0))] = acc[r][c0 + c][j];
                         }
                         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #pragma unroll
                         for (int q = 0; q < EpiTiles; ++q)
                         {
-                            const int linear = lane * 4 + q * 256, row = linear / (16 * EpiTiles),
-                                      col = linear % (16 * EpiTiles);
+                            const int linear = lane * EpiStoreElements + q * Tile::WaveSize * EpiStoreElements;
+                            const int row = linear / (EpiTiles * Tile::kWarpN);
+                            const int col = linear % (EpiTiles * Tile::kWarpN);
                             V4 v;
                             __builtin_memcpy(&v,
                                              epi + row * EpiPitch +
                                                  (col ^ (EpiSwizzle ? (row & 7) * 4 : 0)),
                                              sizeof(v));
-                            const int m = mb + wm * RM * 16 + r * 16 + row,
-                                      n = nb + wn * RN * 16 + c0 * 16 + col;
+                            const int m = mb + wm * RM * Tile::kWarpM + r * Tile::kWarpM + row,
+                                      n = nb + wn * RN * Tile::kWarpN + c0 * Tile::kWarpN + col;
                             if (m < d.m)
                             {
                                 const float sa = scale_a_cached[q];
                                 auto* out_row = static_cast<OutDataType*>(d.c) + static_cast<long long>(m) * d.sc;
-                                if (!Pad || n + 3 < d.n)
+                                if (!Pad || n + EpiStoreElements - 1 < d.n)
                                 {
                                     const uint64_t p64 = scale_vec4_to_u16x4_packed<OutDataType>(v, sa, scale_b_cached[c_idx][q]);
                                     __builtin_memcpy(out_row + n, &p64, sizeof(p64));
@@ -1054,7 +1078,7 @@ struct Int8NNMatrixPipeline
                                 else
                                 {
 #pragma unroll
-                                    for (int k = 0; k < 4; ++k)
+                                    for (int k = 0; k < EpiStoreElements; ++k)
                                     {
                                         if (n + k < d.n)
                                         {
@@ -1074,23 +1098,35 @@ struct Int8NNMatrixPipeline
 };
 
 // BK=64 4-Slot Direct-to-LDS Matrix Pipeline for Decode M=1..256 (64x128x64 & 128x128x64)
-template <int BM, int BN, int WM, int WN, int Band = 1, int StoreColumns = 0, typename OutDataType = bf16_t>
+template <class Problem>
 struct Int8NNDecodeMatrix64Pipeline
 {
-    static constexpr int Threads    = WM * WN * 64;
-    static constexpr int BK         = 64;
-    static constexpr int Slots      = 4;
-    static constexpr int RM         = BM / (WM * 16);
-    static constexpr int RN         = BN / (WN * 16);
+    using Tile = typename Problem::Tile;
+    using OutDataType = typename Problem::OutDataType;
+    static constexpr int BM = Tile::kM, BN = Tile::kN, BK = Tile::kK;
+    static constexpr int WM = Tile::kWM, WN = Tile::kWN;
+    static constexpr int Threads = Tile::Threads;
+    using Native = Int8NNNativeMmac;
+    static constexpr int LoadBytes = Native::DirectLoadBytes;
+    static constexpr int WaveLoadBytes = Native::DirectLoadWaveBytes;
+    static constexpr int BlockLoadBytes = Tile::DirectLoadBlockBytes;
+
+    static constexpr int RM = Tile::RM, RN = Tile::RN;
+    using Config = typename Problem::Options;
+    static constexpr int Band = Config::Band, StoreColumns = Config::StoreColumns;
+    static constexpr int Slots = Config::Slots;
+    static_assert(BK == 2 * Tile::kWarpK);
+    static constexpr int BFragmentsPerRead = Native::BFragmentsPerMatrixRead;
+    static constexpr int BHalfBytes = Tile::kWarpK * BN;
     static constexpr int ABytes     = BM * BK;
     static constexpr int BBytes     = BK * BN;
     static constexpr int StageBytes = ABytes + BBytes;
     static constexpr int LdsBytes   = Slots * StageBytes;
-    static constexpr int ALoads     = ABytes / (Threads * 16);
-    static constexpr int BLoads     = BBytes / (Threads * 16);
+    static constexpr int ALoads     = ABytes / BlockLoadBytes;
+    static constexpr int BLoads     = BBytes / BlockLoadBytes;
     static constexpr int Loads      = ALoads + BLoads;
     static constexpr int TwoLoads   = 2 * Loads;
-    static constexpr int Reads      = 2 * (RM + RN / 2);
+    static constexpr int Reads      = 2 * (RM + RN / BFragmentsPerRead);
     static_assert(Threads == 256 && BN == 128 && (BM == 64 || BM == 128));
     static_assert(ALoads >= 1 && BLoads == 2);
     using V2 = ext_vector_t<int, 2>;
@@ -1099,7 +1135,7 @@ struct Int8NNDecodeMatrix64Pipeline
     CK_TILE_DEVICE static int b_xor(int k)
     {
         const int p = k & 7;
-        return (((p & 3) << 1) | ((p >> 2) & 1)) * 16;
+        return (((p & 3) << 1) | ((p >> 2) & 1)) * LoadBytes;
     }
     CK_TILE_DEVICE static V4 resource(const void* p, unsigned bytes) { return Int8NNBlockPolicy::resource(p, bytes); }
     CK_TILE_DEVICE static void direct_load_scalar(V4 r, unsigned vaddr, unsigned soffset, unsigned base)
@@ -1109,9 +1145,10 @@ struct Int8NNDecodeMatrix64Pipeline
 
     CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
     {
-        __shared__ __align__(16) unsigned char storage[LdsBytes];
+        __shared__ __align__(Native::DirectLoadBytes) unsigned char storage[LdsBytes];
         const auto d  = args[blockIdx.z];
-        const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64, wm = wave / WN,
+        const int tid = threadIdx.x, lane = tid % Tile::WaveSize, wave = tid / Tile::WaveSize;
+        const int wm = wave / WN,
                   wn = wave % WN;
         int mi = blockIdx.y, ni = blockIdx.x;
         Int8NNTilePartitioner<BM, BN, Band>::GetOutputTileIndex(mi, ni, d.m, d.n);
@@ -1124,45 +1161,48 @@ struct Int8NNDecodeMatrix64Pipeline
 #pragma unroll
         for (int q = 0; q < ALoads; ++q)
         {
-            const unsigned linear = static_cast<unsigned>(q * 4096 + tid * 16);
-            const int row         = static_cast<int>(linear / 64u);
-            const unsigned ak     = (linear % 64u) ^ (static_cast<unsigned>((row >> 1) & 3) * 16u);
+            const unsigned linear = static_cast<unsigned>(q * BlockLoadBytes + tid * LoadBytes);
+            const int row         = static_cast<int>(linear / BK);
+            const unsigned ak     = (linear % BK) ^ (static_cast<unsigned>((row >> 1) & 3) * static_cast<unsigned>(LoadBytes));
             a_vaddr[q]            = (mb + row < d.m)
                                         ? (static_cast<unsigned>(mb + row) * static_cast<unsigned>(d.sa) + ak)
                                         : 0x80000000u;
         }
-        const unsigned bk0 = static_cast<unsigned>(tid * 16) / 128u;
+        const unsigned bk0 = static_cast<unsigned>(tid * LoadBytes) / static_cast<unsigned>(BN);
         const unsigned bn0 =
-            (static_cast<unsigned>(tid * 16) % 128u) ^ static_cast<unsigned>(b_xor(bk0));
+            (static_cast<unsigned>(tid * LoadBytes) % static_cast<unsigned>(BN)) ^ static_cast<unsigned>(b_xor(bk0));
         const unsigned b_vaddr =
             bk0 * static_cast<unsigned>(d.sb) + static_cast<unsigned>(nb) + bn0;
         const unsigned base_lds = static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage));
-        const unsigned a_lds    = __builtin_amdgcn_readfirstlane(base_lds + wave * 1024);
-        const unsigned b_lds    = __builtin_amdgcn_readfirstlane(base_lds + ABytes + wave * 1024);
-        const unsigned b_step   = static_cast<unsigned>(d.sb) * 64u;
-        const unsigned b_half   = static_cast<unsigned>(d.sb) * 32u;
+        const unsigned a_lds    = __builtin_amdgcn_readfirstlane(base_lds + wave * WaveLoadBytes);
+        const unsigned b_lds    = __builtin_amdgcn_readfirstlane(base_lds + ABytes + wave * WaveLoadBytes);
+        const unsigned b_step   = static_cast<unsigned>(d.sb) * BK;
+        const unsigned b_half   = static_cast<unsigned>(d.sb) * Tile::kWarpK;
 
         auto load = [&](int stage, int slot) {
             const unsigned slot_off = static_cast<unsigned>(slot * StageBytes);
-            const unsigned a_soff   = static_cast<unsigned>(stage * 64);
+            const unsigned a_soff   = static_cast<unsigned>(stage * BK);
             const unsigned b_soff   = static_cast<unsigned>(stage) * b_step;
 #pragma unroll
             for (int q = 0; q < ALoads; ++q)
             {
-                direct_load_scalar(ar, a_vaddr[q], a_soff, a_lds + slot_off + q * 4096u);
+                direct_load_scalar(ar, a_vaddr[q], a_soff, a_lds + slot_off + q * BlockLoadBytes);
             }
             direct_load_scalar(br, b_vaddr, b_soff, b_lds + slot_off);
-            direct_load_scalar(br, b_vaddr, b_soff + b_half, b_lds + slot_off + 4096u);
+            direct_load_scalar(br, b_vaddr, b_soff + b_half, b_lds + slot_off + BHalfBytes);
         };
 
         auto read_fixed = [&](auto slot, V2(&av0)[RM], V2(&av1)[RM], V2(&bv0)[RN], V2(&bv1)[RN]) {
             constexpr unsigned Offset = decltype(slot)::value * StageBytes;
 #pragma unroll
-            for (int c = 0; c < RN; c += 2)
+            for (int c = 0; c < RN; c += BFragmentsPerRead)
             {
-                const int n = (wn * RN * 16 + c * 16 + (lane % 2) * 16) ^ b_xor(lane / 2);
+                const int n =
+                        (wn * RN * Tile::kWarpN + c * Tile::kWarpN +
+                         (lane % BFragmentsPerRead) * LoadBytes) ^
+                        b_xor(lane / BFragmentsPerRead);
                 const unsigned address = static_cast<unsigned>(
-                    reinterpret_cast<uintptr_t>(storage + (lane / 2) * BN + n));
+                    reinterpret_cast<uintptr_t>(storage + (lane / BFragmentsPerRead) * BN + n));
                 V4 v0, v1;
                 asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
                              : "=v"(v0)
@@ -1170,7 +1210,7 @@ struct Int8NNDecodeMatrix64Pipeline
                              : "memory");
                 asm volatile("ds_read_m32x32_b8 %0, %1 offset:%2"
                              : "=v"(v1)
-                             : "v"(address), "n"(Offset + ABytes + 4096)
+                             : "v"(address), "n"(Offset + ABytes + BHalfBytes)
                              : "memory");
                 bv0[c]     = V2{v0[0], v0[1]};
                 bv0[c + 1] = V2{v0[2], v0[3]};
@@ -1180,14 +1220,14 @@ struct Int8NNDecodeMatrix64Pipeline
 #pragma unroll
             for (int r = 0; r < RM; ++r)
             {
-                const int row  = wm * RM * 16 + r * 16 + (lane % 16);
-                const int swiz = ((row >> 1) & 3) * 16;
-                const int k0   = ((lane / 16) * 8) ^ swiz;
-                const int k1   = (32 + (lane / 16) * 8) ^ swiz;
+                const int row  = wm * RM * Tile::kWarpM + r * Tile::kWarpM + (lane % Tile::kWarpM);
+                const int swiz = ((row >> 1) & 3) * LoadBytes;
+                const int k0   = ((lane / Tile::kWarpM) * Native::ABytesPerLane) ^ swiz;
+                const int k1   = (Tile::kWarpK + (lane / Tile::kWarpM) * Native::ABytesPerLane) ^ swiz;
                 const unsigned ad0 =
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage + row * 64 + k0));
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage + row * BK + k0));
                 const unsigned ad1 =
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage + row * 64 + k1));
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(storage + row * BK + k1));
                 asm volatile("ds_read_b64 %0, %1 offset:%2"
                              : "=v"(av0[r])
                              : "v"(ad0), "n"(Offset)
@@ -1263,7 +1303,7 @@ struct Int8NNDecodeMatrix64Pipeline
                 }
             };
             int stage = 0;
-            for (; stage + 8 <= stages; stage += 4)
+            for (; stage + 2 * Slots <= stages; stage += Slots)
             {
                 static_for<0, 4, 1>{}([&](auto p) {
                     step4(p, number<0>{}, stage + p);
@@ -1272,7 +1312,7 @@ struct Int8NNDecodeMatrix64Pipeline
             static_for<0, 4, 1>{}([&](auto p) {
                 step4(p, number<1>{}, stage + p);
             });
-            stage += 4;
+            stage += Slots;
             if (stage < stages)
             {
                 static_for<0, 3, 1>{}([&](auto p) {
@@ -1288,12 +1328,10 @@ struct Int8NNDecodeMatrix64Pipeline
         asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
         __builtin_amdgcn_sched_barrier(0);
 
-        Int8NNDecode64Epilogue<RM, RN, WM, WN, StoreColumns, OutDataType>::run(
+        Int8NNDecode64Epilogue<Tile, StoreColumns, OutDataType>::run(
             d, storage, acc, mb, nb, wave, lane);
     }
 };
 
-template <int BM, int BN, int WM, int WN, int Band = 1, int StoreColumns = 0>
-using Int8NNDecodeRowColTilePipeline = Int8NNDecodeMatrix64Pipeline<BM, BN, WM, WN, Band, StoreColumns>;
 
 } // namespace ck_tile

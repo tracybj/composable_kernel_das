@@ -638,27 +638,6 @@ if(CK_GROUPED_GEMM_HIPBLASLT_ROOT)
 endif()
 
 # Optional test reference only; the optimization has no hipBLASLt dependency.
-option(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE
-    "Enable complete hipBLASLt INT32 cross-checks in grouped GEMM INT8 examples" OFF)
-if(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE)
-    find_path(CK_GROUPED_GEMM_INT8_REFERENCE_INCLUDE hipblaslt/hipblaslt.h
-        HINTS "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/include")
-    find_library(CK_GROUPED_GEMM_INT8_REFERENCE_LIBRARY hipblaslt
-        HINTS "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/lib")
-    if(NOT CK_GROUPED_GEMM_INT8_REFERENCE_INCLUDE OR
-       NOT CK_GROUPED_GEMM_INT8_REFERENCE_LIBRARY)
-        message(FATAL_ERROR "INT8 GPU reference needs hipBLASLt; set CK_GROUPED_GEMM_HIPBLASLT_ROOT")
-    endif()
-    foreach(int8_reference_target tile_example_grouped_gemm tile_example_grouped_gemm_int8_fast)
-        target_compile_definitions(${int8_reference_target}
-            PRIVATE CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE=1)
-        target_include_directories(${int8_reference_target} SYSTEM
-            PRIVATE "${CK_GROUPED_GEMM_INT8_REFERENCE_INCLUDE}")
-        target_link_libraries(${int8_reference_target}
-            PRIVATE "${CK_GROUPED_GEMM_INT8_REFERENCE_LIBRARY}")
-    endforeach()
-endif()
-
 add_test(NAME tile_example_grouped_gemm_int8_nn_optimized_cpu
     COMMAND $<TARGET_FILE:tile_example_grouped_gemm_int8_fast>
         -prec=int8 -a_layout=R -b_layout=R -group_count=4

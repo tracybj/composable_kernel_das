@@ -22,15 +22,16 @@ struct Int8NNDecodeArgs
 using Int8NNKernelArgs = Int8NNDecodeArgs;
 
 // Kernel wrapper mirroring ck_tile::GroupedGemmKernel: defines GridSize/BlockSize and invokes Pipeline.
-template <int BM, int BN, int Threads, class Pipeline>
+template <class Pipeline>
 struct Int8NNGemmKernel
 {
-    static constexpr int kBlockSize = Threads;
+    using Tile = typename Pipeline::Tile;
+    static constexpr int kBlockSize = Tile::Threads;
 
     CK_TILE_HOST static dim3 GridSize(int g, int m, int n)
     {
-        return dim3{static_cast<unsigned>((n + BN - 1) / BN),
-                    static_cast<unsigned>((m + BM - 1) / BM),
+        return dim3{static_cast<unsigned>((n + Tile::kN - 1) / Tile::kN),
+                    static_cast<unsigned>((m + Tile::kM - 1) / Tile::kM),
                     static_cast<unsigned>(g)};
     }
 

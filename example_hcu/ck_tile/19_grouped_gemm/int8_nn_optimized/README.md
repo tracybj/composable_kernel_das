@@ -53,37 +53,29 @@ Selection is the validated static (G,M,N,K) table; no online autotuning is
 performed in ordinary dispatch. Variant IDs remain stable and deleted IDs are
 reserved. Only INT8 NN is affected by this organization.
 
-* `int8_nn_prefetch_pipeline.hpp`: packed-B, scalar-B, deep register prefetch,
-  vector global loads and double-LDS policies. Device class names, tile
-  parameters and device bodies stay separate because B transpose, load width
-  and K scheduling differ.
-* `int8_nn_types.hpp`: shared descriptors and host upload/grid launcher.
-* `int8_nn_matrix_pipeline.hpp`: native INT8 MMAC and matrix-read Direct-to-LDS,
-  with validated two-slot and parameterized V7 prefill scheduling.
-* `int8_nn_splitk_pipeline.hpp`: K partitioning and its exact INT32 reduction.
-* `int8_nn_mmac_pipeline.hpp`: original MMAC path and alignment fallback.
+* `int8_nn_problem.hpp` holds the compile-time tile shape, data types and
+  scheduling options. The shape includes the block K tile and the wave grid.
+* `int8_nn_kernel.hpp` holds the runtime group descriptor. The launcher and
+  kernel obtain the tile and block size from the selected pipeline.
+* `int8_nn_matrix_pipeline.hpp` implements Matrix and DecodeMatrix64 using
+  Direct-to-LDS and native INT8 MMAC.
+* `int8_nn_wave_private_pipeline.hpp` implements WavePrivate LSU with
+  per-wave B slots and a CTA-local INT32 reduction.
+* `int8_nn_mmac_pipeline.hpp` provides the original MMAC fallback.
 
-Unused INT8 WASP, dot4, prepacked-B, direct-register, packed-B-only and fast
-prefill implementation files and their explicit diagnostic entries were
-removed. The shared BF16/FP16/FP8 WASP and V7 implementations were not modified.
-
-The old separate scalar/deep/vector/double-LDS headers were folded into the
-prefetch header. The cleanup verifies instruction bytes for every retained GPU function
-in both original CMake targets; detailed proof is in
-`data/pipeline_experiments/main_pipeline_cleanup_gpu_audit.json` and the
-complete multi-bundle audit
-`data/pipeline_experiments/main_pipeline_cleanup_all_bundle_audit.json`.
+The scalar/vector prefetch helpers and unregistered A/B swap experiments
+have been retired. Historical measurement binaries and logs remain in their
+archives.
 
 ## Validation and measurement
 
-Build the original targets with `scripts/build_final.py`; the optional complete
-GPU reference is enabled with CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE=ON and
-CK_GROUPED_GEMM_HIPBLASLT_ROOT. The CK kernel still performs the GEMM.
-CK_INT8_GPU_VALIDATE=1 and -validate=1 compare every INT32 output. Independent
-CPU checks use CK_INT8_CPU_CROSSCHECK=1. Descriptor upload, initialization and
-reference/verification are outside reported kernel time.
+Build the existing `tile_example_grouped_gemm_int8_fast` target. The scaled
+BF16/FP16 example checks its output with the CPU reference under
+`-validate=1`. The example uses nonzero integer input in validation mode and
+zero input in the ordinary benchmark mode. Descriptor upload and reference
+computation are outside the reported kernel time.
 
-The fixed production table contains 38 configurations. CK_INT8_NN_EXPERIMENT
+The default selector references 20 registered configurations. CK_INT8_NN_EXPERIMENT
 can select one of these existing configuration names for comparison; unknown
 or retired names fail explicitly. Online/offline autotuners, MMAC calibration,
 old prefill probes and unvalidated compact-decode probes were removed from
@@ -98,4 +90,4 @@ The selected prefill writeback modes share the same matrix GEMM data flow: the p
 
 Selected long-K configurations share this same matrix template. They use validated full-tile Direct-to-LDS addressing and, where beneficial, split the MMAC burst around future LDS reads. The original default schedule and short-K writeback paths are retained. Evidence: `data/pipeline_experiments/prefill_longk_adoption_audit.json`.
 
-V32 unifies 4-phase 2-bank Ring4Deep Direct-to-LDS + direct global C writeback (`Int8NNMatrixPipeline` with M-band and N-band L2 tiling), `BK=64` 4-slot Direct-to-LDS decode (`Int8NNDecodeMatrix64Pipeline`), and zero-barrier wave-private Direct-to-LDS + intra-WG LSU decode (`Int8NNWavePrivateLsuPipeline`) inside `int8_nn_matrix_pipeline.hpp`. Evidence: `data/pipeline_experiments/v32_adoption_audit.json`.
+The historical V32 release unified 4-phase 2-bank Ring4Deep Direct-to-LDS + direct global C writeback (`Int8NNMatrixPipeline` with M-band and N-band L2 tiling), `BK=64` 4-slot Direct-to-LDS decode (`Int8NNDecodeMatrix64Pipeline`), and zero-barrier wave-private Direct-to-LDS + intra-WG LSU decode (`Int8NNWavePrivateLsuPipeline`) inside `int8_nn_matrix_pipeline.hpp`. Evidence: `data/pipeline_experiments/v32_adoption_audit.json`.

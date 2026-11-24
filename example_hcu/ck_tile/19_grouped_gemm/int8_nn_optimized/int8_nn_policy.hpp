@@ -7,6 +7,9 @@
 
 namespace ck_tile {
 
+constexpr unsigned Int8NNHalfwordBits = 16;
+constexpr uint32_t Int8NNBf16RoundingBias = 0x7fffU;
+
 // Convert float to OutDataType (bf16_t or fp16_t/half_t).
 // Preserve STANDARD BF16 RNE without splitting and restoring EXEC per element.
 template <typename OutDataType>
@@ -17,8 +20,8 @@ CK_TILE_DEVICE OutDataType int8_nn_scale_out(float value)
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__)) && \
     CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD
         uint32_t bits = bit_cast<uint32_t>(value);
-        bits += 0x7fffU + ((bits >> 16) & 1U);
-        return bit_cast<bf16_t>(static_cast<uint16_t>(bits >> 16));
+        bits += Int8NNBf16RoundingBias + ((bits >> Int8NNHalfwordBits) & 1U);
+        return bit_cast<bf16_t>(static_cast<uint16_t>(bits >> Int8NNHalfwordBits));
 #else
         return type_convert<bf16_t>(value);
 #endif
@@ -40,7 +43,7 @@ CK_TILE_DEVICE uint16_t scale_elem_to_u16(int32_t acc, float sa, float sb)
 // 2. 2-element 16-bit output packed to uint32 (4 bytes)
 CK_TILE_DEVICE uint32_t pack_2x_u16(uint16_t b0, uint16_t b1)
 {
-    return (static_cast<uint32_t>(b1) << 16) | static_cast<uint32_t>(b0);
+    return (static_cast<uint32_t>(b1) << Int8NNHalfwordBits) | static_cast<uint32_t>(b0);
 }
 
 // 3. 4-element 16-bit output packed to uint64 (8 bytes)
@@ -74,14 +77,14 @@ CK_TILE_DEVICE uint64_t scale_vec4_to_u16x4_packed(
         uint32_t u1 = bit_cast<uint32_t>(f1);
         uint32_t u2 = bit_cast<uint32_t>(f2);
         uint32_t u3 = bit_cast<uint32_t>(f3);
-        u0 += 0x7fffU + ((u0 >> 16) & 1U);
-        u1 += 0x7fffU + ((u1 >> 16) & 1U);
-        u2 += 0x7fffU + ((u2 >> 16) & 1U);
-        u3 += 0x7fffU + ((u3 >> 16) & 1U);
-        return pack_4x_u16(static_cast<uint16_t>(u0 >> 16),
-                           static_cast<uint16_t>(u1 >> 16),
-                           static_cast<uint16_t>(u2 >> 16),
-                           static_cast<uint16_t>(u3 >> 16));
+        u0 += Int8NNBf16RoundingBias + ((u0 >> Int8NNHalfwordBits) & 1U);
+        u1 += Int8NNBf16RoundingBias + ((u1 >> Int8NNHalfwordBits) & 1U);
+        u2 += Int8NNBf16RoundingBias + ((u2 >> Int8NNHalfwordBits) & 1U);
+        u3 += Int8NNBf16RoundingBias + ((u3 >> Int8NNHalfwordBits) & 1U);
+        return pack_4x_u16(static_cast<uint16_t>(u0 >> Int8NNHalfwordBits),
+                           static_cast<uint16_t>(u1 >> Int8NNHalfwordBits),
+                           static_cast<uint16_t>(u2 >> Int8NNHalfwordBits),
+                           static_cast<uint16_t>(u3 >> Int8NNHalfwordBits));
 #else
         return pack_4x_u16(bit_cast<uint16_t>(type_convert<bf16_t>(f0)),
                            bit_cast<uint16_t>(type_convert<bf16_t>(f1)),

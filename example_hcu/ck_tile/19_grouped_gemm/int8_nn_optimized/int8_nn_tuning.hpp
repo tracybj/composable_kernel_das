@@ -68,113 +68,124 @@ inline float launch_int8_nn_variant(int variant,
     switch (variant)
     {
     case 56:
-        return launch_int8_nn_matrix<OutDataType, 256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 4>(
-            args, s);
+    {
+        using Tile = Int8NNTileShape<256, 256, 32, 4, 2>;
+        using Config = Int8NNMatrixOptions<true, 1, false,
+                                          Int8NNMatrixSchedule::OverlapHoist,
+                                          Int8NNMatrixWriteback::Shuffle2>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 57:
-        return launch_int8_nn_matrix<OutDataType, 256, 256, 4, 2, true, 4, true, false, true, 1, false, 2, 0, 5>(
-            args, s);
+    {
+        using Tile = Int8NNTileShape<256, 256, 32, 4, 2>;
+        using Config = Int8NNMatrixOptions<true, 1, false,
+                                          Int8NNMatrixSchedule::StickyHoist,
+                                          Int8NNMatrixWriteback::Shuffle2>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 58:
-        return launch_int8_nn_matrix<OutDataType, 256,
-                                     256,
-                                     4,
-                                     2,
-                                     true,
-                                     4,
-                                     true,
-                                     false,
-                                     true,
-                                     1,
-                                     false,
-                                     0,
-                                     2,
-                                     15>(args, s);
+    {
+        using Tile = Int8NNTileShape<256, 256, 32, 4, 2>;
+        using Config = Int8NNMatrixOptions<true, 1, false,
+                                          Int8NNMatrixSchedule::Ring4,
+                                          Int8NNMatrixWriteback::RingCompatible>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 63:
-        return launch_int8_nn_matrix<OutDataType, 256,
-                                     256,
-                                     4,
-                                     2,
-                                     true,
-                                     4,
-                                     true,
-                                     false,
-                                     true,
-                                     -8,
-                                     false,
-                                     0,
-                                     2,
-                                     15>(args, s);
+    {
+        using Tile = Int8NNTileShape<256, 256, 32, 4, 2>;
+        using Config = Int8NNMatrixOptions<true, -8, false,
+                                          Int8NNMatrixSchedule::Ring4,
+                                          Int8NNMatrixWriteback::RingCompatible>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 66:
-        return launch_int8_nn_matrix<OutDataType, 256,
-                                     256,
-                                     4,
-                                     2,
-                                     true,
-                                     4,
-                                     true,
-                                     false,
-                                     true,
-                                     2,
-                                     false,
-                                     0,
-                                     2,
-                                     11>(args, s);
+    {
+        using Tile = Int8NNTileShape<256, 256, 32, 4, 2>;
+        using Config = Int8NNMatrixOptions<true, 2, false,
+                                          Int8NNMatrixSchedule::Ring4SlcA,
+                                          Int8NNMatrixWriteback::RingCompatible>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 67:
-        return launch_int8_nn_matrix<OutDataType, 128,
-                                     128,
-                                     2,
-                                     2,
-                                     true,
-                                     4,
-                                     true,
-                                     false,
-                                     true,
-                                     1,
-                                     false,
-                                     0,
-                                     2,
-                                     10>(args, s);
+    {
+        using Tile = Int8NNTileShape<128, 128, 32, 2, 2>;
+        using Config = Int8NNMatrixOptions<true, 1, false,
+                                          Int8NNMatrixSchedule::Ring4Priority,
+                                          Int8NNMatrixWriteback::RingCompatible>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 69:
-        return launch_int8_nn_matrix<OutDataType, 128,
-                                     256,
-                                     2,
-                                     2,
-                                     true,
-                                     4,
-                                     true,
-                                     false,
-                                     true,
-                                     8,
-                                     false,
-                                     0,
-                                     2,
-                                     10>(args, s);
+    {
+        using Tile = Int8NNTileShape<128, 256, 32, 2, 2>;
+        using Config = Int8NNMatrixOptions<true, 8, false,
+                                          Int8NNMatrixSchedule::Ring4Priority,
+                                          Int8NNMatrixWriteback::RingCompatible>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 70:
-        return launch_int8_nn_decode_matrix64<OutDataType, 64, 128, 2, 2, 1>(args, s);
+    {
+        using Tile = Int8NNTileShape<64, 128, 64, 2, 2>;
+        using Config = Int8NNDecode64Options<1, 0>;
+        return launch_int8_nn_decode_matrix64<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 72:
-        return launch_int8_nn_decode_matrix64<OutDataType, 128, 128, 2, 2, 1>(args, s);
+    {
+        using Tile = Int8NNTileShape<128, 128, 64, 2, 2>;
+        using Config = Int8NNDecode64Options<1, 0>;
+        return launch_int8_nn_decode_matrix64<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 73:
-        return launch_int8_nn_wave_private_lsu<OutDataType, 16, 128, 2, 2, 1>(args, s);
+        return launch_int8_nn_wave_private_lsu<Int8NNWaveInstance<OutDataType, 16, 128, 2, 2, 1>>(args, s);
     case 74:
-        return launch_int8_nn_wave_private_lsu<OutDataType, 32, 128, 2, 2, 1>(args, s);
+        return launch_int8_nn_wave_private_lsu<Int8NNWaveInstance<OutDataType, 32, 128, 2, 2, 1>>(args, s);
     case 76:
-        return launch_int8_nn_wave_private_lsu<OutDataType, 16, 64, 1, 4, 1>(args, s);
+        return launch_int8_nn_wave_private_lsu<Int8NNWaveInstance<OutDataType, 16, 64, 1, 4, 1>>(args, s);
     case 78:
-        return launch_int8_nn_wave_private_lsu<OutDataType, 32, 64, 1, 4, 1, true>(args, s);
+        return launch_int8_nn_wave_private_lsu<Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, true>>(args, s);
     case 92:
-        return launch_int8_nn_matrix<OutDataType, 128, 128, 2, 2, true, 2, true, false, false, 1, true>(args, s);
+    {
+        using Tile = Int8NNTileShape<128, 128, 32, 2, 2>;
+        using Config = Int8NNMatrixOptions<false, 1, true,
+                                          Int8NNMatrixSchedule::Standard,
+                                          Int8NNMatrixWriteback::Shuffle2>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 93:
-        return launch_int8_nn_matrix<OutDataType, 64, 128, 2, 2, true, 2, true, false, false, 1, true>(args, s);
+    {
+        using Tile = Int8NNTileShape<64, 128, 32, 2, 2>;
+        using Config = Int8NNMatrixOptions<false, 1, true,
+                                          Int8NNMatrixSchedule::Standard,
+                                          Int8NNMatrixWriteback::Shuffle2>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 109:
-        return launch_int8_nn_decode_matrix64<OutDataType, 64, 128, 2, 2, 1, 4>(args, s);
+    {
+        using Tile = Int8NNTileShape<64, 128, 64, 2, 2>;
+        using Config = Int8NNDecode64Options<1, 4>;
+        return launch_int8_nn_decode_matrix64<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     // Explicit experiments with the same phased main loop and different LDS reductions.
     case 183:
         return launch_int8_nn_scaled_pair_decode<OutDataType>(args, s);
     case 189:
         return launch_int8_nn_vector_a_decode<OutDataType, false, true, false, 2>(args, s);
     case 203:
-        return launch_int8_nn_matrix<OutDataType, 128, 128, 2, 2, true, 2, true, false, false, 4, true>(args, s);
+    {
+        using Tile = Int8NNTileShape<128, 128, 32, 2, 2>;
+        using Config = Int8NNMatrixOptions<false, 4, true,
+                                          Int8NNMatrixSchedule::Standard,
+                                          Int8NNMatrixWriteback::Shuffle2>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     case 208:
-        return launch_int8_nn_matrix<OutDataType, 128, 128, 2, 4, true, 2, true, false, false, 2, true>(args, s);
+    {
+        using Tile = Int8NNTileShape<128, 128, 32, 2, 4>;
+        using Config = Int8NNMatrixOptions<false, 2, true,
+                                          Int8NNMatrixSchedule::Standard,
+                                          Int8NNMatrixWriteback::Shuffle2>;
+        return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);
+    }
     default:
         return launch_int8_nn_mmac<OutDataType>(args, s);
     }

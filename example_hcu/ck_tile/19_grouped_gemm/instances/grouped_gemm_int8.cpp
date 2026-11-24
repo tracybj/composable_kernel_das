@@ -5,9 +5,6 @@
 // compile the original shared example body without this hook.
 #define CK_TILE_GROUPED_GEMM_INT8_NN_OPTIMIZED 1
 #include "../int8_nn_optimized/int8_nn_optimized_dispatch.hpp"
-#if defined(CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE)
-#include "../int8_nn_optimized/int8_nn_gpu_reference.hpp"
-#endif
 #include "grouped_gemm_impl.hpp"
 
 struct GroupedGemmInt8NNConfig : GemmConfigComputeV7<ck_tile::int8_t>
