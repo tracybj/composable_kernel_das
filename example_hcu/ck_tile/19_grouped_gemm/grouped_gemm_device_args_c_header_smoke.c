@@ -3,6 +3,13 @@
 
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 
+_Static_assert(sizeof(ck_tile_hcu_grouped_gemm_selection_v2) ==
+               sizeof(ck_tile_hcu_grouped_gemm_selection_v1), "selection layout changed");
+_Static_assert(sizeof(ck_tile_hcu_grouped_gemm_candidate_info_v2) ==
+               sizeof(ck_tile_hcu_grouped_gemm_candidate_info_v1), "query layout changed");
+_Static_assert(sizeof(ck_tile_hcu_grouped_gemm_scales_v2) == 2 * sizeof(void*),
+               "scale array must contain only two device pointers");
+
 int main(void)
 {
     ck_tile_hcu_grouped_gemm_problem_v1 problem = {0};

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
-#include "int8_nn_problem.hpp"
-#include "int8_nn_policy.hpp"
-#include "int8_nn_problem.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/int8_nn_problem.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/int8_nn_policy.hpp"
+#include "ck_tile/ops/group_gemm/kernel/int8_nn_kernel.hpp"
 
 namespace ck_tile {
 

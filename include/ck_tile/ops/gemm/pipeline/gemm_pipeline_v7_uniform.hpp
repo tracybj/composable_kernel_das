@@ -249,6 +249,9 @@ CK_TILE_DEVICE void buffer_load_dwordx4_offen_lds(buffer_rsrc_t rsrc,
                                                   uint32_t soffset,
                                                   uint32_t m0)
 {
+    // LDS buffer-load soffset is wave-uniform and must reside in an SGPR.
+    soffset = __builtin_amdgcn_readfirstlane(soffset);
+
     asm volatile("s_mov_b32 m0, %[m0]\n\t"
                  "buffer_load_dwordx4 %[v], %[rsrc], %[so] offen lds\n"
                  :
@@ -264,6 +267,9 @@ CK_TILE_DEVICE void buffer_load_dwordx4_idxen_lds_t(buffer_rsrc_t rsrc,
                                                     uint32_t soffset,
                                                     uint32_t m0)
 {
+    // LDS buffer-load soffset is wave-uniform and must reside in an SGPR.
+    soffset = __builtin_amdgcn_readfirstlane(soffset);
+
     asm volatile("s_mov_b32 m0, %[m0]\n\t"
                  "buffer_load_dwordx4 %[pair], %[rsrc], %[so] idxen offen slc lds\n"
                  :
@@ -276,6 +282,9 @@ CK_TILE_DEVICE void buffer_load_dwordx4_idxen_lds(buffer_rsrc_t rsrc,
                                                   uint32_t soffset,
                                                   uint32_t m0)
 {
+    // LDS buffer-load soffset is wave-uniform and must reside in an SGPR.
+    soffset = __builtin_amdgcn_readfirstlane(soffset);
+
     asm volatile("s_mov_b32 m0, %[m0]\n\t"
                  "buffer_load_dwordx4 %[pair], %[rsrc], %[so] idxen offen lds\n"
                  :

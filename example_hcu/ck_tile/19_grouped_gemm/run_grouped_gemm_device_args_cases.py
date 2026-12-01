@@ -46,7 +46,9 @@ CSV 字段
 ``groups`` 用于等长组；``group_lengths`` 用分号分隔，例如 ``65;0;127;129``，此时
 ``variable_capacity`` 指输入/输出分组维度的总可用容量。``allow_empty_groups=1`` 允许
 长度为 0 的组。其余可选字段包括 ``backend,blas_streams,warmup,samples,``
-``correctness_repeats``。layout 同时传给 CK 与 BLAS：NT/NN 的动态轴是 M，TN 的动态轴
+``correctness_repeats,launches_per_sample``。INT8 NN 行还可设置
+``output_dtype=bf16|fp16,scale=rowcol``，默认仅运行 CK；通过公开 v2 接口校验，
+不将无 scale 的 BLAS 数据作为同语义正确性参考。layout 同时传给 CK 与 BLAS：NT/NN 的动态轴是 M，TN 的动态轴
 是 K；脚本不把 layout 解释成某个 consumer 的产品阶段。
 
 工作流程与产物
@@ -136,7 +138,7 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         f"--k={positive(row, 'k', 0)}",
         f"--dtype={row['dtype']}",
         f"--layout={row['layout']}",
-        f"--backend={row.get('backend') or args.backend}",
+        f"--backend={row.get('backend') or ('ck' if row['dtype'] == 'int8' else args.backend)}",
         f"--warmup={positive(row, 'warmup', args.warmup)}",
         f"--samples={positive(row, 'samples', args.samples)}",
         f"--correctness-repeats={positive(row, 'correctness_repeats', args.correctness_repeats)}",
@@ -145,6 +147,11 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         f"--num-cu={args.num_cu}",
         f"--blas-streams={positive(row, 'blas_streams', args.blas_streams)}",
     ]
+    if row.get('launches_per_sample'):
+        command.append(f"--launches-per-sample={positive(row, 'launches_per_sample', 1)}")
+    if row['dtype'] == 'int8':
+        command.extend((f"--output-dtype={row.get('output_dtype') or 'bf16'}",
+                        f"--scale={row.get('scale') or 'rowcol'}"))
     if lengths:
         command.extend(
             (
@@ -279,7 +286,7 @@ def main() -> int:
                 elif line.startswith("SUMMARY "):
                     summary = parse_key_values(line).get("result", "MISSING")
 
-            requested_backend = row.get("backend") or args.backend
+            requested_backend = row.get("backend") or ("ck" if row["dtype"] == "int8" else args.backend)
             actual_backends = {perf.get("backend", "") for perf in perf_rows}
             has_ck = "ck_device_args" in actual_backends
             has_blas = any(name.startswith("hipblas") for name in actual_backends)

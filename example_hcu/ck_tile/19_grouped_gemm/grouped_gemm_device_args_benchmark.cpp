@@ -1660,8 +1660,14 @@ int run(const Options& options)
 
 } // namespace
 
+// Scaled INT8 uses the same public select/query/run flow through ABI v2.
+int run_grouped_gemm_int8_device_args_benchmark(int argc, char* argv[]);
+
 int main(int argc, char* argv[])
 {
+    for(int i = 1; i < argc; ++i)
+        if(std::string(argv[i]) == "--dtype=int8")
+            return run_grouped_gemm_int8_device_args_benchmark(argc, argv);
     try
     {
         const Options options = parse_options(argc, argv);

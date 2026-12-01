@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
-#include "int8_nn_problem.hpp"
-#include "int8_nn_tile_partitioner.hpp"
-#include "int8_nn_policy.hpp"
-#include "int8_nn_epilogue.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/int8_nn_problem.hpp"
+#include "ck_tile/ops/group_gemm/kernel/int8_nn_tile_partitioner.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/int8_nn_policy.hpp"
+#include "ck_tile/ops/group_gemm/epilogue/int8_nn_epilogue.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 
 namespace ck_tile {
@@ -357,7 +357,8 @@ struct Int8NNMatrixPipeline
             }
         }
     }
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
+    template <class ArgumentArray>
+    CK_TILE_DEVICE void operator()(ArgumentArray args) const
     {
         __shared__ __align__(Native::DirectLoadBytes) unsigned char storage[LdsBytes];
         const auto d  = args[blockIdx.z];
@@ -1143,7 +1144,8 @@ struct Int8NNDecodeMatrix64Pipeline
         Int8NNBlockPolicy::direct_load_scalar<false>(r, vaddr, soffset, base);
     }
 
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
+    template <class ArgumentArray>
+    CK_TILE_DEVICE void operator()(ArgumentArray args) const
     {
         __shared__ __align__(Native::DirectLoadBytes) unsigned char storage[LdsBytes];
         const auto d  = args[blockIdx.z];
@@ -1274,13 +1276,16 @@ struct Int8NNDecodeMatrix64Pipeline
                 constexpr int p       = decltype(phase)::value;
                 constexpr int cur     = p & 1;
                 constexpr int next    = (p + 1) & 1;
-                constexpr bool IsTail = decltype(tail)::value != 0;
-                if (!IsTail || stage + 1 < stages)
+                constexpr int TailStages = decltype(tail)::value;
+                const int remaining = TailStages < 0 ? stages - stage : TailStages;
+                const bool read_next = TailStages == 0 || remaining > 1;
+                const bool refill = TailStages == 0 || remaining > 4;
+                if (read_next)
                     read_fixed(number<(p + 1) % 4>{}, av0[next], av1[next], bv0[next], bv1[next]);
-                if (!IsTail || stage + 4 < stages)
+                if (refill)
                     load(stage + 4, p % 4);
                 __builtin_amdgcn_sched_barrier(0);
-                if (!IsTail || stage + 1 < stages)
+                if (read_next)
                     asm volatile("s_waitcnt lgkmcnt(%0)" ::"n"(Reads) : "memory");
                 else
                     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -1289,9 +1294,9 @@ struct Int8NNDecodeMatrix64Pipeline
                     compute(av0[cur], av1[cur], bv0[cur], bv1[cur]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
-                if (!IsTail || stage + 4 < stages)
+                if (refill)
                     asm volatile("s_waitcnt vmcnt(%0)" ::"n"(TwoLoads) : "memory");
-                else if (stage + 3 < stages)
+                else if (remaining > 3)
                     asm volatile("s_waitcnt vmcnt(%0)" ::"n"(Loads) : "memory");
                 else
                     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -1309,15 +1314,23 @@ struct Int8NNDecodeMatrix64Pipeline
                     step4(p, number<0>{}, stage + p);
                 });
             }
-            static_for<0, 4, 1>{}([&](auto p) {
-                step4(p, number<1>{}, stage + p);
+            // Select a full drain by its remaining phases, independent of input K.
+            if (stages - stage == Slots)
+            {
+                static_for<0, Slots, 1>{}([&](auto p) {
+                    step4(p, number<Slots - decltype(p)::value>{}, stage + p);
+                });
+                return;
+            }
+            static_for<0, Slots, 1>{}([&](auto p) {
+                step4(p, number<-1>{}, stage + p);
             });
             stage += Slots;
             if (stage < stages)
             {
                 static_for<0, 3, 1>{}([&](auto p) {
                     if (stage + p < stages)
-                        step4(p, number<1>{}, stage + p);
+                        step4(p, number<-1>{}, stage + p);
                 });
             }
         };

@@ -438,6 +438,28 @@ if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
 endif()
 
+# Compatible INT8 NN row/column scale device-args integration.
+# Public v1 and host-descriptor ABI remain unchanged. This provider uses the
+# same CK pipeline/configuration registry as tile_example_grouped_gemm_int8_fast.
+target_sources(ck_tile_hcu_grouped_gemm PRIVATE grouped_gemm_int8_device_args.cpp)
+if(GPU_TARGETS MATCHES "gfx936")
+    set(HCU_GROUPED_GEMM_INT8_NN_PROVIDER_MANIFEST
+        ${CMAKE_CURRENT_LIST_DIR}/grouped_gemm_int8_nn_device_args_provider_sources.txt)
+    file(STRINGS ${HCU_GROUPED_GEMM_INT8_NN_PROVIDER_MANIFEST}
+        HCU_GROUPED_GEMM_INT8_NN_PROVIDER_SOURCES REGEX "^[^#].+")
+    add_library(ck_tile_hcu_grouped_gemm_int8_nn STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_INT8_NN_PROVIDER_SOURCES})
+    set_target_properties(ck_tile_hcu_grouped_gemm_int8_nn
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(NOT HCU_GROUPED_GEMM_RDC_BUILD)
+        target_compile_options(ck_tile_hcu_grouped_gemm_int8_nn PRIVATE "-fno-gpu-rdc")
+    endif()
+    target_link_libraries(ck_tile_hcu_grouped_gemm
+        PUBLIC ck_tile_hcu_grouped_gemm_int8_nn)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN=1)
+endif()
+
 # Minimal consumer-independent library used by the public C ABI matrix. It
 # deliberately excludes all default-off Phase316/317 candidate TUs so generic
 # NT/NN/TN fallback coverage cannot accidentally resolve an experiment symbol.
@@ -621,7 +643,8 @@ set_tests_properties(tile_example_grouped_gemm_device_args_smoke
 # 运行时只选择 CK 已经预编译的 stable InstanceId。BLAS 通过 dlopen 加载，
 # 可指定 hipBLASLt 安装根目录或单个 ELF，不把某个 BLAS 安装路径写死进 CK。
 add_executable(tile_example_grouped_gemm_device_args_benchmark EXCLUDE_FROM_ALL
-    grouped_gemm_device_args_benchmark.cpp)
+    grouped_gemm_device_args_benchmark.cpp
+    grouped_gemm_int8_device_args_benchmark.cpp)
 target_link_libraries(tile_example_grouped_gemm_device_args_benchmark
     PRIVATE ck_tile_hcu_grouped_gemm ${CMAKE_DL_LIBS})
 
@@ -924,3 +947,17 @@ add_test(NAME tile_example_grouped_gemm_c_api_layout_padding_smoke
 set_tests_properties(tile_example_grouped_gemm_c_api_layout_padding_smoke
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;c_api;smoke"
 )
+
+# Public INT8 scale-extension tests use the same benchmark/default selector.
+if(GPU_TARGETS MATCHES "gfx936")
+    foreach(mode bf16 fp16)
+        add_test(NAME tile_example_grouped_gemm_device_args_int8_v2_${mode}
+            COMMAND $<TARGET_FILE:tile_example_grouped_gemm_device_args_benchmark>
+                --dtype=int8 --output-dtype=${mode} --backend=ck --scale=rowcol
+                --groups=3 --m=7 --n=132 --k=76 --validate=1
+                --validation-elements=0 --correctness-repeats=3 --time=0)
+        set_tests_properties(tile_example_grouped_gemm_device_args_int8_v2_${mode}
+            PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;int8;device_args;correctness"
+                RUN_SERIAL TRUE PASS_REGULAR_EXPRESSION "SUMMARY result=PASS")
+    endforeach()
+endif()

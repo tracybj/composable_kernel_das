@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
-#include "int8_nn_problem.hpp"
-#include "int8_nn_tile_partitioner.hpp"
-#include "int8_nn_policy.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/int8_nn_problem.hpp"
+#include "ck_tile/ops/group_gemm/kernel/int8_nn_tile_partitioner.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/int8_nn_policy.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 
 namespace ck_tile {
@@ -131,7 +131,8 @@ struct Int8NNWavePrivateLsuPipeline
     static constexpr int ReductionSwizzleRowMask = 7;
     static constexpr int ProbeLoads = LoadsPerIter - ((ScaledPairLoad || VectorLoadA) ? 1 : 0);
 
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
+    template <class ArgumentArray>
+    CK_TILE_DEVICE void operator()(ArgumentArray args) const
     {
         __shared__ __align__(Native::DirectLoadBytes) unsigned char storage[LdsBytes];
         const auto d  = args[blockIdx.z];
@@ -224,7 +225,7 @@ struct Int8NNWavePrivateLsuPipeline
         }
 
         const int total_stages = (d.k + BK - 1) / BK;
-        const int my_iters     = (lk < total_stages) ? ((total_stages - 1 - lk) / LSU + 1) : 0;
+        const int my_iters = (lk < total_stages) ? ((total_stages - 1 - lk) / LSU + 1) : 0;
 
         V2 a_pipe[Slots][RM];
         V4 a_wide[Slots];
@@ -330,7 +331,22 @@ struct Int8NNWavePrivateLsuPipeline
                     __builtin_amdgcn_sched_barrier(0);
                 });
             }
-            static_for<0, 2 * Slots - 1, 1>{}([&](auto p_idx) {
+            // A full drain needs one last refill, then consumes the remaining slots.
+            if (my_iters - iter == Slots)
+            {
+                static_for<0, Slots, 1>{}([&](auto p_idx) {
+                    constexpr int p = decltype(p_idx)::value;
+                    if constexpr (p == 0)
+                        issue_global(iter + Slots - 1, Slots - 1, true);
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("s_waitcnt vmcnt(%0)" ::"n"((Slots - 1 - p) * ProbeLoads) : "memory");
+                    __builtin_amdgcn_sched_barrier(0);
+                    consume_slot(number<p>{});
+                    __builtin_amdgcn_sched_barrier(0);
+                });
+            }
+            else
+                static_for<0, 2 * Slots - 1, 1>{}([&](auto p_idx) {
                 constexpr int p = decltype(p_idx)::value;
                 const int it    = iter + p;
                 if (it < my_iters)

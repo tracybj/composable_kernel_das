@@ -1,0 +1,4 @@
+case_id,dtype,layout,groups,m,n,k,group_lengths,variable_capacity,backend,output_dtype,scale,warmup,samples,correctness_repeats,launches_per_sample
+int8_nn_decode_bf16,int8,NN,4,32,2048,512,,0,ck,bf16,rowcol,10,40,3,20
+int8_nn_tail_fp16,int8,NN,3,7,1232,1232,,0,ck,fp16,rowcol,10,40,3,20
+int8_nn_prefill_bf16,int8,NN,4,128,2048,768,,0,ck,bf16,rowcol,10,40,3,20

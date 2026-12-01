@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
-#include "int8_nn_policy.hpp"
-#include "int8_nn_problem.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/int8_nn_policy.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/int8_nn_problem.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 
 namespace ck_tile {
@@ -23,7 +23,8 @@ struct Int8NNMmacPipeline
     static_assert(BK % Tile::kWarpK == 0 && Threads == 256);
     using V2 = ext_vector_t<int, 2>;
     using V4 = ext_vector_t<int, 4>;
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const
+    template <class ArgumentArray>
+    CK_TILE_DEVICE void operator()(ArgumentArray args) const
     {
         __shared__ __align__(16) signed char as[BM * Pitch];
         __shared__ __align__(16) signed char bs[BN * Pitch];

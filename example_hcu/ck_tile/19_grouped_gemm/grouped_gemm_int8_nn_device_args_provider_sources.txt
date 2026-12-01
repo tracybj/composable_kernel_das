@@ -1,0 +1,2 @@
+# CK-owned scaled INT8 NN provider; compile with gfx936 HCU HIP toolchain.
+instances/grouped_gemm_int8_nn_device_args.cpp

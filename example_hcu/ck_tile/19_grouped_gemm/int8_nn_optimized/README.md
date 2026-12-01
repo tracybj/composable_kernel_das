@@ -1,93 +1,125 @@
-# INT8 NN grouped GEMM
+# INT8 NN grouped GEMM integration
 
-The existing `tile_example_grouped_gemm` and
-`tile_example_grouped_gemm_int8_fast` targets enable this path automatically for
-the default INT8 example configuration. No generated standalone example or
-external hipBLASLt installation is required for normal builds.
+## Directory layout
 
-## Build and run
-
-From the repository root, using the installed HCU HIP toolchain:
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CXX_COMPILER=/opt/dtk/bin/aicc -DCMAKE_PREFIX_PATH=/opt/dtk \
-  -DGPU_TARGETS=gfx936 -DBUILD_DEV=ON -DBUILD_EXAMPLE=ON -DBUILD_TEST=OFF
-cmake --build build --target tile_example_grouped_gemm_int8_fast -j 2
-
-HIP_VISIBLE_DEVICES=5 build/bin/tile_example_grouped_gemm_int8_fast \
-  -prec=int8 -a_layout=R -b_layout=R -group_count=4 \
-  -Ms=1,1,1,1 -Ns=1536,1536,1536,1536 -Ks=2048,2048,2048,2048 \
-  -stride_As=2048,2048,2048,2048 -stride_Bs=1536,1536,1536,1536 \
-  -stride_Cs=1536,1536,1536,1536 -warmup=10 -repeat=30 -validate=1
-
-HIP_VISIBLE_DEVICES=5 ctest --test-dir build \
-  -R 'tile_example_grouped_gemm_int8_(nn_optimized|nn_tail_fallback|nt)_cpu' \
-  --output-on-failure
+```text
+include/ck_tile/ops/gemm/
+  grouped_gemm_device_args.h             # public, C-compatible v1 + additive v2 ABI
+include/ck_tile/ops/group_gemm/
+  dispatch/
+    int8_nn_selector.hpp                 # shape-based default rules
+    int8_nn_instances.hpp                # named instance metadata
+    int8_nn_instances.inc                # instance catalog and launch bindings
+    int8_nn_config_registry.hpp          # compiled tile/pipeline configurations
+    int8_nn_dispatch.hpp                 # common configuration guards and legacy host adapter
+    int8_nn_device_launch.hpp            # allocation-free device-args launch policy
+  kernel/
+    int8_nn_kernel.hpp                   # retained internal/legacy kernel wrapper
+    int8_nn_device_args_kernel.hpp       # reads GemmTransKernelArg without conversion
+    int8_nn_tile_partitioner.hpp
+  pipeline/
+    int8_nn_problem.hpp
+    int8_nn_policy.hpp
+    int8_nn_matrix_pipeline.hpp
+    int8_nn_wave_private_pipeline.hpp
+    int8_nn_mmac_pipeline.hpp
+  epilogue/
+    int8_nn_epilogue.hpp
+example_hcu/ck_tile/19_grouped_gemm/
+  grouped_gemm_int8_device_args.cpp       # versioned C adapter
+  instances/grouped_gemm_int8_nn_device_args.cpp
+  grouped_gemm_int8_nn_device_args_provider_sources.txt
+  grouped_gemm_device_args_benchmark.cpp  # unified test entry
+  grouped_gemm_int8_device_args_benchmark.cpp
+  run_grouped_gemm_device_args_cases.py
+  int8_nn_optimized/int8_nn_optimized_dispatch.hpp  # compatibility include only
 ```
 
-The all-dtype target can instead be built with
-`cmake --build build --target tile_example_grouped_gemm -j 2`. Both targets use
-the same `instances/grouped_gemm_int8.cpp`. GPU 5 is the device used by this
-workspace; choose an available device when reproducing elsewhere.
+No library header includes an example file. The original optimized configuration
+registry and mathematical pipelines are reused by both calling paths. Selection
+uses architecture and G/M/N/K properties, not model or phase names. No online
+autotuning is performed. Retired configuration IDs remain reserved.
 
-`-validate=1` runs the native CK CPU reference and compares every logical INT32
-output exactly. With `-repeat=0`, one correctness launch runs without reporting
-a benchmark time. For integer GEMM, the existing CLI's `TFlops` label represents
-TOPS: `2 * sum(Mg * Ng * Kg) / (milliseconds * 1e9)`.
+## Public compatibility
 
-## Selection and data flow
+The original v1 records, `select/query/run_device_args_v1`, host
+`ck_tile_hcu_grouped_gemm_workspace_size` and `ck_tile_hcu_grouped_gemm_run`
+remain unchanged. v1 supports its existing float-input semantics. INT8 input with
+FP32 row/token A[M] and column/channel B[N] scale and BF16/FP16 output is an
+additive v2 extension in the same public header:
 
+`D[m,n] = convert_out(float(sum_k(int8(A[m,k]) * int8(B[k,n]))) *
+(scale_a[m] * scale_b[n]))`, with an INT32 accumulator and standard BF16 RNE
+or FP16 conversion. There is no alpha/beta or auxiliary-D epilogue in this mode.
 
-The path requires gfx936, INT8 A/B, INT32 accumulation/output, NN row-major A/B/C,
-PassThrough epilogue, no D tensors, homogeneous groups, k_batch=1, contiguous
-strides (K/N/N), aligned A/B pointers and a validated `(G,M,N,K)` table entry.
-The current table has 1178 entries. A table value of 255 retains the legacy
-path (0 current entries). Former long-K protection is removed only
-for cases with stable measured gains and default-path correctness proof.
-Other shapes, strides and layouts fall back.
+```text
+problem_v2 -> select_device_args_v2 -> query_instance_v2
+           -> caller builds GPU GemmTransKernelArg and scale arrays
+           -> run_device_args_v2 on the caller stream
+```
 
-## Current implementation organization
+The nested problem/launch summaries retain v1 layout/version markers; the outer
+v2 records and output selection/query records use version 2. Input dtype is
+`DATA_TYPE_INT8_V2`, layout NN, output BF16_V1 or FP16_V1, scale mode ROWCOL_V2.
+The default selector resolves the existing configuration guards before launch;
+`expected_instance_id` validates that selection and is not a forced variant.
 
-Selection is the validated static (G,M,N,K) table; no online autotuning is
-performed in ordinary dispatch. Variant IDs remain stable and deleted IDs are
-reserved. Only INT8 NN is affected by this organization.
+GPU `device_args` remains `ck_tile::GemmTransKernelArg[group_count]`, with the
+unchanged `UniversalGemmKernelArgs<1,1,0>` payload. The separate GPU
+`ck_tile_hcu_grouped_gemm_scales_v2[group_count]` stores two FP32 pointers per
+group. There is no descriptor conversion kernel or additional workspace.
 
-* `int8_nn_problem.hpp` holds the compile-time tile shape, data types and
-  scheduling options. The shape includes the block K tile and the wave grid.
-* `int8_nn_kernel.hpp` holds the runtime group descriptor. The launcher and
-  kernel obtain the tile and block size from the selected pipeline.
-* `int8_nn_matrix_pipeline.hpp` implements Matrix and DecodeMatrix64 using
-  Direct-to-LDS and native INT8 MMAC.
-* `int8_nn_wave_private_pipeline.hpp` implements WavePrivate LSU with
-  per-wave B slots and a CTA-local INT32 reduction.
-* `int8_nn_mmac_pipeline.hpp` provides the original MMAC fallback.
+The current v2 support contract is gfx936, 1..1024 uniform nonempty groups,
+common M/N/K, k_batch=1, NN row-major contiguous strides K/N/N, N and K multiples
+of 4, M <= 16*65535, and each of M*K, N*K, M*N <= INT_MAX. Inputs A/B must be 16 B aligned, output 8 B aligned,
+scales 4 B aligned. The caller declares all three argument flags and owns the
+validity of device descriptors. CK never reads GPU lengths/descriptors back to
+the host. Unsupported ragged/empty/capacity summaries are explicitly rejected;
+existing v1 and legacy fallback behavior is retained. `policy_disable_flags`
+must be zero for the current INT8 extension. The nonpersistent grid does not
+use the optional `num_cu` capacity hint.
 
-The scalar/vector prefetch helpers and unregistered A/B swap experiments
-have been retired. Historical measurement binaries and logs remain in their
-archives.
+All descriptor arrays, scale arrays and tensor allocations are caller-owned and
+must outlive the supplied stream operations. The run hot path performs no hidden
+allocation, descriptor copy or device synchronization. Failed requests return an
+error without retrying the computation.
 
-## Validation and measurement
+## Downstream build
 
-Build the existing `tile_example_grouped_gemm_int8_fast` target. The scaled
-BF16/FP16 example checks its output with the CPU reference under
-`-validate=1`. The example uses nonzero integer input in validation mode and
-zero input in the ordinary benchmark mode. Descriptor upload and reference
-computation are outside the reported kernel time.
+Keep the existing `ck_tile_hcu_grouped_gemm` CMake target. On gfx936 it links the
+new `ck_tile_hcu_grouped_gemm_int8_nn` provider archive and defines
+`CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN=1` for the C adapter. The provider
+source manifest is `grouped_gemm_int8_nn_device_args_provider_sources.txt`.
+Downstream builds must add the adapter TU plus this manifest's provider TU and
+use CK's include directory and the existing gfx936 HCU HIP compilation settings.
+The public API does not expose templates or require hipBLASLt at run time.
 
-The default selector references 20 registered configurations. CK_INT8_NN_EXPERIMENT
-can select one of these existing configuration names for comparison; unknown
-or retired names fail explicitly. Online/offline autotuners, MMAC calibration,
-old prefill probes and unvalidated compact-decode probes were removed from
-the current source. Historical measurement binaries and logs remain intact.
-Only the INT8 fast target is rebuilt for this final production-only cleanup.
-Detailed instruction/route evidence is in
-`data/pipeline_experiments/main_int8_nn_production_cleanup_audit.json`.
+The retained `tile_example_grouped_gemm_int8_fast` target and host example CLI
+remain available. Normal delivery/validation uses the unified public-API entry:
 
-All 306 current prefill shapes now use the matrix template; the old prefill-only header and variant 38 were retired after measured replacement.
+```bash
+cmake --build build --target tile_example_grouped_gemm_device_args_benchmark -j 8
+HIP_VISIBLE_DEVICES=5 build/bin/tile_example_grouped_gemm_device_args_benchmark \
+  --dtype=int8 --output-dtype=bf16 --scale=rowcol --layout=NN --backend=ck \
+  --groups=4 --m=32 --n=1024 --k=2048 --include-args-build=0 \
+  --validate=1 --output-redzone=1 --warmup=10 --samples=40
+```
 
-The selected prefill writeback modes share the same matrix GEMM data flow: the preserved 2-fragment path and the validated 4-fragment XOR scratch layout. Refinement evidence is in `data/pipeline_experiments/prefill_refinement_adoption_audit.json`.
+The example uses nonzero input and nonuniform scales for CPU reference checks,
+checks output guard regions, exercises rejection contracts, and captures one
+compute kernel on a nondefault caller stream. `--validation-elements=0` checks
+every output; the default checks 4096 distributed output elements. Validation
+copies/CPU work and descriptor construction stay outside GPU event timing.
+For this scaled INT8 NN mode `backend=ck` is explicit: the installed hipBLASLt
+has no matching fused row/column-scale NN baseline. No unscaled BLAS time is
+presented as scaled correctness/performance evidence. Performance-only input
+uses zeros, matching the retained INT8 runner; validation uses nonzero inputs.
+CSV rows may add `output_dtype` and `scale`; INT8 rows default to backend=ck.
 
-Selected long-K configurations share this same matrix template. They use validated full-tile Direct-to-LDS addressing and, where beneficial, split the MMAC burst around future LDS reads. The original default schedule and short-K writeback paths are retained. Evidence: `data/pipeline_experiments/prefill_longk_adoption_audit.json`.
+Batch example: use `run_grouped_gemm_device_args_cases.py` with the same benchmark
+and `--cases=grouped_gemm_int8_device_args_cases.csv --dtypes=int8`.
 
-The historical V32 release unified 4-phase 2-bank Ring4Deep Direct-to-LDS + direct global C writeback (`Int8NNMatrixPipeline` with M-band and N-band L2 tiling), `BK=64` 4-slot Direct-to-LDS decode (`Int8NNDecodeMatrix64Pipeline`), and zero-barrier wave-private Direct-to-LDS + intra-WG LSU decode (`Int8NNWavePrivateLsuPipeline`) inside `int8_nn_matrix_pipeline.hpp`. Evidence: `data/pipeline_experiments/v32_adoption_audit.json`.
+The unified benchmark keeps redzones on 256-byte boundaries, including each
+group output, so guard regions do not change the original hipMalloc alignment.
+CSV rows may set `launches_per_sample` (the examples use 20) to reduce
+single-launch timing jitter. Correctness validation is outside event timing.

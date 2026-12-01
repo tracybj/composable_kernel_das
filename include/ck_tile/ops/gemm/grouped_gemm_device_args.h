@@ -217,6 +217,78 @@ int ck_tile_hcu_grouped_gemm_query_instance_v1(
     uint32_t instance_id,
     ck_tile_hcu_grouped_gemm_candidate_info_v1* candidate);
 
+// Compatible extension: v1 structures and meanings remain unchanged.
+// v2 currently adds gfx936 INT8 NN row/token and column/channel FP32 scales,
+// with BF16/FP16 output. Float-input callers continue to use v1.
+#define CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2 2u
+#define CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 3
+#define CK_TILE_HCU_GROUPED_GEMM_SCALE_ROWCOL_V2 1u
+#define CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_INT8_NN_V2 5
+#define CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2 (1u << 2)
+#define CK_TILE_HCU_GROUPED_GEMM_SELECTION_INT8_NN_V2 8
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2 10000u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2 11000u
+#define CK_TILE_HCU_GROUPED_GEMM_CONTRACT_ROWCOL_SCALE_V2 (1u << 1)
+#define CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT8_ALIGNED_V2 (1u << 2)
+#define CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_BF16_V2 (1u << 3)
+#define CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_FP16_V2 (1u << 4)
+
+// Caller declarations about every GemmTransKernelArg in device_args:
+// common M/N/K, k_batch=1, row-major strides K/N/N, A/B aligned to 16 B,
+// output aligned to 8 B, and FP32 scales aligned to 4 B. The caller owns and
+// validates these device descriptors; CK does not copy them back to the CPU.
+#define CK_TILE_HCU_GROUPED_GEMM_ARGS_UNIFORM_V2 (1u << 0)
+#define CK_TILE_HCU_GROUPED_GEMM_ARGS_CONTIGUOUS_V2 (1u << 1)
+#define CK_TILE_HCU_GROUPED_GEMM_ARGS_ALIGNED_V2 (1u << 2)
+#define CK_TILE_HCU_GROUPED_GEMM_ARGS_REQUIRED_INT8_V2 7u
+
+typedef struct ck_tile_hcu_grouped_gemm_scales_v2
+{
+    const float* scale_a; // M entries for this group
+    const float* scale_b; // N entries for this group
+} ck_tile_hcu_grouped_gemm_scales_v2;
+
+typedef struct ck_tile_hcu_grouped_gemm_problem_v2
+{
+    uint32_t struct_size;
+    uint32_t abi_version;
+    // The nested summary keeps the v1 field layout and version marker.
+    // data_type=INT8_V2 is interpreted only by the v2 entry points.
+    ck_tile_hcu_grouped_gemm_problem_v1 problem;
+    int32_t output_data_type; // FP16_V1 or BF16_V1
+    uint32_t scale_mode;      // ROWCOL_V2
+    uint32_t argument_flags;
+    uint32_t reserved0;
+    uint64_t reserved[4];
+} ck_tile_hcu_grouped_gemm_problem_v2;
+
+typedef struct ck_tile_hcu_grouped_gemm_launch_v2
+{
+    uint32_t struct_size;
+    uint32_t abi_version;
+    // device_args still points to ck_tile::GemmTransKernelArg[group_count].
+    // block_start/block_end are retained but unused by these uniform kernels.
+    ck_tile_hcu_grouped_gemm_launch_v1 launch;
+    const ck_tile_hcu_grouped_gemm_scales_v2* device_scales;
+    uint64_t reserved[4];
+} ck_tile_hcu_grouped_gemm_launch_v2;
+
+// Output record layouts are unchanged; initialize their abi_version to 2.
+typedef ck_tile_hcu_grouped_gemm_selection_v1 ck_tile_hcu_grouped_gemm_selection_v2;
+typedef ck_tile_hcu_grouped_gemm_candidate_info_v1 ck_tile_hcu_grouped_gemm_candidate_info_v2;
+
+// No extra workspace is required. Descriptors, scales and tensors are owned by
+// the caller and must remain alive until the supplied stream completes.
+int ck_tile_hcu_grouped_gemm_select_device_args_v2(
+    const ck_tile_hcu_grouped_gemm_problem_v2* problem,
+    ck_tile_hcu_grouped_gemm_selection_v2* selection);
+int ck_tile_hcu_grouped_gemm_query_instance_v2(
+    uint32_t instance_id, ck_tile_hcu_grouped_gemm_candidate_info_v2* candidate);
+int ck_tile_hcu_grouped_gemm_run_device_args_v2(
+    const ck_tile_hcu_grouped_gemm_problem_v2* problem,
+    const ck_tile_hcu_grouped_gemm_launch_v2* launch,
+    ck_tile_hcu_grouped_gemm_selection_v2* selection);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
