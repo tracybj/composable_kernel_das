@@ -2,16 +2,18 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 #include "grouped_gemm_v7_small_m_launch.hpp"
-#include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_small_m_k32_steady.hpp"
-#include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_small_m_k16_steady.hpp"
-template <int Kind>
+#include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_small_m_k32_decode.hpp"
+template <int Kind, int FixedStages = 0, int Waves = 4>
 struct GemmConfigV7Steady : GemmConfigV7SmallM<128>
 {
-    static constexpr int kBlockPerCu = Kind == 1 ? 1 : 2;
+    static constexpr ck_tile::index_t M_Tile = (Kind == 1) ? 32 : 64;
+    static constexpr ck_tile::index_t M_Warp = (Waves == 8) ? 4 : 2;
+    static constexpr ck_tile::index_t N_Warp = 2;
+    static constexpr int kBlockPerCu = (Kind == 1) ? 2 : 1;
     template <typename Problem>
     using ExperimentPipeline = std::conditional_t<Kind == 1,
-        ck_tile::GemmPipelineV7SmallMK32Steady<Problem,128>,
-        ck_tile::GemmPipelineV7SmallMSteady<Problem,128>>;
+        ck_tile::GemmPipelineV7SmallM32K32<Problem, FixedStages>,
+        ck_tile::GemmPipelineV7SmallMK32Pgr4<Problem, 128, false, FixedStages, Waves>>;
 };
 namespace v7_steady_launch {
 template <typename Config,
@@ -21,7 +23,10 @@ template <typename Config,
           typename ADataType,
           typename BDataType,
           typename AccDataType,
-          typename CDataType>
+          typename CDataType,
+          bool FullTile = false,
+          int FixedTilesPerGroup = 0,
+          bool SingleMTile = false>
 inline int launch(const void* kargs_dev,
                   int group_count,
                   std::uint64_t tile_slots,
@@ -65,12 +70,12 @@ inline int launch(const void* kargs_dev,
 
     using Pipeline = typename Config::template ExperimentPipeline<Problem>;
     using Epilogue =
-        ck_tile::GroupedGemmV7SmallMStoreEpilogue<CDataType, typename Pipeline::AccTile, typename Pipeline::G>;
+        ck_tile::GroupedGemmV7SmallMStoreEpilogue<CDataType, typename Pipeline::AccTile, typename Pipeline::G, FullTile>;
     using Partitioner = ck_tile::GemmSpatiallyLocalTilePartitioner<Shape,
                                                                   Config::TileParitionerGroupNum,
                                                                   Config::TileParitionerM01>;
     using Kernel = ck_tile::GroupedGemmV7UniformKernel<
-        ck_tile::GroupedGemmKernel<Partitioner, Pipeline, Epilogue>>;
+        ck_tile::GroupedGemmKernel<Partitioner, Pipeline, Epilogue>, FixedTilesPerGroup, SingleMTile>;
 
     // The grid is one CTA per tile slot and the kernel's block ids are index_t.
     if(kargs_dev == nullptr || group_count <= 0 || tile_slots == 0 ||
@@ -83,7 +88,7 @@ inline int launch(const void* kargs_dev,
     const dim3 grid(static_cast<unsigned>(tile_slots));
     const dim3 block(Kernel::BlockSize());
 
-    const auto kernel = ck_tile::make_kernel<256, Config::kBlockPerCu>(
+    const auto kernel = ck_tile::make_kernel<Config::M_Warp * Config::N_Warp * 64, Config::kBlockPerCu>(
         Kernel{},
         grid,
         block,

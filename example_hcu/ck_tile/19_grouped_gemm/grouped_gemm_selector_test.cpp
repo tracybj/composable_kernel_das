@@ -740,6 +740,8 @@ int run_v7_bound_tests()
         const auto actual = select_grouped_gemm_candidate(test.problem, v7).instance_id;
         const bool is_v7  = actual == GroupedGemmInstanceId::v7_bf16_nn ||
                            actual == GroupedGemmInstanceId::v7_bf16_nn_m01_8 ||
+                           actual == GroupedGemmInstanceId::v7_bf16_nn_swizzle ||
+                           actual == GroupedGemmInstanceId::v7_bf16_nn_swizzle_noslc ||
                            actual == GroupedGemmInstanceId::v8_bf16_tn;
         if(is_v7 != test.expect_v7)
         {
@@ -758,14 +760,23 @@ int run_v7_bound_tests()
 // everything else (and the policy rollback) stays on 5000.
 int run_v7_m01_8_tests()
 {
-    GroupedGemmSelectorPolicy v7 = {};
-    v7.enable_bf16_v7_nn         = true;
+    GroupedGemmSelectorPolicy v7_default = {};
+    v7_default.enable_bf16_v7_nn         = true;
+    GroupedGemmSelectorPolicy v7 = v7_default;
+    v7.enable_bf16_v7_nn_swizzle = false;
+    v7.bf16_v7_nn_wasp_k64 = 0;
     GroupedGemmSelectorPolicy rollback = v7;
     rollback.enable_bf16_v7_nn_m01_8   = false;
 
     auto nn = [](std::int32_t groups, std::int64_t m, std::int64_t n, std::int64_t k) {
         return make_fixed_m_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::bf16,
                                     GroupedGemmLayout::nn, groups, m, n, k);
+    };
+    auto nn_common = [](std::int32_t groups, std::int64_t m, std::int64_t n, std::int64_t k) {
+        auto problem = make_fixed_m_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::bf16,
+                                            GroupedGemmLayout::nn, groups, m, n, k);
+        problem.group_lengths_are_ragged = false;
+        return problem;
     };
     auto nn_device_m = [](std::int32_t groups, std::int64_t capacity, std::int64_t k) {
         auto problem = make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::bf16,
@@ -795,6 +806,24 @@ int run_v7_m01_8_tests()
         {"K=3584 stays on 5000", nn(12, 2048, 6144, 3584), v7, GroupedGemmInstanceId::v7_bf16_nn},
         {"K=7168 rollback stays on 5000", nn(8, 16384, 4096, 7168), rollback,
          GroupedGemmInstanceId::v7_bf16_nn},
+        {"Default V7 NN prefill K=7168 M=8192 common routes to 7041",
+         nn_common(8, 8192, 4096, 7168), v7_default,
+         GroupedGemmInstanceId::v7_bf16_nn_swizzle_noslc},
+        {"Default V7 NN prefill K=7168 M=16384 G=8 common routes to 7072",
+         nn_common(8, 16384, 4096, 7168), v7_default,
+         GroupedGemmInstanceId::v7_bf16_nn_wave_aligned},
+        {"Default V7 NN prefill M=2048 N=2048 K=768 G=4 common routes to 7070",
+         nn_common(4, 2048, 2048, 768), v7_default,
+         GroupedGemmInstanceId::v7_bf16_nn_packed_tail},
+        {"Default V7 NN prefill K=8192 common routes to 7050",
+         nn_common(64, 2048, 4096, 8192), v7_default,
+         GroupedGemmInstanceId::v7_bf16_nn_wasp_k64},
+        {"Default V7 NN prefill K=7168 ragged keeps 5002",
+         nn(8, 16384, 4096, 7168), v7_default,
+         GroupedGemmInstanceId::v7_bf16_nn_m01_8},
+        {"Default V7 NN decode M=1 K=7168 keeps 5002",
+         nn_common(16, 1, 4096, 7168), v7_default,
+         GroupedGemmInstanceId::v7_bf16_nn_m01_8},
     };
     int failures = 0;
     for(const auto& test : cases)
@@ -884,7 +913,10 @@ int run_v7_cache_tests()
     auto p=make_fixed_m_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::bf16,
                                GroupedGemmLayout::nn,64,2048,4096,8192);
     p.group_lengths_are_ragged=false;
-    GroupedGemmSelectorPolicy base{};base.enable_bf16_v7_nn=true;
+    GroupedGemmSelectorPolicy base{};
+    base.enable_bf16_v7_nn = true;
+    base.enable_bf16_v7_nn_swizzle = false;
+    base.bf16_v7_nn_wasp_k64 = 0;
     auto experiment=base;experiment.enable_bf16_v7_nn_a_noslc=true;
     auto check=[&](const GroupedGemmProblem& problem,
                    const GroupedGemmSelectorPolicy& policy, GroupedGemmInstanceId expected) {
@@ -938,7 +970,10 @@ int run_v7_small_experiment_tests()
     auto p=make_fixed_m_problem(GroupedGemmArch::gfx936,GroupedGemmDataType::bf16,
                                GroupedGemmLayout::nn,64,128,256,512);
     p.group_lengths_are_ragged=false;
-    GroupedGemmSelectorPolicy base{};base.enable_bf16_v7_nn=true;
+    GroupedGemmSelectorPolicy base{};
+    base.enable_bf16_v7_nn = true;
+    base.enable_bf16_v7_nn_swizzle = false;
+    base.bf16_v7_nn_wasp_k64 = 0;
     auto check=[&](const GroupedGemmProblem& q,const GroupedGemmSelectorPolicy& policy,Id expected) {
         ++checked;auto actual=select_grouped_gemm_candidate(q,policy).instance_id;
         if(actual!=expected) {++failures;std::cerr<<"SMALL_EXPERIMENT_MISMATCH expected="
@@ -986,6 +1021,79 @@ int run_v7_small_experiment_tests()
     return failures;
 }
 
+
+// CACHE_GRID must cover its measured domain and preserve every outside route.
+int run_v7_cache_grid_tests()
+{
+    int failures=0, checked=0;
+    GroupedGemmSelectorPolicy base{};
+    base.enable_bf16_v7_nn = true;
+    base.enable_bf16_v7_nn_swizzle = false;
+    base.bf16_v7_nn_wasp_k64 = 0;
+    auto grid=base;grid.enable_bf16_v7_nn_cache_grid=true;
+    auto p=make_fixed_m_problem(GroupedGemmArch::gfx936,GroupedGemmDataType::bf16,
+                               GroupedGemmLayout::nn,12,2048,5120,2304);
+    p.may_have_empty_groups=false;
+    p.group_lengths_are_ragged=false;
+    auto check=[&](const GroupedGemmProblem& problem,
+                   const GroupedGemmSelectorPolicy& policy,GroupedGemmInstanceId expected) {
+        ++checked;
+        const auto actual=select_grouped_gemm_candidate(problem,policy).instance_id;
+        if(actual!=expected) {
+            ++failures;std::cerr<<"V7_CACHE_GRID_MISMATCH expected="<<static_cast<int>(expected)
+                               <<" actual="<<static_cast<int>(actual)<<'\n';
+        }
+    };
+    for(const auto m : {2048,2304,2560,2816,3072,3328,3584,3840,4096})
+        for(const auto g : {12,24,48,96}) {
+            auto q=p;q.m=GroupedGemmDimensionSummary::Common(m);q.group_count=g;
+            check(q,grid,GroupedGemmInstanceId::v7_bf16_nn_cache_noslc_m01_5);
+            check(q,base,GroupedGemmInstanceId::v7_bf16_nn);
+        }
+    std::vector<GroupedGemmProblem> outside;
+    for(const auto m : {1792,2049,2303,4095,4352}) {
+        auto q=p;q.m=GroupedGemmDimensionSummary::Common(m);outside.push_back(q);
+    }
+    for(const auto g : {1,4,8,11,13,16,32,47,49,64,95,97,128}) {
+        auto q=p;q.group_count=g;outside.push_back(q);
+    }
+    for(const auto n : {256,4864,5376}) {
+        auto q=p;q.n=GroupedGemmDimensionSummary::Common(n);outside.push_back(q);
+    }
+    for(const auto k : {2288,2320,8192}) {
+        auto q=p;q.k=GroupedGemmDimensionSummary::Common(k);outside.push_back(q);
+    }
+    auto q=p;q.arch=GroupedGemmArch::gfx938;outside.push_back(q);
+    q=p;q.data_type=GroupedGemmDataType::fp16;outside.push_back(q);
+    q=p;q.layout=GroupedGemmLayout::nt;outside.push_back(q);
+    q=p;q.may_have_empty_groups=true;outside.push_back(q);
+    q=p;q.group_lengths_are_ragged=true;outside.push_back(q);
+    q=p;q.m=GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(2048);outside.push_back(q);
+    q=p;q.k=GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(2304);outside.push_back(q);
+    for(const auto& rejected : outside)
+        check(rejected,grid,select_grouped_gemm_candidate(rejected,base).instance_id);
+    // Existing larger-K cache domain remains enabled, including unlisted G.
+    q=p;q.m=GroupedGemmDimensionSummary::Common(1536);
+    q.k=GroupedGemmDimensionSummary::Common(3072);q.group_count=13;
+    check(q,grid,GroupedGemmInstanceId::v7_bf16_nn_cache_noslc_m01_5);
+    q=p;q.n=GroupedGemmDimensionSummary::Common(6144);
+    q.k=GroupedGemmDimensionSummary::Common(4096);q.group_count=64;
+    check(q,grid,GroupedGemmInstanceId::v7_bf16_nn_cache_noslc_m01_5);
+    auto disabled=grid;disabled.enable_bf16_v7_nn=false;
+    auto base_disabled=base;base_disabled.enable_bf16_v7_nn=false;
+    check(p,disabled,select_grouped_gemm_candidate(p,base_disabled).instance_id);
+    disabled=grid;disabled.enable_bf16_v7_nn_cache_grid=false;
+    check(p,disabled,GroupedGemmInstanceId::v7_bf16_nn);
+    auto explicit_walk=grid;explicit_walk.bf16_v7_nn_cache_walk=1;
+    check(p,explicit_walk,GroupedGemmInstanceId::v7_bf16_nn);
+    explicit_walk.bf16_v7_nn_cache_walk=5;
+    check(p,explicit_walk,GroupedGemmInstanceId::v7_bf16_nn_cache_m01_5);
+    explicit_walk.bf16_v7_nn_cache_walk=8;
+    check(p,explicit_walk,GroupedGemmInstanceId::v7_bf16_nn_m01_8);
+    if(!failures)std::cout<<"SELECTOR_V7_CACHE_GRID_PASS cases="<<checked<<'\n';
+    return failures;
+}
+
 int main(int argc, char* argv[])
 {
     try
@@ -995,6 +1103,7 @@ int main(int argc, char* argv[])
         failures += run_v7_m01_8_tests();
         failures += run_v7_small_m_tests();
         failures += run_v7_cache_tests();
+        failures += run_v7_cache_grid_tests();
         failures += run_v7_small_experiment_tests();
         std::string golden_path;
         std::string diff_path;

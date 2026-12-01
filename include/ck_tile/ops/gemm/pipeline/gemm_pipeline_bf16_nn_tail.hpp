@@ -1,64 +1,80 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// Experimental logical128x128x16, four waves, existing32KB ring.
-// Longer16-MMAC burst; existing full LDS completion waits are retained.
 #pragma once
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_small_m.hpp"
+#include "ck_tile/ops/gemm/pipeline/gemm_pipeline_bf16_nn_pipeline.hpp"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wold-style-cast"
 namespace ck_tile {
-struct V7Square128Geometry
+
+template <index_t TileN>
+struct Bf16NNTailGeometry
 {
-    static constexpr index_t kBlockM=128, kBlockN=128, kStageK=16;
-    static constexpr index_t kWaveSize=64, kWaves=4, kThreads=256;
-    static constexpr index_t kWaveTileM=64, kWaveTileN=64;
-    static constexpr index_t kMTilesPerWave=4, kNTilesPerWave=4;
-    static constexpr index_t kMmacPerStage=16;
-    static constexpr index_t kNumStages=4, kOpRing=3, kPhaseCycle=12, kWaveGroup=2, kPrefetchDist=5;
-    static constexpr index_t kLdsBytesA=4096, kLdsBytesB=4096, kLdsBytesPerStage=8192;
-    static constexpr index_t kLdsBytes=kNumStages*kLdsBytesPerStage;
+    static_assert(TileN == 128 || TileN == 256);
+    static constexpr index_t kBlockM = 128, kBlockN = TileN, kStageK = 16;
+    static constexpr index_t kWaveSize = 64, kWaves = TileN == 256 ? 8 : 4;
+    static constexpr index_t kThreads = kWaves * kWaveSize;
+    static constexpr index_t kWaveTileM = 64, kWaveTileN = 64;
+    static constexpr index_t kMTilesPerWave = 4, kNTilesPerWave = 4;
+    static constexpr index_t kMmacPerStage = 16;
+    static constexpr index_t kNumStages = 4, kOpRing = 3, kPhaseCycle = 12;
+    static constexpr index_t kWaveGroup = kWaves / 2, kPrefetchDist = 5;
+    static constexpr index_t kLdsBytesA = 4096, kLdsBytesB = TileN * 32;
+    static constexpr index_t kLdsBytesPerStage = kLdsBytesA + kLdsBytesB;
+    static constexpr index_t kLdsBytes = kNumStages * kLdsBytesPerStage;
+    static constexpr index_t kNWaveShift = TileN == 256 ? 2 : 1;
+    static constexpr index_t kNWaveMask = TileN == 256 ? 3 : 1;
+    static constexpr index_t kABytesPerWave = kLdsBytesA / kWaves;
+    static constexpr index_t kALoadBytes = kABytesPerWave / kWaveSize;
+    static constexpr index_t kARowsPerWave = TileN == 256 ? 16 : 32;
+    static constexpr index_t kARowShift = TileN == 256 ? 2 : 1;
+    static constexpr index_t kBRowShift = TileN == 256 ? 5 : 4;
+    static constexpr index_t kBPackMask = TileN == 256 ? 31 : 15;
 };
-namespace v7sq {
+
+namespace bf16_nn_tail {
 template <typename G, uint32_t Offset>
 CK_TILE_DEVICE void read_a(uint32_t base, v7u::vec4_bf16 (&out)[G::kMTilesPerWave])
 {
-    v7u::ds_read_b64_x4<Offset>(base,out[0],out[1],out[2],out[3]);
+    v7u::ds_read_b64_x4<Offset>(base, out[0], out[1], out[2], out[3]);
 }
-} // namespace v7sq
-template <typename Problem, index_t TileN>
-struct GemmPipelineV7Square128
+
+template <index_t TileN>
+CK_TILE_DEVICE void load_a(v7u::buffer_rsrc_t rsrc, uint64_t pair,
+                           uint32_t soffset, uint32_t m0)
 {
-    using G       = V7Square128Geometry;
-    static_assert(TileN == 128);
+    if constexpr(TileN == 256)
+    {
+        asm volatile("s_mov_b32 m0, %[m0]\n\t"
+                     "buffer_load_dwordx2 %[pair], %[rsrc], %[so] idxen offen lds\n"
+                     : : [pair] "v"(pair), [rsrc] "s"(rsrc), [so] "s"(soffset),
+                         [m0] "s"(m0) : "memory");
+    }
+    else
+    {
+        v7u::buffer_load_dwordx4_idxen_lds(rsrc, pair, soffset, m0);
+    }
+}
+} // namespace bf16_nn_tail
+
+template <typename Problem, index_t TileN, int FixedStages = 0>
+struct Bf16NNTailSchedule
+    : Bf16NNMatrixPipelineTraits<Problem,
+                                 Bf16NNTailGeometry<TileN>,
+                                 V7SmallMAccTile<Bf16NNTailGeometry<TileN>>>
+{
+    using G       = Bf16NNTailGeometry<TileN>;
+    static_assert(TileN == 128 || TileN == 256);
     using AccTile = V7SmallMAccTile<G>;
     static constexpr V7UniformKind kKind = V7UniformKind::NN;
 
-    // The framework's trait for the raw (no tensor view, no tile window) kernel
-    // path: see GroupedGemmKernel's is_grouped_gemm_v7_uniform_pipeline.
-    static constexpr bool IsV7UniformPipeline = true;
-
     static constexpr V7UniformKind kind = kKind;
-
-    // ---- framework-facing surface (what GroupedGemmKernel reads) --------
-    // The kernel takes BlockSize as a VALUE, not a call: keep the member form.
-    static constexpr index_t BlockSize = G::kThreads;
 
     using ADataType = remove_cvref_t<typename Problem::ADataType>;
     using BDataType = remove_cvref_t<typename Problem::BDataType>;
     using ALayout   = remove_cvref_t<typename Problem::ALayout>;
     using BLayout   = remove_cvref_t<typename Problem::BLayout>;
     using CLayout   = remove_cvref_t<typename Problem::CLayout>;
-
-    static constexpr index_t KPerBlock = remove_cvref_t<typename Problem::BlockGemmShape>::kK;
-
-    // The one-CTA-per-tile structure the register budget depends on: the config
-    // must be non-persistent, and nothing double-buffers.
-    static constexpr bool UsePersistentKernel = false;
-    static constexpr bool DoubleSmemBuffer    = false;
-    static constexpr bool Preshuffle          = false;
-
-    // The 32 KB ring permits two resident CTAs when registers allow.
-    CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return G::kLdsBytes; }
 
     using AOpBank = v7u::vec4_bf16[G::kOpRing][G::kMTilesPerWave];
     using BOpBank = v7u::vec4_bf16[G::kOpRing][G::kNTilesPerWave];
@@ -101,18 +117,18 @@ struct GemmPipelineV7Square128
         v7u::set_prio<1>();
     }
 
-    template <int kBank, uint32_t kReadSlot, uint32_t kLoadSlot>
+    template <int kBank, uint32_t kReadSlot, uint32_t kLoadSlot, bool kDoRead = true, bool kDoLoad = true>
     CK_TILE_DEVICE static void issue_load_and_read(Addr& s,
                                                    AOpBank& a_bank,
                                                    BOpBank& b_bank,
                                                    int kt)
     {
-        if((kt + 2) < s.n_stages)
+        if(kDoRead && (FixedStages > 0 || (kt + 2) < s.n_stages))
         {
             if constexpr(kKind == V7UniformKind::NN)
             {
                 v7sm::read_b<G, kReadSlot>(s.b_rb, b_bank[kBank]);
-                v7sq::read_a<G, kReadSlot>(s.a_rd, a_bank[kBank]);
+                bf16_nn_tail::read_a<G, kReadSlot>(s.a_rd, a_bank[kBank]);
             }
             else
             {
@@ -120,9 +136,13 @@ struct GemmPipelineV7Square128
                 v7u::ds_read_m32x16_x4<kReadSlot>(s.a_rb, a_bank[kBank]);
             }
         }
+        if constexpr(!kDoLoad)
+            return;
         // The k advance rides the soffsets in every form: the descriptor base is
         // never rewritten inside the loop.
-        const int kStage   = (kt + G::kPrefetchDist < s.n_stages) ? kt + G::kPrefetchDist : 0;
+        const int kStage   = FixedStages > 0
+                                 ? (kt + G::kPrefetchDist)
+                                 : ((kt + G::kPrefetchDist < s.n_stages) ? kt + G::kPrefetchDist : 0);
         // A's k advance: NN walks a K-contiguous [M, K] operand (32 B per
         // 16-wide stage); TN walks the [K, M] panel row-major, so one stage is
         // a_stride_bytes (16 panel rows). The reference kernels advance
@@ -133,7 +153,7 @@ struct GemmPipelineV7Square128
         const uint32_t so_b = (uint32_t)(kStage * G::kStageK * s.b_stride_bytes);
         if constexpr(kKind == V7UniformKind::NN)
         {
-            v7u::buffer_load_dwordx4_idxen_lds_t(
+            bf16_nn_tail::load_a<TileN>(
                 s.a_rsrc, s.a_pair, so_a, s.m0_a_base + kLoadSlot);
             v7u::buffer_load_dwordx4_idxen_lds(
                 s.b_rsrc, s.b_pair, so_b, s.m0_b_base + kLoadSlot);
@@ -155,6 +175,9 @@ struct GemmPipelineV7Square128
     template <int kPos,
               bool kGroupA  = false,
               bool kBarrier = true,
+              bool kDoRead  = true,
+              bool kDoLoad  = true,
+              int kVmCnt    = 4,
               int kBankCur  = kPos % G::kOpRing,
               uint32_t kBankNext = (kPos + 2) % G::kOpRing,
               uint32_t kReadSlot = (uint32_t)(((kPos + 2) % G::kNumStages) * G::kLdsBytesPerStage),
@@ -165,19 +188,23 @@ struct GemmPipelineV7Square128
         if constexpr(kGroupA)
         {
             mmac_tile(acc, a_bank, b_bank, kBankCur);
-            issue_load_and_read<kBankNext, kReadSlot, kLoadSlot>(s, a_bank, b_bank, kt);
-            v7u::wait_lds_data_arrived<false>(G::kMTilesPerWave + G::kNTilesPerWave / 2);
+            issue_load_and_read<kBankNext, kReadSlot, kLoadSlot, kDoRead, kDoLoad>(s, a_bank, b_bank, kt);
+            if constexpr(kDoRead)
+                v7u::wait_lds_data_arrived<false>(G::kMTilesPerWave + G::kNTilesPerWave / 2);
         }
         else
         {
-            issue_load_and_read<kBankNext, kReadSlot, kLoadSlot>(s, a_bank, b_bank, kt);
-            v7u::wait_lds_data_arrived<false>(G::kMTilesPerWave + G::kNTilesPerWave / 2);
+            issue_load_and_read<kBankNext, kReadSlot, kLoadSlot, kDoRead, kDoLoad>(s, a_bank, b_bank, kt);
+            if constexpr(kDoRead)
+                v7u::wait_lds_data_arrived<false>(G::kMTilesPerWave + G::kNTilesPerWave / 2);
             mmac_tile(acc, a_bank, b_bank, kBankCur);
         }
-        v7u::wait_all_buffer_data_arrived<false>(4);
+        if constexpr(kVmCnt >= 0)
+            v7u::wait_all_buffer_data_arrived<false>(kVmCnt);
         // Retire the look-ahead reads before the block barrier: on the next
         // step a different wave can overwrite that shared ring slot.
-        v7u::wait_lds_data_arrived<false>(0);
+        if constexpr(kDoRead)
+            v7u::wait_lds_data_arrived<false>(0);
         if constexpr(kBarrier)
         {
             v7u::wait_all_warp_arrived();
@@ -192,8 +219,8 @@ struct GemmPipelineV7Square128
 // ring arithmetic follows the original V7 kernel. The smaller MMAC bursts
 // require the additional LDS completion wait before each block barrier.
 // ---------------------------------------------------------------------------
-template <typename Problem, index_t TileN>
-CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
+template <typename Problem, index_t TileN, int FixedStages>
+CK_TILE_DEVICE void Bf16NNTailSchedule<Problem, TileN, FixedStages>::run_tile(
     const V7UniformTileParams& p, AccTile& acc, void* smem)
 {
     using namespace v7u_detail;
@@ -202,8 +229,8 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
     const index_t tid  = threadIdx.x;
     const int wid      = (int)(tid >> 6);
     const int lane     = (int)(tid & (G::kWaveSize - 1));
-    const int wave_m   = wid >> 1;
-    const int wave_n   = wid & 1;
+    const int wave_m   = wid >> G::kNWaveShift;
+    const int wave_n   = wid & G::kNWaveMask;
     const int wave_m_start = wave_m * (int)G::kWaveTileM;
 
     const int m_block_start = p.m_start;
@@ -214,10 +241,10 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
 
     Addr S;
     S.wid            = wid;
-    S.n_stages       = (int)(p.k / G::kStageK);
+    S.n_stages       = FixedStages > 0 ? FixedStages : (int)(p.k / G::kStageK);
     S.b_stride_bytes = (int)p.b_stride * 2;
 
-    const uint32_t m0_a_base = __builtin_amdgcn_readfirstlane((uint32_t)(wid * 1024));
+    const uint32_t m0_a_base = __builtin_amdgcn_readfirstlane((uint32_t)(wid * G::kABytesPerWave));
     const uint32_t m0_b_base =
         __builtin_amdgcn_readfirstlane((uint32_t)(G::kLdsBytesA + wid * 1024));
     S.m0_a_base = m0_a_base;
@@ -227,33 +254,31 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
     {
         // ---- A = [M, K], K-contiguous ------------------------------------
         const int a_stride_bytes = (int)p.a_stride * 2;
-        // Lane pairs fetch one row's two 16 B k-halves; rows r = 4..7, 12..15
-        // (mod 16) take the halves swapped, which spreads the b64 read phases
-        // over all 8 bank groups (a plain row-major 32 B stride reaches 4 and
-        // measured 2-way conflicts on every read phase).
-        const int a_row_global = m_block_start + wid * 32 + (lane >> 1);
-        const uint32_t a_kh =
-            ((((lane >> 1) & 15) >> 2) & 1) ^ (uint32_t)(lane & 1);
+        // Narrow tiles load two 16 B halves per row; wide tiles load four
+        // 8 B quarters. Both preserve the original row-dependent half swap.
+        const int a_row_global =
+            m_block_start + wid * G::kARowsPerWave + (lane >> G::kARowShift);
+        uint32_t a_kh;
+        if constexpr(TileN == 256)
+            a_kh = (uint32_t)(lane & 3) ^ (2u * ((uint32_t)(lane >> 4) & 1u));
+        else
+            a_kh = ((((lane >> 1) & 15) >> 2) & 1) ^ (uint32_t)(lane & 1);
         // Descriptor STRIDE = rotation period: the largest power-of-two multiple
         // of 64 that fits the 14-bit field. Non-power-of-two pitches keep the
         // rotation through the idxen split (index*STRIDE + row*rem + col is
         // byte-identical to row*pitch + col).
         S.a_stride_bytes    = a_stride_bytes;   // unused on the NN advance path
-        uint32_t a_stride_desc = 64u;
-        while(a_stride_desc * 2u <= (uint32_t)a_stride_bytes && a_stride_desc * 2u <= 0x3fffu)
-        {
-            a_stride_desc *= 2u;
-        }
+        uint32_t a_stride_desc = v7u::fast_srd_stride((uint32_t)a_stride_bytes);
         const uint32_t a_off_rem = (uint32_t)a_stride_bytes - a_stride_desc;
         // Rows past this group's M must not be fetched: the strided idxen
         // descriptor range-checks the INDEX, and its size field (bytes) does
-        // not bound the row count, so an M tail would read up to 255 rows past
-        // the group. Index 0xffffffff is out of range for any size: the load
+        // not bound the row count. Mask padded M rows explicitly.
+        // Index 0xffffffff is out of range for any size: the load
         // writes 0 into the row's LDS slot without a memory access (measured).
         const uint32_t a_index =
             a_row_global < p.m && a_row_global < m_block_start + G::kBlockM ? (uint32_t)a_row_global : 0xffffffffu;
         S.a_pair = (uint64_t)a_index |
-                   ((uint64_t)((uint32_t)(a_row_global * (int)a_off_rem + a_kh * 16)) << 32);
+                   ((uint64_t)((uint32_t)(a_row_global * (int)a_off_rem + a_kh * G::kALoadBytes)) << 32);
         const uint32_t a_size_bytes = (uint32_t)((int64_t)p.m * a_stride_bytes);
         S.a_rsrc = make_buffer_rsrc(p.a_ptr, a_stride_desc, a_size_bytes, /*swizzle=*/true);
         // Read base: row (lane&15) at +32*row, 8 B k-unit (lane>>4) at +du, with
@@ -278,16 +303,16 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
     }
 
     {
-        // Four waves write a physical 16x128 B panel: four K rows per wave.
-        // For logical N=64 its unused half is zero-filled via an invalid INDEX;
-        // no out-of-tile column is fetched, including on the final N tile.
-        const int b_k = (int)tid >> 4;
-        const uint32_t octet = (uint32_t)(lane & 15) ^ (4u * (uint32_t)(b_k & 1));
+        // Four/eight waves write a 16xTileN B panel. The original per-lane
+        // mapping is selected by the compile-time geometry; tail octets are
+        // zero-filled through an invalid INDEX.
+        const int b_k = (int)tid >> G::kBRowShift;
+        const uint32_t octet = (uint32_t)(lane & G::kBPackMask) ^ (4u * (uint32_t)(b_k & 1));
         const uint32_t col = (uint32_t)n_block_start + 8u * octet;
-        uint32_t stride = 64u;
-        while(stride * 2u <= (uint32_t)S.b_stride_bytes && stride * 2u <= 0x3fffu)
-            stride *= 2u;
-        const uint32_t index = octet < (uint32_t)(G::kBlockN / 8) ? (uint32_t)b_k : 0xffffffffu;
+        uint32_t stride = v7u::fast_srd_stride((uint32_t)S.b_stride_bytes);
+        // Contract N%8==0: a complete BF16 octet is either inside this
+        // row or zero-filled by invalid idxen. Both load and store mask N.
+        const uint32_t index = col + 8u <= (uint32_t)p.n ? (uint32_t)b_k : 0xffffffffu;
         const uint32_t offset = (uint32_t)b_k * ((uint32_t)S.b_stride_bytes - stride) + col * 2u;
         S.b_pair = (uint64_t)index | ((uint64_t)offset << 32);
         S.b_rsrc = make_buffer_rsrc(p.b_ptr, stride,
@@ -299,7 +324,7 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
     for(int r = 0; r < G::kNTilesPerWave / 2; ++r)
     {
         const uint32_t octet = (uint32_t)(G::kWaveTileN / 8 * wave_n + 4 * r + (lane & 3));
-        S.b_rb[r] = (uint32_t)G::kLdsBytesA + rk * 256u + 16u * (octet ^ ph);
+        S.b_rb[r] = (uint32_t)G::kLdsBytesA + rk * (uint32_t)(TileN * 2) + 16u * (octet ^ ph);
     }
 
     AOpBank a_bank;
@@ -317,7 +342,7 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
         const uint32_t so_b = (uint32_t)(st * G::kStageK * S.b_stride_bytes);
         if constexpr(kKind == V7UniformKind::NN)
         {
-            buffer_load_dwordx4_idxen_lds_t(
+            bf16_nn_tail::load_a<TileN>(
                 S.a_rsrc, S.a_pair, so_a, S.m0_a_base + (uint32_t)(st * G::kLdsBytesPerStage));
             buffer_load_dwordx4_idxen_lds(
                 S.b_rsrc, S.b_pair, so_b, S.m0_b_base + (uint32_t)(st * G::kLdsBytesPerStage));
@@ -334,7 +359,7 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
     wait_all_buffer_data_arrived<true>(2 * (G::kNumStages - 1));
     if constexpr(kKind == V7UniformKind::NN)
     {
-        v7sq::read_a<G, 0>(S.a_rd, a_bank[0]);
+        bf16_nn_tail::read_a<G, 0>(S.a_rd, a_bank[0]);
     }
     else
     {
@@ -344,7 +369,7 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
     wait_all_buffer_data_arrived<true>(2 * (G::kNumStages - 2));
     if constexpr(kKind == V7UniformKind::NN)
     {
-        v7sq::read_a<G, G::kLdsBytesPerStage>(S.a_rd, a_bank[1]);
+        bf16_nn_tail::read_a<G, G::kLdsBytesPerStage>(S.a_rd, a_bank[1]);
     }
     else
     {
@@ -368,7 +393,7 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
         const uint32_t so_b = (uint32_t)(kPre4 * (int)G::kStageK * S.b_stride_bytes);
         if constexpr(kKind == V7UniformKind::NN)
         {
-            buffer_load_dwordx4_idxen_lds_t(S.a_rsrc, S.a_pair, so_a, S.m0_a_base + kPreSlot);
+            bf16_nn_tail::load_a<TileN>(S.a_rsrc, S.a_pair, so_a, S.m0_a_base + kPreSlot);
             buffer_load_dwordx4_idxen_lds(S.b_rsrc, S.b_pair, so_b, S.m0_b_base + kPreSlot);
         }
         else
@@ -386,7 +411,42 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
     int kt = 0;
     if(S.wid < (int)G::kWaveGroup)
     {
+        if constexpr(FixedStages > 0)
+        {
+            static_assert(FixedStages >= (int)G::kPhaseCycle);
+            constexpr int kMainEnd = ((FixedStages - (int)G::kPrefetchDist) / (int)G::kPhaseCycle) * (int)G::kPhaseCycle;
 #pragma unroll 1
+            for(; kt < kMainEnd; kt += (int)G::kPhaseCycle)
+            {
+                stage_step<0, true>(S, acc, a_bank, b_bank, kt + 0);
+                stage_step<1, true>(S, acc, a_bank, b_bank, kt + 1);
+                stage_step<2, true>(S, acc, a_bank, b_bank, kt + 2);
+                stage_step<3, true>(S, acc, a_bank, b_bank, kt + 3);
+                stage_step<4, true>(S, acc, a_bank, b_bank, kt + 4);
+                stage_step<5, true>(S, acc, a_bank, b_bank, kt + 5);
+                stage_step<6, true>(S, acc, a_bank, b_bank, kt + 6);
+                stage_step<7, true>(S, acc, a_bank, b_bank, kt + 7);
+                stage_step<8, true>(S, acc, a_bank, b_bank, kt + 8);
+                stage_step<9, true>(S, acc, a_bank, b_bank, kt + 9);
+                stage_step<10, true>(S, acc, a_bank, b_bank, kt + 10);
+                stage_step<11, true, false>(S, acc, a_bank, b_bank, kt + 11);
+                wait_all_warp_arrived();
+            }
+            static_for<0, FixedStages - kMainEnd, 1>{}([&](auto si) {
+                constexpr int j      = decltype(si)::value;
+                constexpr int kPos   = j % (int)G::kPhaseCycle;
+                constexpr int kStage = kMainEnd + j;
+                constexpr bool kRead = (kStage + 2 < FixedStages);
+                constexpr bool kLoad = (kStage + (int)G::kPrefetchDist < FixedStages);
+                constexpr int kRem   = FixedStages - 1 - kStage;
+                constexpr int kVm    = kLoad ? 4 : (kRem == 4 ? 2 : (kRem == 3 ? 0 : -1));
+                constexpr bool kBar  = (kStage + 2 < FixedStages);
+                stage_step<kPos, true, kBar, kRead, kLoad, kVm>(S, acc, a_bank, b_bank, kStage);
+            });
+        }
+        else
+        {
+        #pragma unroll 1
         for(bool go = (kt + (int)G::kPhaseCycle <= S.n_stages); go;)
         {
             stage_step<0, true>(S, acc, a_bank, b_bank, kt + 0);
@@ -416,10 +476,46 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
         if(kt < S.n_stages) { stage_step<8, true>(S, acc, a_bank, b_bank, kt); ++kt; }
         if(kt < S.n_stages) { stage_step<9, true>(S, acc, a_bank, b_bank, kt); ++kt; }
         if(kt < S.n_stages) { stage_step<10, true>(S, acc, a_bank, b_bank, kt); ++kt; }
+        }
     }
     else
     {
+        if constexpr(FixedStages > 0)
+        {
+            static_assert(FixedStages >= (int)G::kPhaseCycle);
+            constexpr int kMainEnd = ((FixedStages - (int)G::kPrefetchDist) / (int)G::kPhaseCycle) * (int)G::kPhaseCycle;
 #pragma unroll 1
+            for(; kt < kMainEnd; kt += (int)G::kPhaseCycle)
+            {
+                stage_step<0, false>(S, acc, a_bank, b_bank, kt + 0);
+                stage_step<1, false>(S, acc, a_bank, b_bank, kt + 1);
+                stage_step<2, false>(S, acc, a_bank, b_bank, kt + 2);
+                stage_step<3, false>(S, acc, a_bank, b_bank, kt + 3);
+                stage_step<4, false>(S, acc, a_bank, b_bank, kt + 4);
+                stage_step<5, false>(S, acc, a_bank, b_bank, kt + 5);
+                stage_step<6, false>(S, acc, a_bank, b_bank, kt + 6);
+                stage_step<7, false>(S, acc, a_bank, b_bank, kt + 7);
+                stage_step<8, false>(S, acc, a_bank, b_bank, kt + 8);
+                stage_step<9, false>(S, acc, a_bank, b_bank, kt + 9);
+                stage_step<10, false>(S, acc, a_bank, b_bank, kt + 10);
+                stage_step<11, false, false>(S, acc, a_bank, b_bank, kt + 11);
+                wait_all_warp_arrived();
+            }
+            static_for<0, FixedStages - kMainEnd, 1>{}([&](auto si) {
+                constexpr int j      = decltype(si)::value;
+                constexpr int kPos   = j % (int)G::kPhaseCycle;
+                constexpr int kStage = kMainEnd + j;
+                constexpr bool kRead = (kStage + 2 < FixedStages);
+                constexpr bool kLoad = (kStage + (int)G::kPrefetchDist < FixedStages);
+                constexpr int kRem   = FixedStages - 1 - kStage;
+                constexpr int kVm    = kLoad ? 4 : (kRem == 4 ? 2 : (kRem == 3 ? 0 : -1));
+                constexpr bool kBar  = (kStage + 2 < FixedStages);
+                stage_step<kPos, false, kBar, kRead, kLoad, kVm>(S, acc, a_bank, b_bank, kStage);
+            });
+        }
+        else
+        {
+        #pragma unroll 1
         for(bool go = (kt + (int)G::kPhaseCycle <= S.n_stages); go;)
         {
             stage_step<0, false>(S, acc, a_bank, b_bank, kt + 0);
@@ -449,10 +545,16 @@ CK_TILE_DEVICE void GemmPipelineV7Square128<Problem, TileN>::run_tile(
         if(kt < S.n_stages) { stage_step<8, false>(S, acc, a_bank, b_bank, kt); ++kt; }
         if(kt < S.n_stages) { stage_step<9, false>(S, acc, a_bank, b_bank, kt); ++kt; }
         if(kt < S.n_stages) { stage_step<10, false>(S, acc, a_bank, b_bank, kt); ++kt; }
+        }
     }
 }
 
+// Compatibility names select policies; they are not independent pipelines.
+template <typename Problem, index_t TileN, int FixedStages = 0>
+using GemmPipelineV7Tail128 = Bf16NNMatrixPipeline<Bf16NNTailSchedule<Problem, TileN, FixedStages>>;
 
+template <typename Problem, index_t TileN, int FixedStages = 0>
+using GemmPipelineV7Tail256 = Bf16NNMatrixPipeline<Bf16NNTailSchedule<Problem, TileN, FixedStages>>;
 
 } // namespace ck_tile
 #pragma clang diagnostic pop

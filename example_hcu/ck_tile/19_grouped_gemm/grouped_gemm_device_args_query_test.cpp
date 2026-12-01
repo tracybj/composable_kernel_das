@@ -121,7 +121,7 @@ int main()
     constexpr std::uint32_t all_layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
-    constexpr std::array<CandidateExpected, 71> expected{{
+    constexpr std::array<CandidateExpected, 77> expected{{
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BW_FAMILY_SELECTED_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_BW_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
@@ -480,6 +480,36 @@ int main()
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_NN_DECODE_LOW_LDS_N128_D2_W4_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_DECODE_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_SWIZZLE_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_SWIZZLE_NOSLC_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_WASP_K64_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_WASP_K64_SLC_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_PACKED_TAIL_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_WAVE_ALIGNED_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
@@ -927,6 +957,208 @@ int main()
         decode_pass &= ::unsetenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_FAST_POLICY") == 0;
         passed &= decode_pass;
         std::cout << "QUERY_DECODE_MAINLINE_" << (decode_pass ? "PASS" : "FAIL") << " cases=" << cases << '\n';
+
+        // Zero-env unified Prefill + Decode defaults + Prefill swizzle/wasp/remaining-pair env tests.
+        bool swizzle_pass   = true;
+        int swizzle_cases   = 0;
+        const char* v7_en   = "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN";
+        const char* v7_dis  = "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN";
+        const char* enable  = "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_SWIZZLE";
+        const char* disable = "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_SWIZZLE";
+        const char* cache   = "CK_TILE_GROUPED_GEMM_BF16_V7_NN_SWIZZLE_CACHE";
+        const char* walk    = "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_CACHE_WALK";
+        const char* noslc   = "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_A_NOSLC";
+        swizzle_pass &= ::unsetenv(v7_en) == 0;
+        swizzle_pass &= ::unsetenv(v7_dis) == 0;
+        swizzle_pass &= ::unsetenv(enable) == 0;
+        swizzle_pass &= ::unsetenv(disable) == 0;
+        swizzle_pass &= ::unsetenv(cache) == 0;
+        swizzle_pass &= ::unsetenv(walk) == 0;
+        swizzle_pass &= ::unsetenv(noslc) == 0;
+
+        auto slc_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 4, 16384, 4096, 1536);
+        auto noslc_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 12, 4096, 7168, 3072);
+        auto prefill_m300_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 16, 300, 4096, 7168);
+        auto decode_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 16, 256, 4096, 7168);
+        auto decode_k6022_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 32, 16, 1024, 2048);
+
+        // Zero-env defaults: Prefill > 256 routes cleanly without ENABLE_BF16_V7_NN=1,
+        // and M <= 256 keeps Decode optimizer routing.
+        swizzle_pass &= expect_selection(slc_probe, 7040, "v7_swizzle_zero_env_slc");
+        swizzle_pass &= expect_selection(noslc_probe, 7041, "v7_swizzle_zero_env_noslc");
+        swizzle_pass &= expect_selection(prefill_m300_probe, 5002, "v7_swizzle_m_below_512_fallback");
+        swizzle_pass &= expect_selection(decode_probe, 5007, "v7_decode_boundary_m256_stays_decode");
+        swizzle_pass &= expect_selection(decode_k6022_probe, 6022, "v7_decode_zero_env_mainline");
+        swizzle_cases += 5;
+
+        swizzle_pass &= ::setenv(enable, "1", 1) == 0;
+        swizzle_pass &= ::setenv(disable, "0", 1) == 0;
+        swizzle_pass &= expect_selection(slc_probe, 7040, "v7_swizzle_auto_slc");
+        swizzle_pass &= expect_selection(noslc_probe, 7041, "v7_swizzle_auto_noslc");
+        swizzle_cases += 2;
+
+        swizzle_pass &= ::setenv(cache, "1", 1) == 0;
+        swizzle_pass &= expect_selection(noslc_probe, 7040, "v7_swizzle_cache_force_slc");
+        swizzle_pass &= ::setenv(cache, "2", 1) == 0;
+        swizzle_pass &= expect_selection(slc_probe, 7041, "v7_swizzle_cache_force_noslc");
+        swizzle_pass &= ::unsetenv(cache) == 0;
+        swizzle_cases += 2;
+
+        swizzle_pass &= ::setenv(disable, "1", 1) == 0;
+        swizzle_pass &= expect_selection(slc_probe, 5000, "v7_swizzle_disabled_slc");
+        swizzle_pass &= expect_selection(noslc_probe, 5000, "v7_swizzle_disabled_noslc");
+        swizzle_pass &= ::setenv(disable, "0", 1) == 0;
+        swizzle_cases += 2;
+
+        for(const char* bad : {"0", "2", "01", "-1", "yes"})
+        {
+            swizzle_pass &= ::setenv(enable, bad, 1) == 0;
+            swizzle_pass &= expect_selection(slc_probe, 5000, "v7_swizzle_explicit_off_slc");
+            swizzle_pass &= expect_selection(noslc_probe, 5000, "v7_swizzle_explicit_off_noslc");
+            swizzle_cases += 2;
+        }
+        swizzle_pass &= ::unsetenv(enable) == 0;
+        swizzle_pass &= ::unsetenv(disable) == 0;
+        swizzle_pass &= ::unsetenv(cache) == 0;
+        swizzle_pass &= ::unsetenv(walk) == 0;
+        swizzle_pass &= ::unsetenv(noslc) == 0;
+        passed &= swizzle_pass;
+        std::cout << "QUERY_V7_SWIZZLE_ENV_" << (swizzle_pass ? "PASS" : "FAIL")
+                  << " cases=" << swizzle_cases << '\n';
+
+        bool wasp_pass         = true;
+        int wasp_cases         = 0;
+        const char* w_enable   = "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_WASP_K64";
+        const char* w_disable  = "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_WASP_K64";
+        const char* w_cache    = "CK_TILE_GROUPED_GEMM_BF16_V7_NN_WASP_CACHE";
+        wasp_pass &= ::unsetenv(w_enable) == 0;
+        wasp_pass &= ::unsetenv(w_disable) == 0;
+        wasp_pass &= ::unsetenv(w_cache) == 0;
+
+        auto k8192_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 64, 2048, 4096, 8192);
+        auto pilot_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 3, 300, 4096, 128);
+
+        wasp_pass &= expect_selection(k8192_probe, 7050, "v7_wasp_default_on_k8192");
+        wasp_pass &= ::setenv(w_enable, "1", 1) == 0;
+        wasp_pass &= expect_selection(k8192_probe, 7050, "v7_wasp_k8192_noslc");
+        wasp_pass &= expect_selection(noslc_probe, 7041, "v7_wasp_mode1_skips_k3072");
+        wasp_pass &= expect_selection(pilot_probe, 5000, "v7_wasp_mode1_skips_m300_k128");
+        wasp_cases += 4;
+
+        wasp_pass &= ::setenv(w_cache, "1", 1) == 0;
+        wasp_pass &= expect_selection(k8192_probe, 7051, "v7_wasp_k8192_slc");
+        wasp_pass &= ::setenv(w_cache, "2", 1) == 0;
+        wasp_pass &= expect_selection(k8192_probe, 7050, "v7_wasp_k8192_noslc_explicit");
+        wasp_pass &= ::unsetenv(w_cache) == 0;
+        wasp_cases += 2;
+
+        wasp_pass &= ::setenv(w_enable, "2", 1) == 0;
+        wasp_pass &= expect_selection(pilot_probe, 7050, "v7_wasp_pilot_m300_k128");
+        wasp_cases += 1;
+
+        wasp_pass &= ::setenv(w_disable, "1", 1) == 0;
+        wasp_pass &= expect_selection(k8192_probe, 7041, "v7_wasp_disabled_fallback");
+        wasp_pass &= ::unsetenv(w_disable) == 0;
+        wasp_cases += 1;
+
+        for(const char* bad : {"0", "3", "01", "-1", "yes"})
+        {
+            wasp_pass &= ::setenv(w_enable, bad, 1) == 0;
+            wasp_pass &= expect_selection(k8192_probe, 7041, "v7_wasp_invalid");
+            ++wasp_cases;
+        }
+        wasp_pass &= ::unsetenv(w_enable) == 0;
+        passed &= wasp_pass;
+        std::cout << "QUERY_V7_WASP_K64_ENV_" << (wasp_pass ? "PASS" : "FAIL")
+                  << " cases=" << wasp_cases << '\n';
+
+        bool pair_pass          = true;
+        int pair_cases          = 0;
+        const char* p_enable    = "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_PACKED_TAIL";
+        const char* p_disable   = "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_PACKED_TAIL";
+        const char* wa_enable   = "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_WAVE_ALIGNED";
+        const char* wa_disable  = "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_WAVE_ALIGNED";
+        pair_pass &= ::unsetenv(p_enable) == 0;
+        pair_pass &= ::unsetenv(p_disable) == 0;
+        pair_pass &= ::unsetenv(wa_enable) == 0;
+        pair_pass &= ::unsetenv(wa_disable) == 0;
+
+        auto id93_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 4, 2048, 4096, 1024);
+        auto id97_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 4, 2048, 2048, 768);
+        auto id97_m1792_g3 = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 3, 1792, 2048, 768);
+        auto id97_m1792_g4 = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 4, 1792, 2048, 768);
+        auto id97_m2049 = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 4, 2049, 2048, 768);
+        auto id1126_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 8, 16384, 4096, 7168);
+        auto id1130_probe = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 12, 16384, 4096, 7168);
+        auto id1126_m13824 = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 2, 13824, 4096, 7168);
+        auto id1126_m15360 = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 2, 15360, 4096, 7168);
+        auto id1126_g1 = make_fixed_m_problem(
+            CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 1, 16384, 4096, 7168);
+
+        pair_pass &= expect_selection(id97_probe, 7070, "v7_packed_tail_default_on");
+        pair_pass &= expect_selection(id93_probe, 7040, "v7_id93_stays_7040");
+        pair_pass &= expect_selection(id1126_probe, 7072, "v7_wave_aligned_default_on");
+        pair_pass &= expect_selection(id1130_probe, 7041, "v7_id1130_stays_7041");
+        pair_pass &= ::setenv(p_enable, "1", 1) == 0;
+        pair_pass &= expect_selection(id97_probe, 7070, "v7_packed_tail_id97");
+        pair_pass &= expect_selection(id97_m1792_g3, 7070, "v7_packed_tail_m1792_g3");
+        pair_pass &= expect_selection(id97_m1792_g4, 7040, "v7_packed_tail_m1792_g4_fallback");
+        pair_pass &= expect_selection(id97_m2049, 7040, "v7_packed_tail_m2049_fallback");
+        pair_pass &= ::setenv(p_disable, "1", 1) == 0;
+        pair_pass &= expect_selection(id97_probe, 7040, "v7_packed_tail_disable_rollback");
+        pair_pass &= ::unsetenv(p_disable) == 0;
+        pair_pass &= ::setenv(p_enable, "0", 1) == 0;
+        pair_pass &= expect_selection(id97_probe, 7040, "v7_packed_tail_explicit_off");
+        pair_pass &= ::unsetenv(p_enable) == 0;
+
+        pair_pass &= ::setenv(wa_enable, "1", 1) == 0;
+        pair_pass &= expect_selection(id1126_probe, 7072, "v7_wave_aligned_id1126");
+        pair_pass &= expect_selection(id1126_m13824, 7072, "v7_wave_aligned_m13824");
+        pair_pass &= expect_selection(id1126_m15360, 7041, "v7_wave_aligned_m15360_fallback");
+        pair_pass &= expect_selection(id1126_g1, 7041, "v7_wave_aligned_g1_fallback");
+        pair_pass &= ::setenv(wa_disable, "1", 1) == 0;
+        pair_pass &= expect_selection(id1126_probe, 7041, "v7_wave_aligned_disable_rollback");
+        pair_pass &= ::unsetenv(wa_disable) == 0;
+        pair_pass &= ::setenv(wa_enable, "0", 1) == 0;
+        pair_pass &= expect_selection(id1126_probe, 7041, "v7_wave_aligned_explicit_off");
+        pair_pass &= ::unsetenv(wa_enable) == 0;
+        pair_cases += 18;
+        passed &= pair_pass;
+        std::cout << "QUERY_V7_REMAINING_PAIR_ENV_" << (pair_pass ? "PASS" : "FAIL")
+                  << " cases=" << pair_cases << '\n';
     }
 
     std::cout << "DEVICE_ARGS_QUERY_" << (passed ? "PASS" : "FAIL")

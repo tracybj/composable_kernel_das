@@ -293,11 +293,7 @@ CK_TILE_DEVICE void GemmPipelineV7SmallMK32<Problem, TileN>::run_tile(
         // rotation through the idxen split (index*STRIDE + row*rem + col is
         // byte-identical to row*pitch + col).
         S.a_stride_bytes    = a_stride_bytes;   // unused on the NN advance path
-        uint32_t a_stride_desc = 64u;
-        while(a_stride_desc * 2u <= (uint32_t)a_stride_bytes && a_stride_desc * 2u <= 0x3fffu)
-        {
-            a_stride_desc *= 2u;
-        }
+        const uint32_t a_stride_desc = v7u::fast_srd_stride((uint32_t)a_stride_bytes);
         const uint32_t a_off_rem = (uint32_t)a_stride_bytes - a_stride_desc;
         // Rows past this group's M must not be fetched: the strided idxen
         // descriptor range-checks the INDEX, and its size field (bytes) does
@@ -346,9 +342,7 @@ CK_TILE_DEVICE void GemmPipelineV7SmallMK32<Problem, TileN>::run_tile(
         const uint32_t octet = (uint32_t)(lane & (narrow ? 7 : 15)) ^
                                (4u * (r16 & 1u));
         const uint32_t col = (uint32_t)n_block_start + 8u * octet;
-        uint32_t stride = 64u;
-        while(stride * 2u <= (uint32_t)S.b_stride_bytes && stride * 2u <= 0x3fffu)
-            stride *= 2u;
+        const uint32_t stride = v7u::fast_srd_stride((uint32_t)S.b_stride_bytes);
         const uint32_t offset = b_k * ((uint32_t)S.b_stride_bytes - stride) + col * 2u;
         S.b_pair = (uint64_t)b_k | ((uint64_t)offset << 32);
         S.b_rsrc = make_buffer_rsrc(p.b_ptr, stride,

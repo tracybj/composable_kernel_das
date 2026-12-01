@@ -30,7 +30,7 @@ namespace ck_tile {
 // The epilogue. `store_tile` is called with the accumulator the pipeline filled
 // and the same LDS the ring used (which the k loop has released by then).
 // ---------------------------------------------------------------------------
-template <typename Element_O_, typename AccTile_, typename Geometry>
+template <typename Element_O_, typename AccTile_, typename Geometry, bool FullTile = false>
 struct GroupedGemmV7Tail256StoreEpilogue
 {
     using Element_O = remove_cvref_t<Element_O_>;
@@ -90,7 +90,10 @@ struct GroupedGemmV7Tail256StoreEpilogue
             // Slabs belong to individual waves and this loop has no block
             // barrier. Entire invalid16-row fragments need no conversion or
             // LDS shuffle; the initial global/LDS/block drain stays outside.
-            if(p.m_start + wave_m_start + mF * 16 >= p.m) break;
+            if constexpr(!FullTile)
+            {
+                if(p.m_start + wave_m_start + mF * 16 >= p.m) break;
+            }
 #pragma unroll
             for(index_t nF = 0; nF < G::kNTilesPerWave; ++nF)
             {
@@ -140,7 +143,7 @@ struct GroupedGemmV7Tail256StoreEpilogue
                     p.n_start + wave_n_start + (index_t)u * (16 / kE);
                 // Contract N%8==0 for BF16: never write a partial vector or
                 // spill the last tile into the next row/group/guard.
-                if(row < p.m && col0 + (16 / kE) <= p.n)
+                if(FullTile || (row < p.m && col0 + (16 / kE) <= p.n))
                     *reinterpret_cast<u32x4*>(&d_out[row * d_stride + col0]) = vj[j];
             }
         }

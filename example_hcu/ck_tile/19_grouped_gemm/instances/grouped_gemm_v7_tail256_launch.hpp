@@ -3,7 +3,7 @@
 #pragma once
 #include "grouped_gemm_v7_small_m_launch.hpp"
 #include "../grouped_gemm_v7_tail256_epilogue.hpp"
-#include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_tail256.hpp"
+#include "ck_tile/ops/gemm/pipeline/gemm_pipeline_bf16_nn_tail.hpp"
 struct GemmConfigV7Tail256 : GemmConfigV7SmallM<128>
 {
     static constexpr ck_tile::index_t M_Tile = 128, N_Tile = 256;
@@ -18,7 +18,8 @@ template <typename Config,
           typename ADataType,
           typename BDataType,
           typename AccDataType,
-          typename CDataType>
+          typename CDataType,
+          bool FullTile = false, int FixedStages = 0, int FixedTilesPerGroup = 0, int FixedNTiles = 0>
 inline int launch(const void* kargs_dev,
                   int group_count,
                   std::uint64_t tile_slots,
@@ -60,14 +61,14 @@ inline int launch(const void* kargs_dev,
                                                           2,
                                                           2>;
 
-    using Pipeline = ck_tile::GemmPipelineV7Tail256<Problem,256>;
+    using Pipeline = ck_tile::GemmPipelineV7Tail256<Problem, 256, FixedStages>;
     using Epilogue =
-        ck_tile::GroupedGemmV7Tail256StoreEpilogue<CDataType, typename Pipeline::AccTile, typename Pipeline::G>;
+        ck_tile::GroupedGemmV7Tail256StoreEpilogue<CDataType, typename Pipeline::AccTile, typename Pipeline::G, FullTile>;
     using Partitioner = ck_tile::GemmSpatiallyLocalTilePartitioner<Shape,
                                                                   Config::TileParitionerGroupNum,
                                                                   Config::TileParitionerM01>;
     using Kernel = ck_tile::GroupedGemmV7UniformKernel<
-        ck_tile::GroupedGemmKernel<Partitioner, Pipeline, Epilogue>>;
+        ck_tile::GroupedGemmKernel<Partitioner, Pipeline, Epilogue>, FixedTilesPerGroup, false, FixedNTiles>;
 
     // The grid is one CTA per tile slot and the kernel's block ids are index_t.
     if(kargs_dev == nullptr || group_count <= 0 || tile_slots == 0 ||

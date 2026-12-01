@@ -5,13 +5,41 @@
 // K>=128, K%32==0. N%128==0; no column tail stores.
 #include "grouped_gemm_v7_small_experiment_launch.hpp"
 
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_k_device_args(
+    void* device_args,
+    int group_count,
+    std::uint32_t num_cu,
+    hipStream_t stream,
+    std::uint64_t tile_slots,
+    ck_tile::index_t tiles_per_group,
+    bool full_tile,
+    int fixed_k) {
+    (void)num_cu;
+    if (device_args == nullptr || group_count <= 0 ||
+        group_count > ck_tile::kGroupedGemmV7NnMaxGroups || tile_slots == 0) {
+        return -1;
+    }
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    if(!full_tile && fixed_k == 7168)
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<1, 224>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
+    if(full_tile)
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<1>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
+    return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<1>,
+        Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t>(
+            device_args, group_count, tile_slots, tiles_per_group, stream);
+}
+
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_device_args(
     void* device_args,
     int group_count,
     std::uint32_t num_cu,
     hipStream_t stream,
     std::uint64_t tile_slots,
-    ck_tile::index_t tiles_per_group) {
+    ck_tile::index_t tiles_per_group, bool full_tile) {
     (void)num_cu;   // the grid is sized by tile_slots, not by the CU count
     if (device_args == nullptr || group_count <= 0 ||
         group_count > ck_tile::kGroupedGemmV7NnMaxGroups || tile_slots == 0) {
@@ -19,6 +47,10 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_device_args(
     }
 
     using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    if(full_tile)
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<1>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
     return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<1>,
                               Row,
                               Row,

@@ -4,42 +4,24 @@
 // operand rings and epilogue remain identical; NN A drops only the SLC modifier.
 // Keep this independent so the accepted V7 and its readfirstlane patch stay intact.
 #pragma once
+#include "ck_tile/ops/gemm/pipeline/gemm_pipeline_bf16_nn_pipeline.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_uniform.hpp"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wold-style-cast"
 namespace ck_tile {
 template <typename Problem, V7UniformKind kKind>
-struct GemmPipelineV7CacheNoSlc
+struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7UniformGeometry, V7UniformAccTile>
 {
     using G       = V7UniformGeometry;
     using AccTile = V7UniformAccTile;
 
-    // The framework's trait for the raw (no tensor view, no tile window) kernel
-    // path: see GroupedGemmKernel's is_grouped_gemm_v7_uniform_pipeline.
-    static constexpr bool IsV7UniformPipeline = true;
-
     static constexpr V7UniformKind kind = kKind;
-
-    // ---- framework-facing surface (what GroupedGemmKernel reads) --------
-    // The kernel takes BlockSize as a VALUE, not a call: keep the member form.
-    static constexpr index_t BlockSize = G::kThreads;
 
     using ADataType = remove_cvref_t<typename Problem::ADataType>;
     using BDataType = remove_cvref_t<typename Problem::BDataType>;
     using ALayout   = remove_cvref_t<typename Problem::ALayout>;
     using BLayout   = remove_cvref_t<typename Problem::BLayout>;
     using CLayout   = remove_cvref_t<typename Problem::CLayout>;
-
-    static constexpr index_t KPerBlock = remove_cvref_t<typename Problem::BlockGemmShape>::kK;
-
-    // The one-CTA-per-tile structure the register budget depends on: the config
-    // must be non-persistent, and nothing double-buffers.
-    static constexpr bool UsePersistentKernel = false;
-    static constexpr bool DoubleSmemBuffer    = false;
-    static constexpr bool Preshuffle          = false;
-
-    // The LDS the ring occupies (the whole CU budget).
-    CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return G::kLdsBytes; }
 
     using AOpBank = v7u::vec4_bf16[G::kOpRing][G::kMTilesPerWave];
     using BOpBank = v7u::vec4_bf16[G::kOpRing][G::kNTilesPerWave];
@@ -171,7 +153,7 @@ struct GemmPipelineV7CacheNoSlc
 // kernels' (see the header note for what each one is worth).
 // ---------------------------------------------------------------------------
 template <typename Problem, V7UniformKind kKind>
-CK_TILE_DEVICE void GemmPipelineV7CacheNoSlc<Problem, kKind>::run_tile(
+CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
     const V7UniformTileParams& p, AccTile& acc, void* smem)
 {
     using namespace v7u_detail;
@@ -217,11 +199,7 @@ CK_TILE_DEVICE void GemmPipelineV7CacheNoSlc<Problem, kKind>::run_tile(
         // rotation through the idxen split (index*STRIDE + row*rem + col is
         // byte-identical to row*pitch + col).
         S.a_stride_bytes    = a_stride_bytes;   // unused on the NN advance path
-        uint32_t a_stride_desc = 64u;
-        while(a_stride_desc * 2u <= (uint32_t)a_stride_bytes && a_stride_desc * 2u <= 0x3fffu)
-        {
-            a_stride_desc *= 2u;
-        }
+        const uint32_t a_stride_desc = v7u::fast_srd_stride((uint32_t)a_stride_bytes);
         const uint32_t a_off_rem = (uint32_t)a_stride_bytes - a_stride_desc;
         // Rows past this group's M must not be fetched: the strided idxen
         // descriptor range-checks the INDEX, and its size field (bytes) does
@@ -446,6 +424,9 @@ CK_TILE_DEVICE void GemmPipelineV7CacheNoSlc<Problem, kKind>::run_tile(
     }
 }
 
+// Compatibility names select policies; they are not independent pipelines.
+template <typename Problem, V7UniformKind kKind>
+using GemmPipelineV7CacheNoSlc = Bf16NNMatrixPipeline<Bf16NNScheduleV7CacheNoSlc<Problem, kKind>>;
 
 } // namespace ck_tile
 #pragma clang diagnostic pop

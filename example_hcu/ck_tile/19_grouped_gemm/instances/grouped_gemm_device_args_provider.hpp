@@ -176,6 +176,14 @@ int launch_registry_candidate(ck_tile::GroupedGemmInstanceId instance_id,
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k16_steady:
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail256:
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_noslc:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_swizzle:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_swizzle_noslc:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wasp_k64:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wasp_k64_slc:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_packed_tail:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wave_aligned:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_128x64_k32:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_128x128_k32:
     case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_depth8:
     case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_direct_main_xor:
     case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_direct_main_early:

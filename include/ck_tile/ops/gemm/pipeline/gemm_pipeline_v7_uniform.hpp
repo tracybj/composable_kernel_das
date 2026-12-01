@@ -159,6 +159,12 @@ using vec8_bf16 = unsigned short __attribute__((ext_vector_type(8)));
 using vec4_fp32 = float __attribute__((ext_vector_type(4)));
 using u32x4     = int32_t __attribute__((ext_vector_type(4)));
 
+CK_TILE_DEVICE __attribute__((always_inline)) uint32_t fast_srd_stride(uint32_t pitch_bytes)
+{
+    const uint32_t clamped = (pitch_bytes > 0x2000u) ? 0x2000u : (pitch_bytes | 64u);
+    return 1u << (31 - __builtin_clz(clamped));
+}
+
 CK_TILE_DEVICE void wait_all_warp_arrived()
 {
     __builtin_amdgcn_sched_barrier(0);
@@ -555,11 +561,7 @@ CK_TILE_DEVICE void GemmPipelineV7Uniform<Problem, kKind>::run_tile(
         // rotation through the idxen split (index*STRIDE + row*rem + col is
         // byte-identical to row*pitch + col).
         S.a_stride_bytes    = a_stride_bytes;   // unused on the NN advance path
-        uint32_t a_stride_desc = 64u;
-        while(a_stride_desc * 2u <= (uint32_t)a_stride_bytes && a_stride_desc * 2u <= 0x3fffu)
-        {
-            a_stride_desc *= 2u;
-        }
+        const uint32_t a_stride_desc = v7u::fast_srd_stride((uint32_t)a_stride_bytes);
         const uint32_t a_off_rem = (uint32_t)a_stride_bytes - a_stride_desc;
         // Rows past this group's M must not be fetched: the strided idxen
         // descriptor range-checks the INDEX, and its size field (bytes) does

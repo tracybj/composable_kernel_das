@@ -354,8 +354,10 @@ set_source_files_properties(
 # any consumer of the manifest that wants these instances must extend its own
 # compile options to match.
 if(GPU_TARGETS MATCHES "gfx936")
-    # Separate manifest: includes opt-in cache/walk, independent N-tail, steady/drain and limited small-M cache control (5005..5017).
-    # These entries must retain this archive's codegen flags.
+    # Separate manifest: includes opt-in cache/walk, independent N-tail, steady/drain, limited small-M cache control (5005..5019),
+    # and steady-state prefill routes (7040/7041/7050/7051/7070/7072). These entries must retain this archive's codegen flags.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_LIST_DIR}/grouped_gemm_v7_v8_device_args_provider_sources.txt)
     file(STRINGS
         ${CMAKE_CURRENT_LIST_DIR}/grouped_gemm_v7_v8_device_args_provider_sources.txt
         HCU_GROUPED_GEMM_V7_V8_DEVICE_ARGS_SOURCES REGEX "^[^#].+")
@@ -936,3 +938,27 @@ add_test(NAME tile_example_grouped_gemm_c_api_layout_padding_smoke
 set_tests_properties(tile_example_grouped_gemm_c_api_layout_padding_smoke
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;c_api;smoke"
 )
+
+# 2D tile swizzle bijection, policy, and selector contract checks.
+add_executable(tile_example_grouped_gemm_v7_swizzle_selector_test EXCLUDE_FROM_ALL
+    grouped_gemm_v7_swizzle_selector_test.cpp)
+add_test(NAME tile_example_grouped_gemm_v7_swizzle_selector_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_v7_swizzle_selector_test>)
+set_tests_properties(tile_example_grouped_gemm_v7_swizzle_selector_test
+    PROPERTIES LABELS "cpu;grouped_gemm")
+
+# DepthU=64 768-thread warp-specialized pipeline selector checks.
+add_executable(tile_example_grouped_gemm_v7_wasp_selector_test EXCLUDE_FROM_ALL
+    grouped_gemm_v7_wasp_selector_test.cpp)
+add_test(NAME tile_example_grouped_gemm_v7_wasp_selector_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_v7_wasp_selector_test>)
+set_tests_properties(tile_example_grouped_gemm_v7_wasp_selector_test
+    PROPERTIES LABELS "cpu;grouped_gemm")
+
+# Packed+tail (7070) and wave-aligned swizzle (7072) selector checks.
+add_executable(tile_example_grouped_gemm_v7_remaining_pair_selector_test EXCLUDE_FROM_ALL
+    grouped_gemm_v7_remaining_pair_selector_test.cpp)
+add_test(NAME tile_example_grouped_gemm_v7_remaining_pair_selector_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_v7_remaining_pair_selector_test>)
+set_tests_properties(tile_example_grouped_gemm_v7_remaining_pair_selector_test
+    PROPERTIES LABELS "cpu;grouped_gemm")

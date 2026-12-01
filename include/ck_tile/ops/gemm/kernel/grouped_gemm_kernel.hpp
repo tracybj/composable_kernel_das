@@ -1442,7 +1442,7 @@ constexpr index_t kGroupedGemmV7ScalarScanMaxGroups = 16;
 //     exit instead of computing past it; or
 //   * a wave scan: each lane reads one group, a wave prefix sum and a ballot
 //     locate the group 64 groups per round.
-template <typename GroupedKernel>
+template <typename GroupedKernel, int FixedTilesPerGroup = 0, bool SingleMTile = false, int FixedNTiles = 0>
 struct GroupedGemmV7UniformKernel
 {
     using TilePartitioner         = typename GroupedKernel::TilePartitioner;
@@ -1517,7 +1517,46 @@ struct GroupedGemmV7UniformKernel
         // Locate the group only; the tile runs once, outside the lookup (a
         // loop around the pipeline breaks its register budget). An empty group
         // contributes no tiles and is skipped by the scans themselves.
-        index_t group_id   = 0;
+        if constexpr(FixedTilesPerGroup > 0)
+        {
+            const uint32_t bid = static_cast<uint32_t>(block_id);
+            const index_t group_id =
+                static_cast<index_t>(bid / static_cast<uint32_t>(FixedTilesPerGroup));
+            if(group_id >= group_count)
+            {
+                return;
+            }
+            const auto& kargs = descs[group_id].group_karg;
+            const index_t tile_in_group =
+                static_cast<index_t>(bid % static_cast<uint32_t>(FixedTilesPerGroup));
+            if(kargs.K == 0 || !GroupedKernel::ShouldProcessM(kargs.M) ||
+               tile_in_group >= TilePartitioner::GridSize(kargs.M, kargs.N))
+            {
+                return;
+            }
+            const auto block_idx_2d = [&]() {
+                if constexpr(SingleMTile)
+                {
+                    return make_tuple(index_t{0}, tile_in_group);
+                }
+                else if constexpr(FixedNTiles > 0)
+                {
+                    const uint32_t tig = static_cast<uint32_t>(tile_in_group);
+                    return make_tuple(
+                        static_cast<index_t>(tig / static_cast<uint32_t>(FixedNTiles)),
+                        static_cast<index_t>(tig % static_cast<uint32_t>(FixedNTiles)));
+                }
+                else
+                {
+                    return OffsetTile1DPartitioner::GetOffsetedTileIndex(
+                        0, kargs.M, kargs.N, tile_in_group);
+                }
+            }();
+            GroupedKernel{}.Run(kargs, block_idx_2d, 0, group_id, group_count, false, 0, 1);
+        }
+        else
+        {
+            index_t group_id   = 0;
         index_t tile_begin = 0;
         if(tiles_per_group > 0)
         {
@@ -1560,6 +1599,7 @@ struct GroupedGemmV7UniformKernel
         const auto block_idx_2d = OffsetTile1DPartitioner::GetOffsetedTileIndex(
             0, kargs.M, kargs.N, block_id - tile_begin);
         GroupedKernel{}.Run(kargs, block_idx_2d, 0, group_id, group_count, false, 0, 1);
+        }
     }
 };
 

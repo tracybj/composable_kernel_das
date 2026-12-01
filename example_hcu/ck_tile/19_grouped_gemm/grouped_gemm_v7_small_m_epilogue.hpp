@@ -29,7 +29,7 @@ namespace ck_tile {
 // The epilogue. `store_tile` is called with the accumulator the pipeline filled
 // and the same LDS the ring used (which the k loop has released by then).
 // ---------------------------------------------------------------------------
-template <typename Element_O_, typename AccTile_, typename Geometry>
+template <typename Element_O_, typename AccTile_, typename Geometry, bool FullTile = false>
 struct GroupedGemmV7SmallMStoreEpilogue
 {
     using Element_O = remove_cvref_t<Element_O_>;
@@ -73,10 +73,14 @@ struct GroupedGemmV7SmallMStoreEpilogue
         const int tid  = (int)threadIdx.x;
         const int wid  = tid >> 6;
         const int lane = tid & 63;
-        const int wave_m_start = (wid >> 1) * (int)G::kWaveTileM;
-        const int wave_n_start = (wid & 1) * (int)G::kWaveTileN;
+        static constexpr int kWaveGridN = (int)(G::kBlockN / G::kWaveTileN);
+        const int wave_m_start = (wid / kWaveGridN) * (int)G::kWaveTileM;
+        const int wave_n_start = (wid % kWaveGridN) * (int)G::kWaveTileN;
 
         v7u::wait_all_buffer_data_arrived<true>(0);
+
+        if(!FullTile && p.m_start + wave_m_start >= p.m)
+            return;
 
         const uint32_t epi_base = (uint32_t)(wid * kSliceB);
         const uint32_t row_q    = (uint32_t)(lane & 15);
@@ -86,56 +90,80 @@ struct GroupedGemmV7SmallMStoreEpilogue
 #pragma unroll
         for(index_t mF = 0; mF < G::kMTilesPerWave; ++mF)
         {
-#pragma unroll
-            for(index_t nF = 0; nF < G::kNTilesPerWave; ++nF)
+            const index_t mF_row0 = p.m_start + wave_m_start + mF * 16;
+            if(FullTile || (mF_row0 < p.m))
             {
-                const index_t idx = mF * G::kNTilesPerWave + nF;
-#pragma unroll
-                for(int c = 0; c < 4; ++c)
+                if constexpr(!FullTile && G::kBlockM <= 64 && kE == 2)
                 {
-                    const uint32_t byte = (col_q + (uint32_t)(nF * 16 + 4 * c)) * (uint32_t)kE;
-                    const uint32_t addr = epi_base + row_q * (uint32_t)kRowB +
-                                          (((byte >> 4) ^ row_xor) << 4) + (byte & 15u);
-                    const Element_O val = fp32_to<Element_O>(acc.v[idx][c]);
-                    if constexpr(kE == 2)
+                    if(p.m - mF_row0 <= 4)
                     {
-                        ds_write_ele(addr, *reinterpret_cast<const uint16_t*>(&val));
-                    }
-                    else
-                    {
-                        ds_write_ele(addr, *reinterpret_cast<const uint32_t*>(&val));
+                        const index_t row = mF_row0 + (index_t)row_q;
+                        if(FullTile || (row < p.m))
+                        {
+                            Element_O* row_ptr = &d_out[row * d_stride + p.n_start + wave_n_start];
+#pragma unroll
+                            for(index_t nF = 0; nF < G::kNTilesPerWave; ++nF)
+                            {
+                                const index_t idx = mF * G::kNTilesPerWave + nF;
+#pragma unroll
+                                for(int c = 0; c < 4; ++c)
+                                {
+                                    const index_t col = (index_t)(nF * 16 + 4 * c) + (index_t)col_q;
+                                    row_ptr[col]      = fp32_to<Element_O>(acc.v[idx][c]);
+                                }
+                            }
+                        }
+                        continue;
                     }
                 }
-            }
-            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-            // Read the whole slice back FIRST, then store: the ds_read results
-            // are inline-asm VGPR defs, so the compiler will not insert an LGKM
-            // wait before the consuming global stores.
-            constexpr int kJ = kSliceB / 64 / 16;   // vector reads per lane
-            u32x4 vj[kJ];
 #pragma unroll
-            for(int j = 0; j < kJ; ++j)
-            {
-                const uint32_t t     = (uint32_t)lane + 64u * (uint32_t)j;
-                const uint32_t r_in  = t / (uint32_t)kUnits;
-                const uint32_t u     = t % (uint32_t)kUnits;
-                const uint32_t addr  = epi_base + r_in * (uint32_t)kRowB +
-                                       ((u ^ (r_in & (uint32_t)kRowXorMask)) << 4);
-                vj[j] = ds_read_b128(addr);
-            }
-            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-#pragma unroll
-            for(int j = 0; j < kJ; ++j)
-            {
-                const uint32_t t    = (uint32_t)lane + 64u * (uint32_t)j;
-                const uint32_t r_in = t / (uint32_t)kUnits;
-                const uint32_t u    = t % (uint32_t)kUnits;
-                const index_t row   = p.m_start + wave_m_start + mF * 16 + (index_t)r_in;
-                if(row < p.m)
+                for(index_t nF = 0; nF < G::kNTilesPerWave; ++nF)
                 {
-                    const index_t col0 =
-                        p.n_start + wave_n_start + (index_t)u * (16 / kE);
-                    *reinterpret_cast<u32x4*>(&d_out[row * d_stride + col0]) = vj[j];
+                    const index_t idx = mF * G::kNTilesPerWave + nF;
+#pragma unroll
+                    for(int c = 0; c < 4; ++c)
+                    {
+                        const uint32_t byte = (col_q + (uint32_t)(nF * 16 + 4 * c)) * (uint32_t)kE;
+                        const uint32_t addr = epi_base + row_q * (uint32_t)kRowB +
+                                              (((byte >> 4) ^ row_xor) << 4) + (byte & 15u);
+                        const Element_O val = fp32_to<Element_O>(acc.v[idx][c]);
+                        if constexpr(kE == 2)
+                        {
+                            ds_write_ele(addr, *reinterpret_cast<const uint16_t*>(&val));
+                        }
+                        else
+                        {
+                            ds_write_ele(addr, *reinterpret_cast<const uint32_t*>(&val));
+                        }
+                    }
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                constexpr int kJ = kSliceB / 64 / 16;
+                u32x4 vj[kJ];
+#pragma unroll
+                for(int j = 0; j < kJ; ++j)
+                {
+                    const uint32_t t     = (uint32_t)lane + 64u * (uint32_t)j;
+                    const uint32_t r_in  = t / (uint32_t)kUnits;
+                    const uint32_t u     = t % (uint32_t)kUnits;
+                    const uint32_t addr  = epi_base + r_in * (uint32_t)kRowB +
+                                           ((u ^ (r_in & (uint32_t)kRowXorMask)) << 4);
+                    vj[j] = ds_read_b128(addr);
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+#pragma unroll
+                for(int j = 0; j < kJ; ++j)
+                {
+                    const uint32_t t    = (uint32_t)lane + 64u * (uint32_t)j;
+                    const uint32_t r_in = t / (uint32_t)kUnits;
+                    const uint32_t u    = t % (uint32_t)kUnits;
+                    const index_t row   = mF_row0 + (index_t)r_in;
+                    if(FullTile || (row < p.m))
+                    {
+                        const index_t col0 =
+                            p.n_start + wave_n_start + (index_t)u * (16 / kE);
+                        *reinterpret_cast<u32x4*>(&d_out[row * d_stride + col0]) = vj[j];
+                    }
                 }
             }
         }

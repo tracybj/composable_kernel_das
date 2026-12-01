@@ -122,6 +122,20 @@ struct GroupedGemmSelectorPolicy
     // P6f diagnostic factor: 0 keeps the old policy; 1/5/8 set a tile walk.
     std::int32_t bf16_v7_nn_cache_walk = 0;
     bool enable_bf16_v7_nn_cache_grid = false;
+    // Default-enabled inside the V7 NN route: runtime-parameterized 2D tile swizzle +
+    // operator-property cache routing (7040/7041) for M >= 512 common prefill.
+    bool enable_bf16_v7_nn_swizzle = true;
+    // 0=auto operator-property rule, 1=force A-SLC (7040), 2=force A-NoSLC (7041).
+    std::int32_t bf16_v7_nn_swizzle_cache = 0;
+    // Default-enabled K=8192 DepthU=64 768-thread warp-specialized NN instances (7050/7051):
+    // 0=off, 1=default qualified (M>=512, K>=8192, K%64==0, unpinned), 2=pilot (M>=256, K>=128, K%64==0).
+    std::int32_t bf16_v7_nn_wasp_k64 = 1;
+    // 0/2=A-NoSLC (7050, default for large K), 1=A-SLC (7051).
+    std::int32_t bf16_v7_nn_wasp_cache = 0;
+    // Default-enabled single-launch packed LDS epilogue + 128x256 tail-wave split (7070)
+    // and wave-aligned inter-group strip phase rotation (7072).
+    bool enable_bf16_v7_nn_packed_tail = true;
+    bool enable_bf16_v7_nn_wave_aligned = true;
     bool enable_bf16_v7_nn_tail128 = false;
     std::int32_t bf16_v7_nn_tail_tile_n = 128;
     // 0=off, 1=K16 drain, 2=K32 N128, 3=square128, 4=K32 N64.
@@ -201,6 +215,8 @@ enum class GroupedGemmInstanceId
     v7_bf16_nn_small_m_k16_steady = 5015,
     v7_bf16_nn_tail256 = 5016,
     v7_bf16_nn_small_m_noslc = 5017,
+    v7_bf16_nn_small_m_128x64_k32 = 5018,
+    v7_bf16_nn_small_m_128x128_k32 = 5019,
     bf16_nn_decode_depth8 = 6003,
     bf16_nn_decode_wave = 6000,
     bf16_nn_decode_bvector2 = 6001,
@@ -236,6 +252,12 @@ enum class GroupedGemmInstanceId
     bf16_nn_decode_coop_n256_b_reuse_d3 = 6033,
     bf16_nn_decode_low_lds_n128_d2 = 6034,
     bf16_nn_decode_low_lds_n128_d2_w4 = 6035,
+    v7_bf16_nn_swizzle = 7040,
+    v7_bf16_nn_swizzle_noslc = 7041,
+    v7_bf16_nn_wasp_k64 = 7050,
+    v7_bf16_nn_wasp_k64_slc = 7051,
+    v7_bf16_nn_packed_tail = 7070,
+    v7_bf16_nn_wave_aligned = 7072,
 
 };
 
@@ -256,7 +278,7 @@ struct GroupedGemmCandidateIdentity
     GroupedGemmCandidateFamily family;
 };
 
-inline constexpr std::array<GroupedGemmCandidateIdentity, 71>
+inline constexpr std::array<GroupedGemmCandidateIdentity, 79>
     grouped_gemm_candidate_registry{{
         {GroupedGemmInstanceId::bw_family_selected,
          "bw_family.selected",
@@ -336,7 +358,7 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 71>
         {GroupedGemmInstanceId::v7_bf16_nn_a_noslc_m01_8,
          "v7.nn_b.uniform_d2l.256x256x16.a_noslc.m01_8", GroupedGemmCandidateFamily::v7},
         {GroupedGemmInstanceId::v7_bf16_nn_small_m_drain,
-         "v7.nn_b.small_m.64x128x16.drain", GroupedGemmCandidateFamily::v7},
+         "v7.nn_b.small_m.128x128x16.miwt8x2", GroupedGemmCandidateFamily::v7},
         {GroupedGemmInstanceId::v7_bf16_nn_small_m_k32,
          "v7.nn_b.small_m.64x128x32", GroupedGemmCandidateFamily::v7},
         {GroupedGemmInstanceId::v7_bf16_nn_small_m_square128,
@@ -350,13 +372,17 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 71>
         {GroupedGemmInstanceId::v7_bf16_nn_tail128,
          "v7.nn_b.tail128", GroupedGemmCandidateFamily::v7},
         {GroupedGemmInstanceId::v7_bf16_nn_small_m_k32_steady,
-         "v7.nn_b.small_m_k32_steady", GroupedGemmCandidateFamily::v7},
+         "v7.nn_b.small_m.32x128x32.s3", GroupedGemmCandidateFamily::v7},
         {GroupedGemmInstanceId::v7_bf16_nn_small_m_k16_steady,
-         "v7.nn_b.small_m_k16_steady", GroupedGemmCandidateFamily::v7},
+         "v7.nn_b.small_m.64x128x32.pgr4", GroupedGemmCandidateFamily::v7},
         {GroupedGemmInstanceId::v7_bf16_nn_tail256,
          "v7.nn_b.tail256", GroupedGemmCandidateFamily::v7},
         {GroupedGemmInstanceId::v7_bf16_nn_small_m_noslc,
          "v7.nn_b.small_m_noslc", GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::v7_bf16_nn_small_m_128x64_k32,
+         "v7.nn_b.small_m.128x128x16.pgr4", GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::v7_bf16_nn_small_m_128x128_k32,
+         "v7.nn_b.small_m.128x128x32", GroupedGemmCandidateFamily::v7},
 
         {GroupedGemmInstanceId::bf16_nn_decode_depth8,
          "decode.nn.a_reg.b_private_lds.16x128x16.s8", GroupedGemmCandidateFamily::decode},
@@ -428,6 +454,18 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 71>
          "decode.nn.full_m.cooperative_ab.n128.k32.d2.low_lds.op3", GroupedGemmCandidateFamily::decode},
         {GroupedGemmInstanceId::bf16_nn_decode_low_lds_n128_d2_w4,
          "decode.nn.full_m.cooperative_ab.n128.k32.d2.w4.m_reuse.op3", GroupedGemmCandidateFamily::decode},
+        {GroupedGemmInstanceId::v7_bf16_nn_swizzle,
+         "v7.nn_b.uniform_d2l.256x256x16.swizzle", GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::v7_bf16_nn_swizzle_noslc,
+         "v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc", GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::v7_bf16_nn_wasp_k64,
+         "v7.nn_b.wasp_k64.256x256x64.noslc", GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::v7_bf16_nn_wasp_k64_slc,
+         "v7.nn_b.wasp_k64.256x256x64.slc", GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::v7_bf16_nn_packed_tail,
+         "v7.nn_b.uniform_d2l.256x256x16.packed_tail", GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::v7_bf16_nn_wave_aligned,
+         "v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc.wave_aligned", GroupedGemmCandidateFamily::v7},
 
     }};
 
@@ -481,11 +519,17 @@ enum class GroupedGemmSelectionReason
     v7_bf16_nn_small_m_k16_steady,
     v7_bf16_nn_tail256,
     v7_bf16_nn_small_m_noslc,
+    v7_bf16_nn_small_m_128x64_k32,
+    v7_bf16_nn_small_m_128x128_k32,
     bf16_nn_decode_wave,
     bf16_nn_decode_bvector,
     bf16_nn_decode_depth8 = 6003,
     bf16_nn_decode_mainline = 6004,
     bf16_nn_decode_short = 6007,
+    v7_bf16_nn_swizzle = 7040,
+    v7_bf16_nn_wasp_k64 = 7050,
+    v7_bf16_nn_packed_tail = 7070,
+    v7_bf16_nn_wave_aligned = 7072,
 };
 
 struct GroupedGemmSelection
@@ -554,6 +598,15 @@ constexpr std::int64_t grouped_gemm_v7_small_m_tile_bound(
         return kGroupedGemmV7MaxTiles + 1;
     return ((problem.m.extent + 63) / 64) *
            ((problem.n.extent + tile_n - 1) / tile_n) * problem.group_count;
+}
+
+// Pure operator-property cache rule for 7040/7041: drop A-SLC when K > 4096, when
+// K > 2048 with wide N > 4096 (B-panel footprint spills L2), or for narrow N <= 256.
+constexpr bool grouped_gemm_v7_nn_swizzle_uses_noslc(
+    std::int64_t m, std::int64_t n, std::int64_t k)
+{
+    (void)m;
+    return (n <= 256) || (k > 4096) || (k > 2048 && n > 4096);
 }
 
 // Experimental geometry is host-visible; no device length inspection.
@@ -903,16 +956,16 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
     // Experimental small-M NN route. Whole N tiles only, so N=1232 stays
     // on its original fallback. Ragged/device M and empty groups fall back.
     const auto experiment = policy.bf16_v7_nn_small_m_experiment;
-    const bool k32_experiment = experiment == 2 || experiment == 4 || experiment == 5;
-    const auto experiment_m = experiment == 3 ? 128 : 64;
-    const auto experiment_n = experiment == 4 ? 64 : 128;
-    if(policy.enable_bf16_v7_nn && experiment >= 1 && experiment <= 7 &&
-       (experiment < 5 || m <= 64) &&
+    const bool k32_experiment = experiment == 2 || experiment == 4 || experiment == 5 || experiment == 6 || experiment == 9;
+    const auto experiment_m = (experiment == 1 || experiment == 3 || experiment == 8 || experiment == 9) ? 128 : (experiment == 5 ? 32 : 64);
+    const auto experiment_n = (experiment == 4) ? 64 : 128;
+    if(policy.enable_bf16_v7_nn && experiment >= 1 && experiment <= 9 &&
+       ((experiment != 5 && experiment != 6 && experiment != 7) || m <= 64) &&
        problem.arch == GroupedGemmArch::gfx936 && is_bf16 && is_nn &&
        problem.m.kind == GroupedGemmDimensionKind::common && !has_variable_k &&
        !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
        problem.group_count <= kGroupedGemmV7NnMaxGroups && m <= 256 &&
-       k >= (k32_experiment ? 128 : 64) && k <= 4096 &&
+       k >= (k32_experiment ? 128 : 64) && k <= 8192 &&
        k % (k32_experiment ? 32 : 16) == 0 && n % experiment_n == 0 &&
        // The D2L SRD/soffset path uses 32-bit byte ranges and signed arithmetic.
        // Limit the contiguous per-group B span before narrowing to those fields.
@@ -936,6 +989,10 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
                          GroupedGemmSelectionReason::v7_bf16_nn_small_m_k16_steady};
         case 7: return {GroupedGemmInstanceId::v7_bf16_nn_small_m_noslc,
                          GroupedGemmSelectionReason::v7_bf16_nn_small_m_noslc};
+        case 8: return {GroupedGemmInstanceId::v7_bf16_nn_small_m_128x64_k32,
+                         GroupedGemmSelectionReason::v7_bf16_nn_small_m_128x64_k32};
+        case 9: return {GroupedGemmInstanceId::v7_bf16_nn_small_m_128x128_k32,
+                         GroupedGemmSelectionReason::v7_bf16_nn_small_m_128x128_k32};
         }
     }
     const auto small_n = policy.bf16_v7_nn_small_m_tile_n;
@@ -991,14 +1048,101 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
         }
         // P6f opt-in bounded cache policy, validated as a complete attribute
         // domain. No caller tile knowledge or per-shape lookup is required.
-        if(policy.enable_bf16_v7_nn_cache_grid &&
+        const bool has_legacy_pin =
+            policy.enable_bf16_v7_nn_a_noslc || !policy.enable_bf16_v7_nn_m01_8;
+        // Default-enabled K=8192 DepthU=64 768-thread warp-specialized pipeline (7050/7051).
+        if((policy.bf16_v7_nn_wasp_k64 == 1 || policy.bf16_v7_nn_wasp_k64 == 2) &&
            problem.m.kind == GroupedGemmDimensionKind::common &&
            !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
-           m > 1024 && m <= 2048 && n > 4096 && k >= 3072 && k <= 4096 &&
+           k <= 1073741823 &&
+           m <= std::int64_t{2147483647} / (2 * k) &&
+           n <= std::int64_t{2147483647} / (2 * k) &&
+           k % 64 == 0 &&
+           ((policy.bf16_v7_nn_wasp_k64 == 1 && !has_legacy_pin && m >= 512 && k >= 8192) ||
+            (policy.bf16_v7_nn_wasp_k64 == 2 && m >= 256 && k >= 128)))
+        {
+            const bool a_slc = policy.bf16_v7_nn_wasp_cache == 1;
+            return {a_slc ? GroupedGemmInstanceId::v7_bf16_nn_wasp_k64_slc
+                          : GroupedGemmInstanceId::v7_bf16_nn_wasp_k64,
+                    GroupedGemmSelectionReason::v7_bf16_nn_wasp_k64};
+        }
+        // Opt-in cache domains qualified with complete property grids.
+        // Explicit cache_walk and wasp_k64 above retain precedence over this policy;
+        // explicit swizzle_cache overrides (1/2) bypass legacy pins to test swizzle cache directly.
+        const bool original_prefill_cache_domain =
+            m > 1024 && m <= 2048 && n > 4096 && k >= 3072 && k <= 4096;
+        const bool short_k_prefill_cache_domain =
+            n == 5120 && k == 2304 && m >= 2048 && m <= 4096 && m % 256 == 0 &&
+            (problem.group_count == 12 || problem.group_count == 24 ||
+             problem.group_count == 48 || problem.group_count == 96);
+        if(policy.bf16_v7_nn_swizzle_cache == 0 && policy.enable_bf16_v7_nn_cache_grid &&
+           problem.m.kind == GroupedGemmDimensionKind::common &&
+           !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
+           (original_prefill_cache_domain || short_k_prefill_cache_domain) &&
            m <= std::int64_t{2147483647} / (2 * k) &&
            n <= std::int64_t{2147483647} / (2 * k))
             return {GroupedGemmInstanceId::v7_bf16_nn_cache_noslc_m01_5,
                     GroupedGemmSelectionReason::v7_bf16_nn_cache_noslc_m01_5};
+        // Default-enabled short-K A-SLC packed LDS epilogue + single-launch 128x256 tail split (7070).
+        if(policy.enable_bf16_v7_nn_packed_tail && policy.enable_bf16_v7_nn_swizzle &&
+           policy.bf16_v7_nn_swizzle_cache == 0 && !has_legacy_pin &&
+           problem.m.kind == GroupedGemmDimensionKind::common &&
+           !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
+           m >= 512 && m % 128 == 0 && n >= 512 && n % 256 == 0 && k >= 64 && k <= 1024 &&
+           !grouped_gemm_v7_nn_swizzle_uses_noslc(m, n, k) &&
+           m <= std::int64_t{2147483647} / (2 * k) &&
+           n <= std::int64_t{2147483647} / (2 * k))
+        {
+            const std::int64_t tiles_256 =
+                ((m + 255) / 256) * (n / 256) * static_cast<std::int64_t>(problem.group_count);
+            if(tiles_256 <= 320 &&
+               (m % 256 != 0 || tiles_256 < 80 ||
+                (tiles_256 % 80 > 0 && tiles_256 % 80 <= 40)))
+            {
+                return {GroupedGemmInstanceId::v7_bf16_nn_packed_tail,
+                        GroupedGemmSelectionReason::v7_bf16_nn_packed_tail};
+            }
+        }
+        // Default-enabled runtime-parameterized 2D tile swizzle + operator-property cache routing
+        // (7040/7041) for M >= 512 common prefill. Explicit legacy pins retain precedence when
+        // bf16_v7_nn_swizzle_cache == 0 so pinned policies remain intact.
+        if(policy.enable_bf16_v7_nn_swizzle &&
+           (policy.bf16_v7_nn_swizzle_cache != 0 || !has_legacy_pin) &&
+           m >= 512 &&
+           problem.m.kind == GroupedGemmDimensionKind::common &&
+           !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
+           k <= 1073741823 &&
+           m <= std::int64_t{2147483647} / (2 * k) &&
+           n <= std::int64_t{2147483647} / (2 * k))
+        {
+            const bool no_slc =
+                policy.bf16_v7_nn_swizzle_cache == 1
+                    ? false
+                    : (policy.bf16_v7_nn_swizzle_cache == 2
+                           ? true
+                           : (policy.enable_bf16_v7_nn_a_noslc ||
+                              grouped_gemm_v7_nn_swizzle_uses_noslc(m, n, k)));
+            if(no_slc && policy.enable_bf16_v7_nn_wave_aligned &&
+               policy.bf16_v7_nn_swizzle_cache == 0 && !has_legacy_pin &&
+               problem.group_count > 1 && problem.group_count <= 8 &&
+               m % 256 == 0 && k > 6144 && k < 8192)
+            {
+                const std::int64_t columns = n / 256;
+                if(columns >= 2 && columns <= 20 && 80 % columns == 0)
+                {
+                    const std::int64_t rows  = m / 256;
+                    const std::int64_t strip = 80 / columns;
+                    if(rows >= 10 * strip && (rows * columns) % 80 != 0 && rows % strip >= 2)
+                    {
+                        return {GroupedGemmInstanceId::v7_bf16_nn_wave_aligned,
+                                GroupedGemmSelectionReason::v7_bf16_nn_wave_aligned};
+                    }
+                }
+            }
+            return {no_slc ? GroupedGemmInstanceId::v7_bf16_nn_swizzle_noslc
+                           : GroupedGemmInstanceId::v7_bf16_nn_swizzle,
+                    GroupedGemmSelectionReason::v7_bf16_nn_swizzle};
+        }
         // Experimental cache-only variant: keep the original tile walk.
         if(policy.enable_bf16_v7_nn_a_noslc &&
            problem.m.kind == GroupedGemmDimensionKind::common &&

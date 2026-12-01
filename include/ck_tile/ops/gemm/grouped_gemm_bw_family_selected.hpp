@@ -52,6 +52,20 @@ inline bool ck_tile_hcu_grouped_gemm_bf16_v7_nn_m01_8_enabled()
     return !(disable != nullptr && disable[0] == '1' && disable[1] == '\0');
 }
 
+// Inside the v7 NN route, runtime-parameterized 2D Tile Swizzle + pure-property
+// A-SLC/NoSLC routing (7040/7041) is on by default for M >= 512 common prefill:
+//   CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_SWIZZLE=1 (or ENABLE=0) -> roll back to 5000/5002
+inline bool ck_tile_hcu_grouped_gemm_bf16_v7_nn_swizzle_enabled()
+{
+    const char* disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_SWIZZLE");
+    if(disable != nullptr && disable[0] == '1' && disable[1] == '\0')
+        return false;
+    const char* enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_SWIZZLE");
+    if(enable != nullptr)
+        return enable[0] == '1' && enable[1] == '\0';
+    return true;
+}
+
 // Experimental value 64/128 selects the logical N tile; disable wins.
 inline int ck_tile_hcu_grouped_gemm_bf16_v7_nn_small_m_tile_n()
 {
