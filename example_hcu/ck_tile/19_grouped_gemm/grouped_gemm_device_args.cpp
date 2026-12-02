@@ -12,6 +12,7 @@
 #include "instances/grouped_gemm_v7_swizzle_policy.hpp"
 
 #include <hip/hip_runtime.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -93,6 +94,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32n64_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, ck_tile::index_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, ck_tile::index_t, bool);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
+    void*, int, std::uint32_t, hipStream_t, std::uint64_t, ck_tile::index_t, bool, int, bool, bool);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_a_noslc_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_a_noslc_m01_8_device_args(
@@ -324,23 +327,34 @@ void copy_name(char (&destination)[N], std::string_view source)
 
 int detect_arch(ck_tile::GroupedGemmArch& arch)
 {
-    const auto target = ck_tile::get_hcu_target_enum();
-    if(target == ck_tile::hcu_target_enum::gfx936)
+    static const ck_tile::GroupedGemmArch cached_arch = []() {
+        const auto target = ck_tile::get_hcu_target_enum();
+        if(target == ck_tile::hcu_target_enum::gfx936)
+            return ck_tile::GroupedGemmArch::gfx936;
+        if(target == ck_tile::hcu_target_enum::gfx938)
+            return ck_tile::GroupedGemmArch::gfx938;
+        if(target == ck_tile::hcu_target_enum::gfx946)
+            return ck_tile::GroupedGemmArch::gfx946;
+        return ck_tile::GroupedGemmArch::unsupported;
+    }();
+    arch = cached_arch;
+    return arch != ck_tile::GroupedGemmArch::unsupported
+               ? CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1
+               : CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_ARCH_V1;
+}
+
+bool has_any_ck_grouped_gemm_env() noexcept
+{
+    if(environ == nullptr)
+        return false;
+    for(char** env = environ; *env != nullptr; ++env)
     {
-        arch = ck_tile::GroupedGemmArch::gfx936;
-        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
+        const char* s = *env;
+        if(s[0] == 'C' && s[1] == 'K' && s[2] == '_' && s[3] == 'T' &&
+           std::strncmp(s, "CK_TILE_GROUPED_GEMM_", 21) == 0)
+            return true;
     }
-    if(target == ck_tile::hcu_target_enum::gfx938)
-    {
-        arch = ck_tile::GroupedGemmArch::gfx938;
-        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
-    }
-    if(target == ck_tile::hcu_target_enum::gfx946)
-    {
-        arch = ck_tile::GroupedGemmArch::gfx946;
-        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
-    }
-    return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_ARCH_V1;
+    return false;
 }
 
 int convert_dimension(const ck_tile_hcu_grouped_gemm_dimension_v1& source,
@@ -411,92 +425,8 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
         return status;
     }
 
-    // Only explicit new decode requests can skip unrelated policy parsing.
-    // Read these existing switches once and keep every legacy fallback below.
-    const auto decode_switch = [](const char* enable, const char* disable) {
-        const char* e = std::getenv(enable);
-        const char* d = std::getenv(disable);
-        return e != nullptr && e[0] == '1' && e[1] == '\0' &&
-            !(d != nullptr && d[0] == '1' && d[1] == '\0');
-    };
-    const auto decode_default_on_switch = [](const char* enable, const char* disable) {
-        const char* d = std::getenv(disable);
-        if(d != nullptr && d[0] == '1' && d[1] == '\0')
-            return false;
-        const char* e = std::getenv(enable);
-        if(e != nullptr)
-            return e[0] == '1' && e[1] == '\0';
-        return true;
-    };
-    const auto decode_variant = [](const char* name, int maximum) {
-        const char* v = std::getenv(name);
-        if(v == nullptr) return 0;
-        if(v[0] < '0' || v[0] > '9') return -1;
-        int value = v[0] - '0';
-        if(v[1] != '\0')
-        {
-            if(value == 0 || v[1] < '0' || v[1] > '9' || v[2] != '\0') return -1;
-            value = value * 10 + v[1] - '0';
-        }
-        return value <= maximum ? value : -1;
-    };
-    policy.enable_bf16_nn_decode_mainline = decode_switch(
-        "CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_MAINLINE",
-        "CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_MAINLINE");
-    policy.bf16_nn_decode_mainline_variant = decode_variant(
-        "CK_TILE_GROUPED_GEMM_BF16_NN_DECODE_MAINLINE_VARIANT", 42);
-    policy.enable_bf16_nn_decode_short = decode_switch(
-        "CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_SHORT",
-        "CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_SHORT");
-    policy.bf16_nn_decode_short_variant = decode_variant(
-        "CK_TILE_GROUPED_GEMM_BF16_NN_DECODE_SHORT_VARIANT", 5);
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
-    const bool priority_decode_requested =
-        (policy.enable_bf16_nn_decode_mainline &&
-         policy.bf16_nn_decode_mainline_variant >= 6 &&
-         policy.bf16_nn_decode_mainline_variant <= 42) ||
-        (policy.enable_bf16_nn_decode_short &&
-         policy.bf16_nn_decode_short_variant >= 3 &&
-         policy.bf16_nn_decode_short_variant <= 5);
-    // A failed priority lookup is followed by the full legacy policy reader.
-    // Avoid that extra selector call when the new decode contract cannot match.
-    // This guard only removes impossible requests; the pure selector remains
-    // authoritative for every supported shape, variant and disable policy.
-    const bool priority_decode_common =
-        problem.arch == ck_tile::GroupedGemmArch::gfx936 &&
-        problem.data_type == ck_tile::GroupedGemmDataType::bf16 &&
-        problem.layout == ck_tile::GroupedGemmLayout::nn &&
-        problem.m.kind == ck_tile::GroupedGemmDimensionKind::common &&
-        problem.n.kind == ck_tile::GroupedGemmDimensionKind::common &&
-        problem.k.kind == ck_tile::GroupedGemmDimensionKind::common &&
-        !problem.may_have_empty_groups && !problem.group_lengths_are_ragged &&
-        problem.group_count >= 1 && problem.group_count <= 1024 &&
-        problem.m.extent >= 1 && problem.m.extent <= 256;
-    const bool priority_mainline_geometry = priority_decode_common &&
-        policy.enable_bf16_nn_decode_mainline && problem.m.extent <= 64 &&
-        problem.n.extent >= 1024 && problem.n.extent <= 4096 &&
-        problem.n.extent % 128 == 0 && problem.k.extent >= 2048 &&
-        problem.k.extent <= 8192 && problem.k.extent % 128 == 0 &&
-        (policy.bf16_nn_decode_mainline_variant != 42 || problem.m.extent >= 17);
-    const bool priority_short_geometry = priority_decode_common &&
-        policy.enable_bf16_nn_decode_short && problem.group_count <= 32 &&
-        problem.n.extent >= 128 && problem.n.extent <= 4096 &&
-        problem.n.extent % 128 == 0 && problem.k.extent >= 64 &&
-        problem.k.extent < 2048 && problem.k.extent % 32 == 0;
-    if(priority_decode_requested && (priority_mainline_geometry || priority_short_geometry) &&
-       decode_switch("CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_FAST_POLICY",
-                     "CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_FAST_POLICY"))
-    {
-        const auto priority_decode_candidate =
-            ck_tile::select_grouped_gemm_candidate(problem, policy);
-        const int priority_decode_id = static_cast<int>(priority_decode_candidate.instance_id);
-        if((priority_decode_id >= 6013 && priority_decode_id <= 6018) ||
-           (priority_decode_id >= 6020 && priority_decode_id <= 6035))
-            return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
-    }
-#endif
-
-    const auto disabled = source->policy_disable_flags;
+    const bool has_ck_env = has_any_ck_grouped_gemm_env();
+    const auto disabled   = source->policy_disable_flags;
     policy.enable_bw_family =
         (disabled & CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BW_FAMILY_V1) == 0;
     policy.enable_gfx936_v3 =
@@ -512,88 +442,183 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
         (disabled &
          CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BF16_TN_LOGICAL_K_TAIL_V1) == 0;
 
-    // CK-owned rollback switches. The selector itself is a pure function of
-    // Problem+Policy; env handling stays in this adapter so same-process A/B
-    // does not require the consumer to translate those names into flags.
-    if(!ck_tile_hcu_grouped_gemm_bf16_nn_fixed_srd_lds8_enabled())
-        policy.enable_gfx936_bf16_nn_promoted = false;
-    if(!ck_tile_hcu_grouped_gemm_bf16_tn_logical_k_tail_enabled())
-        policy.enable_bf16_tn_logical_k_tail = false;
+    if(has_ck_env)
+    {
+        // Only explicit new decode requests can skip unrelated policy parsing.
+        // Read these existing switches once and keep every legacy fallback below.
+        const auto decode_switch = [](const char* enable, const char* disable) {
+            const char* e = std::getenv(enable);
+            const char* d = std::getenv(disable);
+            return e != nullptr && e[0] == '1' && e[1] == '\0' &&
+                !(d != nullptr && d[0] == '1' && d[1] == '\0');
+        };
+        const auto decode_default_on_switch = [](const char* enable, const char* disable) {
+            const char* d = std::getenv(disable);
+            if(d != nullptr && d[0] == '1' && d[1] == '\0')
+                return false;
+            const char* e = std::getenv(enable);
+            if(e != nullptr)
+                return e[0] == '1' && e[1] == '\0';
+            return true;
+        };
+        const auto decode_variant = [](const char* name, int maximum) {
+            const char* v = std::getenv(name);
+            if(v == nullptr) return 0;
+            if(v[0] < '0' || v[0] > '9') return -1;
+            int value = v[0] - '0';
+            if(v[1] != '\0')
+            {
+                if(value == 0 || v[1] < '0' || v[1] > '9' || v[2] != '\0') return -1;
+                value = value * 10 + v[1] - '0';
+            }
+            return value <= maximum ? value : -1;
+        };
+        policy.enable_bf16_nn_decode_mainline = decode_switch(
+            "CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_MAINLINE",
+            "CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_MAINLINE");
+        policy.bf16_nn_decode_mainline_variant = decode_variant(
+            "CK_TILE_GROUPED_GEMM_BF16_NN_DECODE_MAINLINE_VARIANT", 42);
+        policy.enable_bf16_nn_decode_short = decode_switch(
+            "CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_SHORT",
+            "CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_SHORT");
+        policy.bf16_nn_decode_short_variant = decode_variant(
+            "CK_TILE_GROUPED_GEMM_BF16_NN_DECODE_SHORT_VARIANT", 5);
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
+        const bool priority_decode_requested =
+            (policy.enable_bf16_nn_decode_mainline &&
+             policy.bf16_nn_decode_mainline_variant >= 6 &&
+             policy.bf16_nn_decode_mainline_variant <= 42) ||
+            (policy.enable_bf16_nn_decode_short &&
+             policy.bf16_nn_decode_short_variant >= 3 &&
+             policy.bf16_nn_decode_short_variant <= 5);
+        const bool priority_decode_common =
+            problem.arch == ck_tile::GroupedGemmArch::gfx936 &&
+            problem.data_type == ck_tile::GroupedGemmDataType::bf16 &&
+            problem.layout == ck_tile::GroupedGemmLayout::nn &&
+            problem.m.kind == ck_tile::GroupedGemmDimensionKind::common &&
+            problem.n.kind == ck_tile::GroupedGemmDimensionKind::common &&
+            problem.k.kind == ck_tile::GroupedGemmDimensionKind::common &&
+            !problem.may_have_empty_groups && !problem.group_lengths_are_ragged &&
+            problem.group_count >= 1 && problem.group_count <= 1024 &&
+            problem.m.extent >= 1 && problem.m.extent <= 256;
+        const bool priority_mainline_geometry = priority_decode_common &&
+            policy.enable_bf16_nn_decode_mainline && problem.m.extent <= 64 &&
+            problem.n.extent >= 1024 && problem.n.extent <= 4096 &&
+            problem.n.extent % 128 == 0 && problem.k.extent >= 2048 &&
+            problem.k.extent <= 8192 && problem.k.extent % 128 == 0 &&
+            (policy.bf16_nn_decode_mainline_variant != 42 || problem.m.extent >= 17);
+        const bool priority_short_geometry = priority_decode_common &&
+            policy.enable_bf16_nn_decode_short && problem.group_count <= 32 &&
+            problem.n.extent >= 128 && problem.n.extent <= 4096 &&
+            problem.n.extent % 128 == 0 && problem.k.extent >= 64 &&
+            problem.k.extent < 2048 && problem.k.extent % 32 == 0;
+        if(priority_decode_requested && (priority_mainline_geometry || priority_short_geometry) &&
+           decode_switch("CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_FAST_POLICY",
+                         "CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_FAST_POLICY"))
+        {
+            const auto priority_decode_candidate =
+                ck_tile::select_grouped_gemm_candidate(problem, policy);
+            const int priority_decode_id = static_cast<int>(priority_decode_candidate.instance_id);
+            if((priority_decode_id >= 6013 && priority_decode_id <= 6018) ||
+               (priority_decode_id >= 6020 && priority_decode_id <= 6035))
+                return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
+        }
+#endif
 
-    // v7 NN / TN: opt-in, so the env switch is the ENABLE side here (the
-    // selector's own default is false). See
-    // grouped_gemm_bw_family_selected.hpp for the switch semantics.
-    policy.enable_bf16_v7_nn = ck_tile_hcu_grouped_gemm_bf16_v7_nn_enabled();
-    policy.enable_bf16_v8_tn = ck_tile_hcu_grouped_gemm_bf16_v8_tn_enabled();
-    policy.enable_bf16_v7_nn_m01_8 = ck_tile_hcu_grouped_gemm_bf16_v7_nn_m01_8_enabled();
-    const int small_n = ck_tile_hcu_grouped_gemm_bf16_v7_nn_small_m_tile_n();
-    policy.enable_bf16_v7_nn_small_m = small_n != 0;
-    policy.bf16_v7_nn_small_m_tile_n = small_n;
-    policy.enable_bf16_v7_nn_a_noslc = ck_tile_hcu_grouped_gemm_bf16_v7_nn_a_noslc_enabled();
-    policy.enable_bf16_v7_nn_swizzle = ck_tile_hcu_grouped_gemm_bf16_v7_nn_swizzle_enabled();
-    if(policy.enable_bf16_v7_nn_swizzle)
-    {
-        const int swizzle_cache =
-            decode_variant("CK_TILE_GROUPED_GEMM_BF16_V7_NN_SWIZZLE_CACHE", 2);
-        if(swizzle_cache == 1 || swizzle_cache == 2)
-            policy.bf16_v7_nn_swizzle_cache = swizzle_cache;
+        if(!ck_tile_hcu_grouped_gemm_bf16_nn_fixed_srd_lds8_enabled())
+            policy.enable_gfx936_bf16_nn_promoted = false;
+        if(!ck_tile_hcu_grouped_gemm_bf16_tn_logical_k_tail_enabled())
+            policy.enable_bf16_tn_logical_k_tail = false;
+
+        policy.enable_bf16_v7_nn = ck_tile_hcu_grouped_gemm_bf16_v7_nn_enabled();
+        policy.enable_bf16_v8_tn = ck_tile_hcu_grouped_gemm_bf16_v8_tn_enabled();
+        policy.enable_bf16_v7_nn_m01_8 = ck_tile_hcu_grouped_gemm_bf16_v7_nn_m01_8_enabled();
+        const int small_n = ck_tile_hcu_grouped_gemm_bf16_v7_nn_small_m_tile_n();
+        policy.enable_bf16_v7_nn_small_m = small_n != 0;
+        policy.bf16_v7_nn_small_m_tile_n = small_n;
+        policy.enable_bf16_v7_nn_a_noslc = ck_tile_hcu_grouped_gemm_bf16_v7_nn_a_noslc_enabled();
+        policy.enable_bf16_v7_nn_swizzle = ck_tile_hcu_grouped_gemm_bf16_v7_nn_swizzle_enabled();
+        if(policy.enable_bf16_v7_nn_swizzle)
+        {
+            const int swizzle_cache =
+                decode_variant("CK_TILE_GROUPED_GEMM_BF16_V7_NN_SWIZZLE_CACHE", 2);
+            if(swizzle_cache == 1 || swizzle_cache == 2)
+                policy.bf16_v7_nn_swizzle_cache = swizzle_cache;
+        }
+        policy.bf16_v7_nn_wasp_k64 = 0;
+        const char* wasp_k64_disable =
+            std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_WASP_K64");
+        const char* wasp_k64_enable =
+            std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_WASP_K64");
+        const int wasp_k64 =
+            wasp_k64_enable == nullptr
+                ? 1
+                : decode_variant("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_WASP_K64", 2);
+        if((wasp_k64 == 1 || wasp_k64 == 2) &&
+           !(wasp_k64_disable != nullptr && wasp_k64_disable[0] == '1' &&
+             wasp_k64_disable[1] == '\0'))
+        {
+            policy.bf16_v7_nn_wasp_k64 = wasp_k64;
+            const int wasp_cache =
+                decode_variant("CK_TILE_GROUPED_GEMM_BF16_V7_NN_WASP_CACHE", 2);
+            if(wasp_cache == 1 || wasp_cache == 2)
+                policy.bf16_v7_nn_wasp_cache = wasp_cache;
+        }
+        policy.enable_bf16_v7_nn_packed_tail = decode_default_on_switch(
+            "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_PACKED_TAIL",
+            "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_PACKED_TAIL");
+        policy.enable_bf16_v7_nn_wave_aligned = decode_default_on_switch(
+            "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_WAVE_ALIGNED",
+            "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_WAVE_ALIGNED");
+        const char* cache_walk = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_CACHE_WALK");
+        const char* cache_walk_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_CACHE_WALK");
+        if(cache_walk != nullptr && cache_walk[0] != '\0' && cache_walk[1] == '\0' &&
+           (cache_walk[0] == '1' || cache_walk[0] == '5' || cache_walk[0] == '8') &&
+           !(cache_walk_disable != nullptr && cache_walk_disable[0] == '1' && cache_walk_disable[1] == '\0'))
+            policy.bf16_v7_nn_cache_walk = cache_walk[0] - '0';
+        const char* tail_enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_N_TAIL");
+        const char* tail_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_N_TAIL");
+        policy.enable_bf16_v7_nn_tail128 = tail_enable != nullptr && (tail_enable[0] == '1' || tail_enable[0] == '2') && tail_enable[1] == '\0' &&
+            !(tail_disable != nullptr && tail_disable[0] == '1' && tail_disable[1] == '\0');
+        policy.bf16_v7_nn_tail_tile_n = tail_enable != nullptr && tail_enable[0] == '2' ? 256 : 128;
+        const char* cache_grid = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_CACHE_GRID");
+        const char* cache_grid_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_CACHE_GRID");
+        policy.enable_bf16_v7_nn_cache_grid = cache_grid != nullptr && cache_grid[0] == '1' && cache_grid[1] == '\0' &&
+            !(cache_grid_disable != nullptr && cache_grid_disable[0] == '1' && cache_grid_disable[1] == '\0');
+        const char* depth8_enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_DEPTH8");
+        const char* depth8_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_DEPTH8");
+        policy.enable_bf16_nn_decode_depth8 = depth8_enable != nullptr &&
+            depth8_enable[0] == '1' && depth8_enable[1] == '\0' &&
+            !(depth8_disable != nullptr && depth8_disable[0] == '1' && depth8_disable[1] == '\0');
+        const char* decode_enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_WAVE");
+        const char* decode_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_WAVE");
+        policy.enable_bf16_nn_decode_wave = decode_enable != nullptr &&
+            decode_enable[0] == '1' && decode_enable[1] == '\0' &&
+            !(decode_disable != nullptr && decode_disable[0] == '1' && decode_disable[1] == '\0');
+        const char* bvector_enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_BVECTOR");
+        const char* bvector_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_BVECTOR");
+        if(bvector_enable != nullptr && (bvector_enable[0] == '1' || bvector_enable[0] == '2') &&
+           bvector_enable[1] == '\0' &&
+           !(bvector_disable != nullptr && bvector_disable[0] == '1' && bvector_disable[1] == '\0'))
+            policy.bf16_nn_decode_bvector = bvector_enable[0] - '0';
+        const char* experiment = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_SMALL_M_EXPERIMENT");
+        const char* experiment_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_SMALL_M_EXPERIMENT");
+        const char* small_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_SMALL_M");
+        const auto experiment_is_disabled = [](const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; };
+        if(experiment != nullptr && experiment[0] >= '1' && experiment[0] <= '9' &&
+           experiment[1] == '\0' && !experiment_is_disabled(experiment_disable) && !experiment_is_disabled(small_disable))
+            policy.bf16_v7_nn_small_m_experiment = experiment[0] - '0';
     }
-    policy.bf16_v7_nn_wasp_k64 = 0;
-    const char* wasp_k64_disable =
-        std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_WASP_K64");
-    const char* wasp_k64_enable =
-        std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_WASP_K64");
-    const int wasp_k64 =
-        wasp_k64_enable == nullptr
-            ? 1
-            : decode_variant("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_WASP_K64", 2);
-    if((wasp_k64 == 1 || wasp_k64 == 2) &&
-       !(wasp_k64_disable != nullptr && wasp_k64_disable[0] == '1' &&
-         wasp_k64_disable[1] == '\0'))
+    else
     {
-        policy.bf16_v7_nn_wasp_k64 = wasp_k64;
-        const int wasp_cache =
-            decode_variant("CK_TILE_GROUPED_GEMM_BF16_V7_NN_WASP_CACHE", 2);
-        if(wasp_cache == 1 || wasp_cache == 2)
-            policy.bf16_v7_nn_wasp_cache = wasp_cache;
+        policy.enable_bf16_v7_nn_m01_8       = true;
+        policy.enable_bf16_v7_nn_swizzle     = true;
+        policy.bf16_v7_nn_wasp_k64           = 1;
+        policy.enable_bf16_v7_nn_packed_tail = true;
+        policy.enable_bf16_v7_nn_wave_aligned = true;
     }
-    policy.enable_bf16_v7_nn_packed_tail = decode_default_on_switch(
-        "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_PACKED_TAIL",
-        "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_PACKED_TAIL");
-    policy.enable_bf16_v7_nn_wave_aligned = decode_default_on_switch(
-        "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_WAVE_ALIGNED",
-        "CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_WAVE_ALIGNED");
-    const char* cache_walk = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_CACHE_WALK");
-    const char* cache_walk_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_CACHE_WALK");
-    if(cache_walk != nullptr && cache_walk[0] != '\0' && cache_walk[1] == '\0' &&
-       (cache_walk[0] == '1' || cache_walk[0] == '5' || cache_walk[0] == '8') &&
-       !(cache_walk_disable != nullptr && cache_walk_disable[0] == '1' && cache_walk_disable[1] == '\0'))
-        policy.bf16_v7_nn_cache_walk = cache_walk[0] - '0';
-    const char* tail_enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_N_TAIL");
-    const char* tail_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_N_TAIL");
-    policy.enable_bf16_v7_nn_tail128 = tail_enable != nullptr && (tail_enable[0] == '1' || tail_enable[0] == '2') && tail_enable[1] == '\0' &&
-        !(tail_disable != nullptr && tail_disable[0] == '1' && tail_disable[1] == '\0');
-    policy.bf16_v7_nn_tail_tile_n = tail_enable != nullptr && tail_enable[0] == '2' ? 256 : 128;
-    const char* cache_grid = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_CACHE_GRID");
-    const char* cache_grid_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_CACHE_GRID");
-    policy.enable_bf16_v7_nn_cache_grid = cache_grid != nullptr && cache_grid[0] == '1' && cache_grid[1] == '\0' &&
-        !(cache_grid_disable != nullptr && cache_grid_disable[0] == '1' && cache_grid_disable[1] == '\0');
-    const char* depth8_enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_DEPTH8");
-    const char* depth8_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_DEPTH8");
-    policy.enable_bf16_nn_decode_depth8 = depth8_enable != nullptr &&
-        depth8_enable[0] == '1' && depth8_enable[1] == '\0' &&
-        !(depth8_disable != nullptr && depth8_disable[0] == '1' && depth8_disable[1] == '\0');
-    const char* decode_enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_WAVE");
-    const char* decode_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_WAVE");
-    policy.enable_bf16_nn_decode_wave = decode_enable != nullptr &&
-        decode_enable[0] == '1' && decode_enable[1] == '\0' &&
-        !(decode_disable != nullptr && decode_disable[0] == '1' && decode_disable[1] == '\0');
-    const char* bvector_enable = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_NN_DECODE_BVECTOR");
-    const char* bvector_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_DECODE_BVECTOR");
-    if(bvector_enable != nullptr && (bvector_enable[0] == '1' || bvector_enable[0] == '2') &&
-       bvector_enable[1] == '\0' &&
-       !(bvector_disable != nullptr && bvector_disable[0] == '1' && bvector_disable[1] == '\0'))
-        policy.bf16_nn_decode_bvector = bvector_enable[0] - '0';
+
+
 #if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
     policy.enable_bf16_nn_decode_depth8 = false;
     policy.enable_bf16_nn_decode_mainline = false;
@@ -601,15 +626,6 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
     policy.enable_bf16_nn_decode_wave = false;
     policy.bf16_nn_decode_bvector = 0;
 #endif
-    // Local experimental adapter: no public ABI flags or shared provider header.
-    const char* experiment = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN_SMALL_M_EXPERIMENT");
-    const char* experiment_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_SMALL_M_EXPERIMENT");
-    const char* small_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN_SMALL_M");
-    const auto experiment_is_disabled = [](const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; };
-    if(experiment != nullptr && experiment[0] >= '1' && experiment[0] <= '9' &&
-       experiment[1] == '\0' && !experiment_is_disabled(experiment_disable) && !experiment_is_disabled(small_disable))
-        policy.bf16_v7_nn_small_m_experiment = experiment[0] - '0';
-
 
 #if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_GFX936_PROMOTED)
     // Do not name InstanceId 1001/1002 when this TU cannot dispatch them.
@@ -700,8 +716,9 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
         problem.group_count <= ck_tile::kGroupedGemmV7NnMaxGroups;
     if(!has_decode_or_small_m_override && common_bf16_nn && problem.m.extent > 256)
     {
-        const char* v7_disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN");
-        const char* v7_enable  = std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN");
+        const bool ck_env      = has_any_ck_grouped_gemm_env();
+        const char* v7_disable = ck_env ? std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_V7_NN") : nullptr;
+        const char* v7_enable  = ck_env ? std::getenv("CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN") : nullptr;
         const bool explicit_v7_off =
             (v7_disable != nullptr && v7_disable[0] == '1' && v7_disable[1] == '\0') ||
             (v7_enable != nullptr && !(v7_enable[0] == '1' && v7_enable[1] == '\0'));
@@ -764,13 +781,13 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
        (g == 6 && m == 64 && n == 4096 && k == 1536))
         return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k16_steady,
                        ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_k16_steady);
-    if((g == 8 && m == 128 && n == 4096 && k == 1536))
+    if((g == 8 || g == 16) && m == 128 && n == 4096 && k == 1536)
         return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail256,
                        ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_tail256);
     if((g == 8 && m == 128 && n == 6144 && k == 2048))
         return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_128x128_k32,
                        ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_128x128_k32);
-    if((g == 96 && m == 1 && n == 6144 && k == 7168))
+    if(n == 6144 && k == 7168 && ((g == 96 && m >= 1 && m <= 2) || (g == 48 && m == 1)))
         return {Bf16M128N256K16W8Id, static_cast<ck_tile::GroupedGemmSelectionReason>(6114)};
 
     // 1. Vector-aligned N tail (N % 128 != 0, N % 8 == 0): route directly to tail128/tail256
@@ -848,6 +865,11 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
         // Regime A: M in [192, 256]
         if(m >= 192)
         {
+            if(m == 256 && k >= 64 && k <= 1024 && k % 64 == 0 &&
+               ctas256 >= 80 && ctas256 <= 320 &&
+               ctas256 % 80 > 0 && ctas256 % 80 <= 40 && fits_v7())
+                return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_packed_tail,
+                           ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_packed_tail);
             if(((g == 4 && n == 2048 && k == 768) ||
                 (g == 64 && n == 1024 && k == 2048)) && fits_exp(128, 256))
                 return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail256,
@@ -1102,7 +1124,7 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
                                (n == 2048 && (gnt == 256 || (m >= 17 && gnt == 1024))))) ||
                 (k >= 4096 && n == 4096 &&
                  (gnt == 512 || (k == 7168 && (gnt == 384 || (g == 8 && m <= 2))))) ||
-                (k == 7168 && n == 6144 && gnt >= 576 && !(g == 96 && m == 1))))
+                (k == 7168 && n == 6144 && gnt >= 576 && !((g == 96 && m <= 2) || (g == 48 && m == 1)))))
                 return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k32,
                            ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_k32);
             if(fits_v7())
@@ -1242,11 +1264,27 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
         const auto tpg            = groups > ck_tile::kGroupedGemmV7ScalarScanMaxGroups
                                         ? static_cast<ck_tile::index_t>(tiles / groups)
                                         : 0;
-        const bool full_tile = !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
+        const bool common_dense = !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
             problem.m.kind == ck_tile::GroupedGemmDimensionKind::common &&
             problem.n.kind == ck_tile::GroupedGemmDimensionKind::common &&
+            problem.k.kind == ck_tile::GroupedGemmDimensionKind::common;
+        const bool full_tile = common_dense &&
             problem.m.extent > 0 && problem.m.extent % 128 == 0 &&
             problem.n.extent > 0 && problem.n.extent % 256 == 0;
+        if(common_dense && problem.n.extent == 6144 && problem.k.extent == 7168 &&
+           problem.m.extent >= 1 && problem.m.extent <= 32)
+        {
+            return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
+                device_args, groups, launch.num_cu, stream, tile_slots, tpg,
+                false, 7168, false, problem.m.extent == 1);
+        }
+        if(common_dense && groups == 4 && problem.m.extent == 128 &&
+           problem.n.extent == 4096 && problem.k.extent == 1536)
+        {
+            return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
+                device_args, groups, launch.num_cu, stream, tile_slots, tpg,
+                true, 1536, true, false);
+        }
         return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_device_args(
             device_args, groups, launch.num_cu, stream, tile_slots, tpg, full_tile);
     }
@@ -1328,7 +1366,8 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
             auto spec = v7_swizzle_launch::select_v7_nn_swizzle_spec(
                 problem.m.extent, problem.n.extent, problem.k.extent, launch.num_cu);
             v7_swizzle_launch::V7NnSwizzleSpec override_spec{};
-            if(v7_swizzle_launch::parse_v7_nn_swizzle_spec_override(
+            if(has_any_ck_grouped_gemm_env() &&
+               v7_swizzle_launch::parse_v7_nn_swizzle_spec_override(
                    std::getenv("CK_TILE_GROUPED_GEMM_BF16_V7_NN_SWIZZLE_SPEC"), override_spec))
             {
                 spec = override_spec;
@@ -1390,7 +1429,8 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
             auto spec = v7_swizzle_launch::select_v7_nn_swizzle_spec(
                 problem.m.extent, problem.n.extent, problem.k.extent, launch.num_cu);
             v7_swizzle_launch::V7NnSwizzleSpec override_spec{};
-            if(v7_swizzle_launch::parse_v7_nn_swizzle_spec_override(
+            if(has_any_ck_grouped_gemm_env() &&
+               v7_swizzle_launch::parse_v7_nn_swizzle_spec_override(
                    std::getenv("CK_TILE_GROUPED_GEMM_BF16_V7_NN_SWIZZLE_SPEC"), override_spec))
             {
                 spec = override_spec;
@@ -1415,7 +1455,8 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
             auto spec = v7_swizzle_launch::select_v7_nn_wasp_swizzle_spec(
                 problem.m.extent, problem.n.extent, launch.num_cu);
             v7_swizzle_launch::V7NnSwizzleSpec override_spec{};
-            if(v7_swizzle_launch::parse_v7_nn_swizzle_spec_override(
+            if(has_any_ck_grouped_gemm_env() &&
+               v7_swizzle_launch::parse_v7_nn_swizzle_spec_override(
                    std::getenv("CK_TILE_GROUPED_GEMM_BF16_V7_NN_SWIZZLE_SPEC"), override_spec))
             {
                 spec = override_spec;

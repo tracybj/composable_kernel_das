@@ -5,7 +5,7 @@
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_small_m_k32.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_small_m_k32_decode.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_small_m_k16_decode.hpp"
-template <int Kind, int FixedStages = 0, int FixedLda = 0, int FixedLdb = 0, int Waves = 4, bool EarlyB = false>
+template <int Kind, int FixedStages = 0, int FixedLda = 0, int FixedLdb = 0, int Waves = 4, bool EarlyB = false, bool SlcB = false, bool NarrowM = false>
 struct GemmConfigV7SmallExperiment : GemmConfigV7SmallM<128>
 {
     // K32 4-stage 128x128 & 128x256x16 8-wave occupy 48-64KB LDS (1 CTA/CU); others occupy <=32KB (2 CTAs/CU).
@@ -21,7 +21,7 @@ struct GemmConfigV7SmallExperiment : GemmConfigV7SmallM<128>
         std::conditional_t<Kind == 3, ck_tile::GemmPipelineV7SmallMK32<Problem, 64>,
         std::conditional_t<Kind == 4, ck_tile::GemmPipelineV7Square128Pgr4<Problem, 128>,
         std::conditional_t<Kind == 5, ck_tile::GemmPipelineV7M128K32<Problem, 128, false, FixedLda, FixedLdb, FixedStages>,
-        std::conditional_t<Kind == 6, ck_tile::GemmPipelineV7M128N256K16W8<Problem>,
+        std::conditional_t<Kind == 6, ck_tile::GemmPipelineV7M128N256K16W8<Problem, SlcB, FixedStages, NarrowM>,
                            ck_tile::GemmPipelineV7M128N128K16Miwt8x2<Problem, 128, false, FixedStages>>>>>>>;
 };
 namespace v7_small_experiment_launch {

@@ -608,7 +608,7 @@ struct V7RectK16W8Geometry
 using V7M128N256K16W8Geometry = V7RectK16W8Geometry<128, 256>;
 using V7M256N128K16W8Geometry = V7RectK16W8Geometry<256, 128>;
 
-template <typename Problem, bool M256_N128 = false>
+template <typename Problem, bool M256_N128 = false, bool kSlcB = false, int FixedStages = 0, bool kMLe32 = false>
 struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::conditional_t<M256_N128, V7M256N128K16W8Geometry, V7M128N256K16W8Geometry>, V7SmallMAccTile<std::conditional_t<M256_N128, V7M256N128K16W8Geometry, V7M128N256K16W8Geometry>>>
 {
     using G = std::conditional_t<M256_N128, V7M256N128K16W8Geometry, V7M128N256K16W8Geometry>;
@@ -643,7 +643,18 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
                                           uint32_t soffset,
                                           uint32_t m0)
     {
-        v7u::buffer_load_dwordx4_offen_lds(rsrc, vaddr, soffset, m0);
+        if constexpr(kSlcB)
+        {
+            asm volatile("s_mov_b32 m0, %[m0]\n\t"
+                         "buffer_load_dwordx4 %[v], %[rsrc], %[so] offen slc lds\n"
+                         :
+                         : [v] "v"(vaddr), [rsrc] "s"(rsrc), [so] "s"(soffset), [m0] "s"(m0)
+                         : "memory");
+        }
+        else
+        {
+            v7u::buffer_load_dwordx4_offen_lds(rsrc, vaddr, soffset, m0);
+        }
     }
 
     CK_TILE_DEVICE static void mmac_tile(AccTile& acc,
@@ -694,6 +705,42 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
     stage_step(Addr& s, AccTile& acc, AOpBank& a_bank, BOpBank& b_bank, int kt)
     {
         constexpr int kLoads = (kLoadA ? 1 : 0) + (kLoadB ? 1 : 0);
+        if constexpr(FixedStages >= 16)
+        {
+            if constexpr(kSteady)
+            {
+                v7sm::read_b<G, kReadSlot>(s.b_rb, b_bank[kBankNext]);
+                v7sq::read_a<G, kReadSlot>(s.a_rd, a_bank[kBankNext]);
+                issue_loads<kLoadA, kLoadB>(s, kt + G::kPrefetchDist, kLoadSlot);
+                v7u::wait_lds_data_arrived<false>(G::kReadsPerStage);
+                mmac_tile(acc, a_bank, b_bank, kBankCur);
+                v7u::wait_all_buffer_data_arrived<false>(kLoads);
+                if constexpr(kBarrier)
+                    v7u::wait_all_warp_arrived();
+            }
+            else
+            {
+                const bool do_read = (kt + 2) < FixedStages;
+                if(do_read)
+                {
+                    v7sm::read_b<G, kReadSlot>(s.b_rb, b_bank[kBankNext]);
+                    v7sq::read_a<G, kReadSlot>(s.a_rd, a_bank[kBankNext]);
+                    v7u::wait_lds_data_arrived<false>(G::kReadsPerStage);
+                }
+                else
+                {
+                    v7u::wait_lds_data_arrived<false>(0);
+                }
+                mmac_tile(acc, a_bank, b_bank, kBankCur);
+                if(do_read)
+                {
+                    v7u::wait_all_buffer_data_arrived<false>(0);
+                    if constexpr(kBarrier)
+                        v7u::wait_all_warp_arrived();
+                }
+            }
+            return;
+        }
         const int kStage     = (kt + G::kPrefetchDist < s.n_stages) ? kt + G::kPrefetchDist : 0;
         if constexpr(kSteady)
         {
@@ -751,6 +798,37 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
         }
         wait_all_warp_arrived();
 
+        if constexpr(FixedStages >= 16)
+        {
+            constexpr int kSteadyCyclesEnd =
+                ((FixedStages - (int)G::kPrefetchDist) / (int)G::kPhaseCycle) * (int)G::kPhaseCycle;
+#pragma unroll 1
+            for(int kt = 0; kt < kSteadyCyclesEnd; kt += (int)G::kPhaseCycle)
+            {
+                stage_step<kLoadA, kLoadB, 0>(S, acc, a_bank, b_bank, kt + 0);
+                stage_step<kLoadA, kLoadB, 1>(S, acc, a_bank, b_bank, kt + 1);
+                stage_step<kLoadA, kLoadB, 2>(S, acc, a_bank, b_bank, kt + 2);
+                stage_step<kLoadA, kLoadB, 3>(S, acc, a_bank, b_bank, kt + 3);
+                stage_step<kLoadA, kLoadB, 4>(S, acc, a_bank, b_bank, kt + 4);
+                stage_step<kLoadA, kLoadB, 5>(S, acc, a_bank, b_bank, kt + 5);
+                stage_step<kLoadA, kLoadB, 6>(S, acc, a_bank, b_bank, kt + 6);
+                stage_step<kLoadA, kLoadB, 7>(S, acc, a_bank, b_bank, kt + 7);
+                stage_step<kLoadA, kLoadB, 8>(S, acc, a_bank, b_bank, kt + 8);
+                stage_step<kLoadA, kLoadB, 9>(S, acc, a_bank, b_bank, kt + 9);
+                stage_step<kLoadA, kLoadB, 10>(S, acc, a_bank, b_bank, kt + 10);
+                stage_step<kLoadA, kLoadB, 11, false>(S, acc, a_bank, b_bank, kt + 11);
+                wait_all_warp_arrived();
+            }
+            static_for<0, FixedStages - kSteadyCyclesEnd, 1>{}([&](auto ti) {
+                constexpr int kOff         = decltype(ti)::value;
+                constexpr int kKt          = kSteadyCyclesEnd + kOff;
+                constexpr bool kSteadyStep = (kKt + (int)G::kPrefetchDist) < FixedStages;
+                stage_step<kLoadA, kLoadB, kOff % 12, true, kSteadyStep>(
+                    S, acc, a_bank, b_bank, kKt);
+            });
+            return;
+        }
+
         int kt = 0;
 #pragma unroll 1
         for(bool go = (kt + (int)G::kPhaseCycle + 2 <= S.n_stages); go;)
@@ -805,7 +883,7 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
             acc.v[i] = vec4_fp32{0, 0, 0, 0};
 
         Addr S;
-        S.n_stages       = (int)(p.k / G::kStageK);
+        S.n_stages       = FixedStages > 0 ? FixedStages : (int)(p.k / G::kStageK);
         S.b_stride_bytes = (int)p.b_stride * 2;
         S.m0_a_base      = __builtin_amdgcn_readfirstlane((uint32_t)(wid * 1024));
         S.m0_b_base      = __builtin_amdgcn_readfirstlane((uint32_t)(G::kLdsBytesA + wid * 1024));
@@ -881,16 +959,26 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
         }
         else
         {
-            if(wid < 4)
-                run_loop<true, true>(S, acc, a_bank, b_bank);
+            if constexpr(kMLe32)
+            {
+                if(__builtin_amdgcn_readfirstlane(wid) == 0)
+                    run_loop<true, true>(S, acc, a_bank, b_bank);
+                else
+                    run_loop<false, true>(S, acc, a_bank, b_bank);
+            }
             else
-                run_loop<false, true>(S, acc, a_bank, b_bank);
+            {
+                if(wid < 4)
+                    run_loop<true, true>(S, acc, a_bank, b_bank);
+                else
+                    run_loop<false, true>(S, acc, a_bank, b_bank);
+            }
         }
     }
 };
 
-template <typename Problem>
-using GemmPipelineV7M128N256K16W8 = Bf16NNMatrixPipeline<Bf16NNScheduleV7RectK16W8<Problem, false>>;
+template <typename Problem, bool kSlcB = false, int FixedStages = 0, bool kMLe32 = false>
+using GemmPipelineV7M128N256K16W8 = Bf16NNMatrixPipeline<Bf16NNScheduleV7RectK16W8<Problem, false, kSlcB, FixedStages, kMLe32>>;
 
 template <typename Problem>
 using GemmPipelineV7M256N128K16W8 = Bf16NNMatrixPipeline<Bf16NNScheduleV7RectK16W8<Problem, true>>;

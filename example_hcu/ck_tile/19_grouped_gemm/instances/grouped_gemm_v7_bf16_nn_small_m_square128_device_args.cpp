@@ -212,6 +212,37 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x128_k32_device_ar
         device_args, group_count, tile_slots, tiles_per_group, stream);
 }
 
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
+    void* device_args, int group_count, std::uint32_t num_cu, hipStream_t stream,
+    std::uint64_t tile_slots, ck_tile::index_t tiles_per_group,
+    bool full_tile, int fixed_k, bool slc_b, bool m_le32) {
+    (void)num_cu;
+    if (device_args == nullptr || group_count <= 0 ||
+        group_count > ck_tile::kGroupedGemmV7NnMaxGroups || tile_slots == 0) return -1;
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    if (fixed_k == 7168 && !full_tile) {
+        if (m_le32)
+            return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6, 448, 0, 0, 4, false, false, true>,
+                Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false>(
+                    device_args, group_count, tile_slots, tiles_per_group, stream);
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6, 448, 0, 0, 4, false, false, false>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
+    }
+    if (fixed_k == 1536 && full_tile && slc_b) {
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6, 96, 0, 0, 4, false, true, false>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
+    }
+    if (full_tile)
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
+    return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6>,
+        Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t>(
+        device_args, group_count, tile_slots, tiles_per_group, stream);
+}
+
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_device_args(
     void* device_args, int group_count, std::uint32_t num_cu, hipStream_t stream,
     std::uint64_t tile_slots, ck_tile::index_t tiles_per_group, bool full_tile) {

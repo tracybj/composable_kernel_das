@@ -997,8 +997,8 @@ int main()
         swizzle_pass &= expect_selection(slc_probe, 7040, "v7_swizzle_zero_env_slc");
         swizzle_pass &= expect_selection(noslc_probe, 7041, "v7_swizzle_zero_env_noslc");
         swizzle_pass &= expect_selection(prefill_m300_probe, 5002, "v7_swizzle_m_below_512_fallback");
-        swizzle_pass &= expect_selection(decode_probe, 5007, "v7_decode_boundary_m256_stays_decode");
-        swizzle_pass &= expect_selection(decode_k6022_probe, 6022, "v7_decode_zero_env_mainline");
+        swizzle_pass &= expect_selection(decode_probe, 5006, "v7_decode_boundary_m256_stays_decode");
+        swizzle_pass &= expect_selection(decode_k6022_probe, 6113, "v7_decode_zero_env_mainline");
         swizzle_cases += 5;
 
         swizzle_pass &= ::setenv(enable, "1", 1) == 0;
