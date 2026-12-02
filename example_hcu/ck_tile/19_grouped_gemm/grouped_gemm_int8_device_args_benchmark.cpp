@@ -49,6 +49,37 @@ struct Event
 };
 size_t rounded(size_t n, size_t a) { return (n + a - 1) / a * a; }
 
+// One thread builds the two public v2 argument records for each uniform NN group.
+__global__ void build_int8_device_args(ck_tile::GemmTransKernelArg* args,
+                                     ck_tile_hcu_grouped_gemm_scales_v2* scales,
+                                     const signed char* a,
+                                     const signed char* b,
+                                     uint16_t* c,
+                                     const float* scale_a,
+                                     const float* scale_b,
+                                     size_t a_stride,
+                                     size_t b_stride,
+                                     size_t c_stride,
+                                     size_t sa_stride,
+                                     size_t sb_stride,
+                                     int groups,
+                                     int m,
+                                     int n,
+                                     int k)
+{
+    const size_t group = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if(group >= static_cast<size_t>(groups))
+        return;
+
+    const ck_tile::UniversalGemmKernelArgs<1, 1, 0> karg{
+        {a + group * a_stride}, {b + group * b_stride}, {}, c + group * c_stride,
+        m, n, k, {k}, {n}, {}, n, 1};
+    __builtin_memcpy(&args[group].group_karg, &karg, sizeof(karg));
+    args[group].block_start = 0;
+    args[group].block_end   = 0;
+    scales[group] = {scale_a + group * sa_stride, scale_b + group * sb_stride};
+}
+
 // Independent IEEE FP16 RNE reference. The toolchain's host float_to_fp16_hip
 // helper truncates finite mantissas; the GPU v_cvt_f16_f32 instruction rounds.
 uint16_t reference_fp16_rne(float value)
@@ -90,20 +121,21 @@ int run_int8(const std::map<std::string, std::string>& options)
     };
     const int g = integer("groups", 4), m = integer("m", 32), n = integer("n", 1024),
               k      = integer("k", 2048);
-    const int warmup = integer("warmup", 10), samples = integer("samples", 40),
-              lps       = integer("launches-per-sample", 1);
+    const int warmup = integer("warmup", 10), samples = integer("samples", 30);
     const bool validate = integer("validate", 1) != 0, timing = integer("time", 1) != 0;
+    const int include_args_build = integer("include-args-build", 1);
     const int repeats             = integer("correctness-repeats", 3),
               validation_elements = integer("validation-elements", 4096);
-    if(g < 1 || m < 1 || n < 1 || k < 1 || warmup < 0 || samples < 1 || lps < 1 || repeats < 1 ||
+    if(g < 1 || m < 1 || n < 1 || k < 1 || warmup < 0 || samples < 1 || repeats < 1 ||
        validation_elements < 0)
         throw std::runtime_error("invalid dimensions or sampling options");
     if(text("layout", "NN") != "NN" || text("scale", "rowcol") != "rowcol" ||
-       text("backend", "ck") != "ck" || integer("include-args-build", 0) != 0 ||
+       text("backend", "ck") != "ck" ||
        !text("group-lengths", "").empty() || integer("allow-empty-groups", 0) != 0 ||
        integer("variable-capacity", 0) != 0)
-        throw std::runtime_error("INT8 v2 currently requires uniform NN, rowcol scale, backend=ck, "
-                                 "include-args-build=0");
+        throw std::runtime_error("INT8 v2 currently requires uniform NN, rowcol scale and backend=ck");
+    if(include_args_build != 0 && include_args_build != 1)
+        throw std::runtime_error("--include-args-build expects 0 or 1");
 
     ck_tile_hcu_grouped_gemm_problem_v2 problem{};
     problem.struct_size      = sizeof(problem);
@@ -132,7 +164,8 @@ int run_int8(const std::map<std::string, std::string>& options)
     api_check(ck_tile_hcu_grouped_gemm_query_instance_v2(selection.instance_id, &info));
     std::cout << "CONFIG dtype=int8 layout=NN groups=" << g << " m=" << m << " n=" << n
               << " k=" << k << " output_dtype=" << text("output-dtype", "bf16")
-              << " scale=rowcol include_args_build=0 stream=caller_nondefault" << std::endl;
+              << " scale=rowcol include_args_build=" << include_args_build
+              << " stream=caller_nondefault" << std::endl;
     std::cout << "SELECT instance_id=" << selection.instance_id
               << " instance_name=" << selection.instance_name
               << " contract_flags=" << info.contract_flags << std::endl;
@@ -150,34 +183,31 @@ int run_int8(const std::map<std::string, std::string>& options)
     std::vector<uint16_t> c(g * c_stride, Sentinel);
     ck_tile::DeviceMem da(a.size()), db(b.size()), dc(c.size() * sizeof(uint16_t));
     ck_tile::DeviceMem dsa(sa.size() * sizeof(float)), dsb(sb.size() * sizeof(float));
-    std::vector<ck_tile::GemmTransKernelArg> descriptors;
-    descriptors.reserve(g);
-    std::vector<ck_tile_hcu_grouped_gemm_scales_v2> scales;
-    scales.reserve(g);
-    for(int group = 0; group < g; ++group)
-    {
-        ck_tile::UniversalGemmKernelArgs<1, 1, 0> arg{
-            {static_cast<const signed char*>(da.GetDeviceBuffer()) + group * a_stride},
-            {static_cast<const signed char*>(db.GetDeviceBuffer()) + group * b_stride},
-            {},
-            static_cast<uint16_t*>(dc.GetDeviceBuffer()) + group * c_stride + Guard,
+    ck_tile::DeviceMem dargs(static_cast<size_t>(g) * sizeof(ck_tile::GemmTransKernelArg));
+    ck_tile::DeviceMem dscales(static_cast<size_t>(g) * sizeof(ck_tile_hcu_grouped_gemm_scales_v2));
+    Stream stream;
+    constexpr unsigned Threads = 256;
+    const unsigned blocks      = (static_cast<unsigned>(g) - 1) / Threads + 1;
+    auto build_args = [&] {
+        build_int8_device_args<<<blocks, Threads, 0, stream.value>>>(
+            static_cast<ck_tile::GemmTransKernelArg*>(dargs.GetDeviceBuffer()),
+            static_cast<ck_tile_hcu_grouped_gemm_scales_v2*>(dscales.GetDeviceBuffer()),
+            static_cast<const signed char*>(da.GetDeviceBuffer()),
+            static_cast<const signed char*>(db.GetDeviceBuffer()),
+            static_cast<uint16_t*>(dc.GetDeviceBuffer()) + Guard,
+            static_cast<const float*>(dsa.GetDeviceBuffer()),
+            static_cast<const float*>(dsb.GetDeviceBuffer()),
+            a_stride,
+            b_stride,
+            c_stride,
+            sa_stride,
+            sb_stride,
+            g,
             m,
             n,
-            k,
-            {k},
-            {n},
-            {},
-            n,
-            1};
-        descriptors.emplace_back(std::move(arg), 0, 0);
-        scales.push_back({static_cast<const float*>(dsa.GetDeviceBuffer()) + group * sa_stride,
-                          static_cast<const float*>(dsb.GetDeviceBuffer()) + group * sb_stride});
-    }
-    ck_tile::DeviceMem dargs(descriptors.size() * sizeof(ck_tile::GemmTransKernelArg));
-    ck_tile::DeviceMem dscales(scales.size() * sizeof(scales[0]));
-    dargs.ToDevice(descriptors.data());
-    dscales.ToDevice(scales.data());
-    Stream stream;
+            k);
+        hip_check(hipGetLastError());
+    };
     ck_tile_hcu_grouped_gemm_launch_v2 launch{};
     launch.struct_size        = sizeof(launch);
     launch.abi_version        = 2;
@@ -189,8 +219,13 @@ int run_int8(const std::map<std::string, std::string>& options)
     launch.launch.expected_instance_id = selection.instance_id;
     launch.launch.stream               = stream.value;
     launch.launch.num_cu               = integer("num-cu", 0);
-    auto call                          = [&]() {
+    auto launch_gemm                   = [&] {
         api_check(ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &launch, nullptr));
+    };
+    auto launch_ck = [&] {
+        if(include_args_build)
+            build_args();
+        launch_gemm();
     };
     auto fill = [&](int seed) {
         for(size_t i = 0; i < a.size(); ++i)
@@ -209,6 +244,7 @@ int run_int8(const std::map<std::string, std::string>& options)
         dc.ToDevice(c.data());
     };
     fill(0);
+    build_args();
 
     if(integer("contract-tests", 1))
     {
@@ -264,9 +300,11 @@ int run_int8(const std::map<std::string, std::string>& options)
     }
     if(integer("capture", 1))
     {
+        // Check the run ABI with ready device arguments.
+        hip_check(hipStreamSynchronize(stream.value));
         hipGraph_t graph{};
         hip_check(hipStreamBeginCapture(stream.value, hipStreamCaptureModeGlobal));
-        call();
+        launch_gemm();
         hip_check(hipStreamEndCapture(stream.value, &graph));
         size_t nodes = 0;
         hip_check(hipGraphGetNodes(graph, nullptr, &nodes));
@@ -278,7 +316,7 @@ int run_int8(const std::map<std::string, std::string>& options)
     for(int repeat = 0; validate && repeat < repeats; ++repeat)
     {
         fill(repeat);
-        call();
+        launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
         dc.FromDevice(c.data());
         size_t checked = 0, failed = 0;
@@ -322,20 +360,19 @@ int run_int8(const std::map<std::string, std::string>& options)
     if(timing)
     {
         for(int i = 0; i < warmup; ++i)
-            call();
+            launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
         Event start, stop;
         std::vector<float> times;
         for(int sample = 0; sample < samples; ++sample)
         {
             hip_check(hipEventRecord(start.value, stream.value));
-            for(int i = 0; i < lps; ++i)
-                call();
+            launch_ck();
             hip_check(hipEventRecord(stop.value, stream.value));
             hip_check(hipEventSynchronize(stop.value));
             float ms;
             hip_check(hipEventElapsedTime(&ms, start.value, stop.value));
-            times.push_back(ms / lps);
+            times.push_back(ms);
         }
         std::sort(times.begin(), times.end());
         const float median = times.size() % 2
@@ -378,7 +415,6 @@ int run_grouped_gemm_int8_device_args_benchmark(int argc, char* argv[])
                                                     "output-dtype",
                                                     "warmup",
                                                     "samples",
-                                                    "launches-per-sample",
                                                     "validate",
                                                     "correctness-repeats",
                                                     "validation-elements",

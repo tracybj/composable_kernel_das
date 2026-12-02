@@ -67,7 +67,8 @@ int problem_variant(const ck_tile_hcu_grouped_gemm_problem_v2* p, int& variant)
        q.n.extent * q.k.extent > std::numeric_limits<int>::max() ||
        q.m.extent * q.n.extent > std::numeric_limits<int>::max())
         return Unsupported;
-    if(ck_tile::get_hcu_target_enum() != ck_tile::hcu_target_enum::gfx936)
+    static const auto target = ck_tile::get_hcu_target_enum();
+    if(target != ck_tile::hcu_target_enum::gfx936)
         return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_ARCH_V1;
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
     variant = ck_tile_hcu_grouped_gemm_int8_nn_resolve_variant(q.group_count,

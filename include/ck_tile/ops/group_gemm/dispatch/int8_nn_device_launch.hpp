@@ -37,12 +37,23 @@ inline float launch_int8_nn_grid(const Int8NNInspectLaunch& args, const stream_c
     return 0;
 }
 
+template <class P, class = void>
+struct Int8NNMinBlocksPerCu
+{
+    static constexpr int value = 1;
+};
+template <class P>
+struct Int8NNMinBlocksPerCu<P, std::void_t<decltype(P::kMinBlocksPerCu)>>
+{
+    static constexpr int value = P::kMinBlocksPerCu;
+};
+
 template <class Pipeline>
 inline float launch_int8_nn_grid(const Int8NNDeviceLaunch& args, const stream_config& stream)
 {
     using Grid = Int8NNGemmKernel<Pipeline>;
     return launch_kernel(stream,
-                         make_kernel<Grid::kBlockSize, 1>(
+                         make_kernel<Grid::kBlockSize, Int8NNMinBlocksPerCu<Pipeline>::value>(
                              Int8NNDeviceArgsKernel<Pipeline>{},
                              Grid::GridSize(args.groups, args.summary.m, args.summary.n),
                              Grid::BlockSize(),

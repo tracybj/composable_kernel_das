@@ -56,8 +56,28 @@ struct DefaultWavePrivateOptions
     static constexpr bool ScaledPairLoad = false;
     static constexpr bool VectorLoadA    = false;
     static constexpr bool PairK          = false;
-    static constexpr int  EpilogueMode   = 0;
     static constexpr bool PreloadScale   = true;
+    static constexpr bool FullTileOutput = false;
+    static constexpr bool FullTileInput  = false;
+    static constexpr int WaveSlots = 4;
+    static constexpr bool ReverseOddGroupTiles = false;
+    static constexpr bool PairReductionStores = false;
+    static constexpr bool IssueAFirst = false;
+    static constexpr bool SlcC = false;
+    static constexpr int FixedIters = 0;
+    static constexpr bool HalfReductionLds = false;
+    static constexpr int MinBlocksPerCu = 1;
+    static constexpr bool WideStore8 = false;
+};
+
+struct FullTileWavePrivateOptions : DefaultWavePrivateOptions
+{
+    static constexpr bool FullTileOutput = true;
+};
+
+struct AlignedFullTileWaveOptions : FullTileWavePrivateOptions
+{
+    static constexpr bool FullTileInput = true;
 };
 
 struct ScaledPairDecodeOptions : DefaultWavePrivateOptions
@@ -65,12 +85,50 @@ struct ScaledPairDecodeOptions : DefaultWavePrivateOptions
     static constexpr bool ScaledPairLoad = true;
 };
 
-template <bool VectorA_ = true, bool PairK_ = false, int EpilogueMode_ = 0>
+struct ReverseNPairedReductionOptions : ScaledPairDecodeOptions
+{
+    static constexpr bool ReverseOddGroupTiles = true;
+    static constexpr bool PairReductionStores = true;
+};
+
+template <bool VectorA_ = true, bool PairK_ = false>
 struct VectorADecodeOptions : DefaultWavePrivateOptions
 {
     static constexpr bool VectorLoadA  = VectorA_;
     static constexpr bool PairK        = PairK_;
-    static constexpr int  EpilogueMode = EpilogueMode_;
+};
+
+struct FullTileVectorAWaveOptions : VectorADecodeOptions<true>
+{
+    static constexpr bool FullTileOutput = true;
+};
+
+struct FullTileVectorAFirstWaveOptions : FullTileVectorAWaveOptions
+{
+    static constexpr bool IssueAFirst = true;
+    static constexpr bool PairReductionStores = true;
+    static constexpr bool FullTileInput = true;
+};
+
+template <int FixedIters_, bool SlcC_, bool Wide8_ = false, bool RevOdd_ = false>
+struct FastM32N128WaveOptions : FullTileVectorAFirstWaveOptions
+{
+    static constexpr int FixedIters = FixedIters_;
+    static constexpr bool SlcC = SlcC_;
+    static constexpr bool WideStore8 = Wide8_;
+    static constexpr bool ReverseOddGroupTiles = RevOdd_;
+};
+
+template <int Slots_, int FixedIters_, bool SlcC_, int MinBlocks_, bool HalfRed_, bool AFirst_ = false>
+struct HighOccScaledPairOptions : ReverseNPairedReductionOptions
+{
+    static constexpr int WaveSlots = Slots_;
+    static constexpr int FixedIters = FixedIters_;
+    static constexpr bool SlcC = SlcC_;
+    static constexpr bool HalfReductionLds = HalfRed_;
+    static constexpr int MinBlocksPerCu = MinBlocks_;
+    static constexpr bool FullTileInput = true;
+    static constexpr bool IssueAFirst = AFirst_;
 };
 
 // Configuration values shared by the launcher, partitioner and device code.
@@ -136,6 +194,27 @@ struct Int8NNDecode64Options
     static constexpr int Band = TileBand;
     static constexpr int StoreColumns = Columns;
     static constexpr int Slots = 4;
+    static constexpr bool SetPriority = true;
+};
+
+template <int TileBand, int StoreWidth>
+struct Int8NNDecode64NoPriorityOptions : Int8NNDecode64Options<TileBand, StoreWidth>
+{
+    static constexpr bool SetPriority = false;
+};
+
+template <int Columns, bool Priority>
+struct CompactDecode64Options : Int8NNDecode64Options<1, Columns>
+{
+    static constexpr int Slots = 2;
+    static constexpr bool SetPriority = Priority;
+};
+
+template <int SlotCount>
+struct CompactDecodeWaveOptions : DefaultWavePrivateOptions
+{
+    static_assert(SlotCount == 2 || SlotCount == 3);
+    static constexpr int WaveSlots = SlotCount;
 };
 
 template <int TileBand, bool UseSlcB, class Schedule = DefaultWavePrivateOptions>
@@ -143,7 +222,7 @@ struct Int8NNWaveOptions : Schedule
 {
     static constexpr int Band = TileBand;
     static constexpr bool SlcB = UseSlcB;
-    static constexpr int Slots = 4;
+    static constexpr int Slots = Schedule::WaveSlots;
 };
 
 } // namespace ck_tile

@@ -1098,7 +1098,7 @@ struct Int8NNMatrixPipeline
     }
 };
 
-// BK=64 4-Slot Direct-to-LDS Matrix Pipeline for Decode M=1..256 (64x128x64 & 128x128x64)
+// BK=64 Direct-to-LDS decode with 32, 64 or 128 rows per tile.
 template <class Problem>
 struct Int8NNDecodeMatrix64Pipeline
 {
@@ -1116,6 +1116,7 @@ struct Int8NNDecodeMatrix64Pipeline
     using Config = typename Problem::Options;
     static constexpr int Band = Config::Band, StoreColumns = Config::StoreColumns;
     static constexpr int Slots = Config::Slots;
+    static_assert(Slots == 2 || Slots == 4);
     static_assert(BK == 2 * Tile::kWarpK);
     static constexpr int BFragmentsPerRead = Native::BFragmentsPerMatrixRead;
     static constexpr int BHalfBytes = Tile::kWarpK * BN;
@@ -1123,12 +1124,12 @@ struct Int8NNDecodeMatrix64Pipeline
     static constexpr int BBytes     = BK * BN;
     static constexpr int StageBytes = ABytes + BBytes;
     static constexpr int LdsBytes   = Slots * StageBytes;
-    static constexpr int ALoads     = ABytes / BlockLoadBytes;
+    static constexpr int ALoads     = (ABytes + BlockLoadBytes - 1) / BlockLoadBytes;
     static constexpr int BLoads     = BBytes / BlockLoadBytes;
     static constexpr int Loads      = ALoads + BLoads;
     static constexpr int TwoLoads   = 2 * Loads;
     static constexpr int Reads      = 2 * (RM + RN / BFragmentsPerRead);
-    static_assert(Threads == 256 && BN == 128 && (BM == 64 || BM == 128));
+    static_assert(Threads == 256 && BN == 128 && (BM == 32 || BM == 64 || BM == 128));
     static_assert(ALoads >= 1 && BLoads == 2);
     using V2 = ext_vector_t<int, 2>;
     using V4 = ext_vector_t<int, 4>;
@@ -1188,7 +1189,11 @@ struct Int8NNDecodeMatrix64Pipeline
 #pragma unroll
             for (int q = 0; q < ALoads; ++q)
             {
-                direct_load_scalar(ar, a_vaddr[q], a_soff, a_lds + slot_off + q * BlockLoadBytes);
+                if constexpr (ABytes % BlockLoadBytes == 0)
+                    direct_load_scalar(ar, a_vaddr[q], a_soff, a_lds + slot_off + q * BlockLoadBytes);
+                else if (q != ALoads - 1 || wave * WaveLoadBytes < ABytes % BlockLoadBytes)
+                    direct_load_scalar(ar, a_vaddr[q], a_soff,
+                                       a_lds + slot_off + q * BlockLoadBytes);
             }
             direct_load_scalar(br, b_vaddr, b_soff, b_lds + slot_off);
             direct_load_scalar(br, b_vaddr, b_soff + b_half, b_lds + slot_off + BHalfBytes);
@@ -1242,7 +1247,8 @@ struct Int8NNDecodeMatrix64Pipeline
         };
 
         auto compute = [&](V2(&av0)[RM], V2(&av1)[RM], V2(&bv0)[RN], V2(&bv1)[RN]) {
-            asm volatile("s_setprio 1" ::: "memory");
+            if constexpr (Config::SetPriority)
+                asm volatile("s_setprio 1" ::: "memory");
 #pragma unroll
             for (int r = 0; r < RM; ++r)
             {
@@ -1257,16 +1263,43 @@ struct Int8NNDecodeMatrix64Pipeline
                 for (int c = 0; c < RN; ++c)
                     WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][c], av1[r], bv1[c]);
             }
-            asm volatile("s_setprio 0" ::: "memory");
+            if constexpr (Config::SetPriority)
+                asm volatile("s_setprio 0" ::: "memory");
         };
 
+        // With a half-block A load, the B-only waves issue one fewer VM operation per slot.
+        auto wait_loads = [&](auto count) {
+            constexpr int count_stages = decltype(count)::value;
+            if constexpr (ABytes % BlockLoadBytes != 0)
+            {
+                if (wave * WaveLoadBytes >= ABytes % BlockLoadBytes)
+                {
+                    asm volatile("s_waitcnt vmcnt(%0)" : : "n"(count_stages * (Loads - 1)) : "memory");
+                    return;
+                }
+            }
+            asm volatile("s_waitcnt vmcnt(%0)" : : "n"(count_stages * Loads) : "memory");
+        };
         const int stages = d.k / BK;
         V2 av0[2][RM], av1[2][RM], bv0[2][RN], bv1[2][RN];
         load(0, 0);
         load(1, 1);
-        load(2, 2);
-        load(3, 3);
-        asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier" ::"n"(TwoLoads) : "memory");
+        if constexpr (Slots == 4)
+        {
+            load(2, 2);
+            load(3, 3);
+        }
+        if constexpr (Slots == 2)
+        {
+            asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier" ::: "memory");
+        }
+        else if constexpr (ABytes % BlockLoadBytes == 0)
+            asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier" ::"n"(TwoLoads) : "memory");
+        else
+        {
+            wait_loads(number<2>{});
+            asm volatile("s_barrier" ::: "memory");
+        }
         read_fixed(number<0>{}, av0[0], av1[0], bv0[0], bv1[0]);
         asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
@@ -1279,11 +1312,11 @@ struct Int8NNDecodeMatrix64Pipeline
                 constexpr int TailStages = decltype(tail)::value;
                 const int remaining = TailStages < 0 ? stages - stage : TailStages;
                 const bool read_next = TailStages == 0 || remaining > 1;
-                const bool refill = TailStages == 0 || remaining > 4;
+                const bool refill = TailStages == 0 || remaining > Slots;
                 if (read_next)
-                    read_fixed(number<(p + 1) % 4>{}, av0[next], av1[next], bv0[next], bv1[next]);
+                    read_fixed(number<(p + 1) % Slots>{}, av0[next], av1[next], bv0[next], bv1[next]);
                 if (refill)
-                    load(stage + 4, p % 4);
+                    load(stage + Slots, p);
                 __builtin_amdgcn_sched_barrier(0);
                 if (read_next)
                     asm volatile("s_waitcnt lgkmcnt(%0)" ::"n"(Reads) : "memory");
@@ -1294,12 +1327,29 @@ struct Int8NNDecodeMatrix64Pipeline
                     compute(av0[cur], av1[cur], bv0[cur], bv1[cur]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
-                if (refill)
-                    asm volatile("s_waitcnt vmcnt(%0)" ::"n"(TwoLoads) : "memory");
-                else if (remaining > 3)
-                    asm volatile("s_waitcnt vmcnt(%0)" ::"n"(Loads) : "memory");
+                if constexpr (Slots == 2)
+                {
+                    // The next phase reads the refill and reuses the slot just read by peers.
+                    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+                }
+                else if constexpr (ABytes % BlockLoadBytes == 0)
+                {
+                    if (refill)
+                        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(TwoLoads) : "memory");
+                    else if (remaining > 3)
+                        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(Loads) : "memory");
+                    else
+                        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+                }
                 else
-                    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+                {
+                    if (refill)
+                        wait_loads(number<2>{});
+                    else if (remaining > 3)
+                        wait_loads(number<1>{});
+                    else
+                        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+                }
                 asm volatile("s_barrier" ::: "memory");
                 if constexpr (ComputeAfterBarrier)
                 {
@@ -1310,7 +1360,7 @@ struct Int8NNDecodeMatrix64Pipeline
             int stage = 0;
             for (; stage + 2 * Slots <= stages; stage += Slots)
             {
-                static_for<0, 4, 1>{}([&](auto p) {
+                static_for<0, Slots, 1>{}([&](auto p) {
                     step4(p, number<0>{}, stage + p);
                 });
             }
@@ -1328,7 +1378,7 @@ struct Int8NNDecodeMatrix64Pipeline
             stage += Slots;
             if (stage < stages)
             {
-                static_for<0, 3, 1>{}([&](auto p) {
+                static_for<0, Slots - 1, 1>{}([&](auto p) {
                     if (stage + p < stages)
                         step4(p, number<-1>{}, stage + p);
                 });

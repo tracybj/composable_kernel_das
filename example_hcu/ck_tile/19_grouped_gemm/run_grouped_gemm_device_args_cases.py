@@ -147,8 +147,6 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         f"--num-cu={args.num_cu}",
         f"--blas-streams={positive(row, 'blas_streams', args.blas_streams)}",
     ]
-    if row.get('launches_per_sample'):
-        command.append(f"--launches-per-sample={positive(row, 'launches_per_sample', 1)}")
     if row['dtype'] == 'int8':
         command.extend((f"--output-dtype={row.get('output_dtype') or 'bf16'}",
                         f"--scale={row.get('scale') or 'rowcol'}"))

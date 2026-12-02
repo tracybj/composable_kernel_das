@@ -56,11 +56,11 @@ using Int8NNWaveInstance = Int8NNWavePrivateLsuPipeline<
                   OutDataType,
                   Int8NNWaveOptions<Band, SlcB, Options>>>;
 
-template <typename OutDataType = bf16_t>
+template <typename OutDataType = bf16_t, class Options = ScaledPairDecodeOptions>
 using Int8NNScaledPairDecode =
-    Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, true, ScaledPairDecodeOptions>;
+    Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, true, Options>;
 
-template <typename OutDataType = bf16_t, class Args>
+template <typename OutDataType = bf16_t, class Options = ScaledPairDecodeOptions, class Args>
 inline float launch_int8_nn_scaled_pair_decode(
     const Args& args, const stream_config& s)
 {
@@ -72,14 +72,14 @@ inline float launch_int8_nn_scaled_pair_decode(
             reinterpret_cast<uintptr_t>(d.a) % Int8NNNativeMmac::DirectLoadBytes || reinterpret_cast<uintptr_t>(d.b) % Int8NNNativeMmac::DirectLoadBytes ||
             reinterpret_cast<uintptr_t>(d.c) % 8)
             return launch_int8_nn_grid<Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, true, DefaultWavePrivateOptions>>(args, s);
-    return launch_int8_nn_grid<Int8NNScaledPairDecode<OutDataType>>(args, s);
+    return launch_int8_nn_grid<Int8NNScaledPairDecode<OutDataType, Options>>(args, s);
 }
 
-template <bool SlcB = false, bool VectorA = true, bool PairK = false, int EpilogueMode = 0, typename OutDataType = bf16_t>
+template <bool SlcB = false, bool VectorA = true, bool PairK = false, typename OutDataType = bf16_t>
 using Int8NNVectorADecode =
-    Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, SlcB, VectorADecodeOptions<VectorA, PairK, EpilogueMode>>;
+    Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, SlcB, VectorADecodeOptions<VectorA, PairK>>;
 
-template <typename OutDataType = bf16_t, bool SlcB = false, bool VectorA = true, bool PairK = false, int EpilogueMode = 0, class Args>
+template <typename OutDataType = bf16_t, bool SlcB = false, bool VectorA = true, bool PairK = false, class Args>
 inline float launch_int8_nn_vector_a_decode(
     const Args& args, const stream_config& s)
 {
@@ -91,7 +91,7 @@ inline float launch_int8_nn_vector_a_decode(
             reinterpret_cast<uintptr_t>(d.a) % Int8NNNativeMmac::DirectLoadBytes || reinterpret_cast<uintptr_t>(d.b) % Int8NNNativeMmac::DirectLoadBytes ||
             reinterpret_cast<uintptr_t>(d.c) % 4)
             return launch_int8_nn_grid<Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, SlcB, DefaultWavePrivateOptions>>(args, s);
-    return launch_int8_nn_grid<Int8NNVectorADecode<SlcB, VectorA, PairK, EpilogueMode, OutDataType>>(args, s);
+    return launch_int8_nn_grid<Int8NNVectorADecode<SlcB, VectorA, PairK, OutDataType>>(args, s);
 }
 
 template <class Problem, class Args>
@@ -161,6 +161,18 @@ inline float launch_int8_nn_wave_private_lsu(const Args& args,
             reinterpret_cast<uintptr_t>(d.a) % 8 || reinterpret_cast<uintptr_t>(d.b) % Int8NNNativeMmac::DirectLoadBytes)
             return launch_int8_nn_mmac<typename Pipeline::OutDataType>(args, s);
     return launch_int8_nn_grid<Pipeline>(args, s);
+}
+
+template <class Pipeline, class Args>
+inline float launch_int8_nn_full_tile_vector_wave(const Args& args, const stream_config& s)
+{
+    using Tile = typename Pipeline::Tile;
+    for (const auto& arg : args)
+        if (arg.m != Tile::kM || arg.n % Tile::kN ||
+            arg.k % (2 * Tile::kK * Tile::kWK) ||
+            reinterpret_cast<uintptr_t>(arg.a) % Int8NNNativeMmac::DirectLoadBytes)
+            return launch_int8_nn_mmac<typename Pipeline::OutDataType>(args, s);
+    return launch_int8_nn_wave_private_lsu<Pipeline>(args, s);
 }
 
 } // namespace ck_tile
