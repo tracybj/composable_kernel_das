@@ -160,17 +160,7 @@ using RawM256N384 = GroupedInt8NtWaspPublicWideNProblem<
 template <bool BFloat>
 using RawPairedM256N384Problem =
     std::conditional_t<BFloat,
-                       GroupedInt8NtWaspPublicWideNProblem<
-                           /* Transpose = */ false,
-                           /* ConsumerSplit = */ 12,
-                           /* MGroup = */ 1,
-                           /* AReadBatch = */ 2,
-                           /* APrefetch = */ true,
-                           /* OneBarrier = */ true,
-                           /* RecordCap = */ 0,
-                           /* EarlyB = */ false,
-                           /* BAddress = */ int8_nt_b_address::ByteOffset,
-                           /* ConsumerWaves = */ 12>,
+                       GroupedInt8NtWaspRawMaskedPrefetchProblem<2, false, false, false>,
                        RawM256N384>;
 
 using ScaledRawM256N384MaskedM4 = GroupedInt8NtWaspRawMaskedPrefetchProblem<4, false, false>;

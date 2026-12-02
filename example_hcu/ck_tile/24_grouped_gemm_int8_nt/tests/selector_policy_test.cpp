@@ -29,12 +29,13 @@ int main()
     assert(int8_cached_tuned_scaled_route(4096, 2048, 512, 64, true, 80) == PairedM128N256);
     assert(int8_cached_tuned_scaled_route(2048, 1024, 2048, 8, true, 80) == LegacyRaw);
     assert(int8_cached_tuned_scaled_route(2048, 1024, 2048, 16, true, 80) == LegacyRaw);
-    assert(int8_cached_tuned_scaled_route(8192, 3072, 4096, 4, true, 80) ==
-           PairedM256N384MaskedM4);
-    assert(int8_cached_tuned_scaled_route(8192, 3072, 4096, 6, true, 80) ==
-           PairedM256N384MaskedM4);
-    assert(int8_cached_tuned_scaled_route(8192, 3072, 4096, 8, true, 80) ==
-           PairedM256N384MaskedM4);
+    for(int groups : {4, 6, 8, 12})
+    {
+        assert(int8_cached_tuned_scaled_route(8192, 3072, 4096, groups, true, 80, false) ==
+               PairedM256N384);
+        assert(int8_cached_tuned_scaled_route(8192, 3072, 4096, groups, true, 80, true) ==
+               PairedM256N384MaskedM4Lds);
+    }
 
     using ck_tile::int8_cached_route;
     assert(int8_cached_route(2048, 1536, 2048, 4, true, 80) == 12);
@@ -164,25 +165,28 @@ int main()
     {
         assert(int8_cached_select_plan_route(16384, 1536, 2048, 4, true, 80, domain) ==
                PairedM256N384MaskedM4Lds);
-        for(int groups : {8, 12})
+        for(int groups : {4, 6, 8, 12})
             assert(int8_cached_select_plan_route(8192, 3072, 4096, groups, true, 80, domain) ==
-                   PairedM256N384MaskedM4);
+                   (domain.fp16_output ? PairedM256N384MaskedM4Lds : PairedM256N384));
         for(int groups : {6, 8})
             assert(int8_cached_select_plan_route(16384, 3072, 4096, groups, true, 80, domain) ==
-                   PairedM256N384MaskedM4);
+                   (domain.fp16_output ? PairedM256N384MaskedM4Lds : PairedM256N384));
+        assert(int8_cached_select_plan_route(4096, 6144, 7168, 12, true, 80, domain) ==
+               (domain.fp16_output ? PairedM256N384MaskedM4Lds : PairedM256N384));
+        assert(int8_cached_select_plan_route(8192, 4608, 5120, 8, true, 80, domain) ==
+               (domain.fp16_output ? PairedM256N384MaskedM4Lds : PairedM256N384));
+        assert(int8_cached_select_plan_route(2048, 3072, 4096, 4, true, 80, domain) ==
+               PairedM256N256);
+        assert(int8_cached_select_plan_route(2048, 4096, 4096, 8, true, 80, domain) ==
+               PairedM256N384MaskedM8);
+        for(int m_tail : {4096, 8192, 16384})
+            assert(int8_cached_select_plan_route(m_tail, 4096, 7168, 8, true, 80, domain) ==
+                   PairedM256N384MaskedM16);
+        assert(int8_cached_select_plan_route(16384, 4096, 7168, 12, true, 80, domain) ==
+               PairedM256N384MaskedM16);
     }
-    assert(int8_cached_select_plan_route(8192, 3072, 4096, 6, true, 80, dense) ==
-           PairedM256N384MaskedM4);
-    assert(int8_cached_select_plan_route(8192, 3072, 4096, 6, true, 80, dense_fp16) ==
-           PairedM256N384MaskedM4Lds);
     assert(int8_cached_select_plan_route(8192, 1536, 2048, 4, true, 80, dense) ==
            PairedM256N384MaskedM8);
-    assert(int8_cached_select_plan_route(4096, 6144, 7168, 12, true, 80, dense) ==
-           PairedM256N384MaskedM8);
-    assert(int8_cached_select_plan_route(16384, 4096, 7168, 8, true, 80, dense) ==
-           PairedM256N384MaskedM16);
-    assert(int8_cached_select_plan_route(16384, 4096, 7168, 12, true, 80, dense) ==
-           PairedM256N384MaskedM16);
     assert(int8_cached_select_plan_route(16384, 1536, 2048, 8, true, 80, dense) ==
            PairedM256N384);
     assert(int8_cached_select_plan_route(16384, 1536, 2048, 4, true, 80, padded_c) ==

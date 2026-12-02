@@ -78,16 +78,18 @@ int8_cached_tuned_scaled_route(int m,
     if(vector_nt_domain && m >= 14336 && m <= 16384 && m % 2048 == 0 && n == 1536 && k == 2048 && groups == 4)
         return m == 16384 ? PairedM256N384MaskedM4Lds : PairedM256N384MaskedM4;
 
-    // Grouped-M traversal wins with eight full N tiles at the measured group counts.
-    // At six groups the LDS epilogue gives FP16 more headroom than register writeback.
-    if(vector_nt_domain && n == 3072 && k == 4096)
-    {
-        if(m == 8192 && (groups == 4 || groups == 6 || groups == 8 || groups == 12))
-            return fp16_output && groups == 6 ? PairedM256N384MaskedM4Lds
-                                              : PairedM256N384MaskedM4;
-        if(m == 16384 && (groups == 4 || groups == 6 || groups == 8))
-            return PairedM256N384MaskedM4;
-    }
+    // Full-BN384 prefill with K >= 4096 once wide CTAs exceed four CU waves:
+    // BF16 uses MGroup=2 with cross-half A prefetch (PairedM256N384), while
+    // FP16 uses MGroup=4 with the LDS epilogue. Smaller grids stay on BN256.
+    if(vector_nt_domain && m >= 2048 && m % 256 == 0 && n >= 3072 && n % 384 == 0 && k >= 4096 &&
+       std::int64_t(m / 256) * (n / 384) * groups > 4 * std::int64_t(compute_units))
+        return fp16_output ? PairedM256N384MaskedM4Lds : PairedM256N384;
+
+    // Partial-BN384 large-M / long-K prefill uses MaskedM16 (MGroup=8 with the
+    // 64B-aligned LDS transpose epilogue) to avoid half-cache-line store splits.
+    if(vector_nt_domain && m >= 2048 && m % 256 == 0 && n >= 3584 && n <= 8192 && n % 256 == 0 &&
+       n % 384 != 0 && ((m >= 4096 && k >= 4096) || k > 4096))
+        return PairedM256N384MaskedM16;
     return LegacyRaw;
 }
 
@@ -365,10 +367,6 @@ int8_cached_select_plan_route(int m,
                 return PairedM256N384MaskedM4;
             if(m == 8192 && n == 1536 && k == 2048 && groups == 4)
                 return PairedM256N384MaskedM8;
-            if(m == 4096 && n == 6144 && k == 7168)
-                return PairedM256N384MaskedM8;
-            if(m == 16384 && n == 4096 && k == 7168)
-                return PairedM256N384MaskedM16;
         }
 
         // The four-wave BN64 tile is faster than the two-wave fallback in

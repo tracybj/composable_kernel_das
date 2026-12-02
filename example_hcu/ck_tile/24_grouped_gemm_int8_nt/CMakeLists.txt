@@ -160,6 +160,8 @@ if(GPU_TARGETS MATCHES "gfx936")
         --m=1 --n=4096 --k=6144 --groups=8 --dtype=int8_bf16)
     add_int8_nt_device_args_smoke(kparallel_fp16
         --m=2 --n=4096 --k=7168 --groups=8 --dtype=int8_fp16)
+    add_int8_nt_device_args_smoke(legacy_v2_compat
+        --api=int8_nt_v2 --m=128 --n=2048 --k=1024 --groups=4 --dtype=int8_bf16)
 
     add_custom_target(tile_example_grouped_gemm_int8_nt_device_args_c_header_smoke
         COMMAND ${CMAKE_C_COMPILER}
