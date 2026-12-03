@@ -111,3 +111,5 @@ bash replay_completion.sh completion_replay
 ID1131 同为 48+48 的单行特化版与普通 5008 经过三轮交错，普通版耗时增加 3.56%，保留单行特化版。[12 月 3 日 ID1131 对照](id1131_k32.md)
 
 ID0622 的固定八 tile 寻址在两批独立计时中均连续三轮超过冻结 BLAS，正式采用。[计时、汇编和复现](id0622_fixed_tiles.md)
+
+0621、0805、0639、1143 的同步和写回候选均未通过严格性能线，保持实验状态。[三轮结果与复现](four_decode_candidates.md)
