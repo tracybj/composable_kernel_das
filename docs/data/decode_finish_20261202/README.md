@@ -1,5 +1,7 @@
 # gfx936 BF16 NN Decode 收官验证
 
+12 月 3 日接续验证中，ID1132 从单批 6114 切到 5008 分两批执行。正式构建三轮均快过冻结 BLAS，汇总 R 为 1.014033。下文保留先前版本的验收数据。[ID1132 的三轮计时、性能报告与复现](id1132_split.md)
+
 开发分支为 `opt/bf16_nn_decode`。本轮 CK 对照是第一刀提交 `99f1983` 的 `round1_prod_binary`。R 使用物理 GPU0 的冻结 BLAS 耗时除以 CK 耗时。六条 A/B 取 GroupGEMM，四条 C 取 Matmul 5794，全部与 `decode_full_analysis.json` 中的 `blas_best_ms` 一致。[冻结来源清单](/workspace/Grouped_Geem/blaslt_tuning_tools/results/bf16_nn_compare_20261027_191315/input_manifest.json)
 
 ## 默认选核

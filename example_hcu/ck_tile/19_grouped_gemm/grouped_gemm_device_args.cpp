@@ -835,11 +835,9 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
                        ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_128x128_k32);
     if(n == 6144 && k == 7168)
     {
-        if(m == 1 && (g == 48 || g == 96))
+        if((m == 1 && (g == 48 || g == 96)) || (m == 2 && g == 96))
             return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k32,
                        ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_k32);
-        if(g == 96 && m == 2)
-            return {Bf16M128N256K16W8Id, static_cast<ck_tile::GroupedGemmSelectionReason>(6114)};
     }
 
     // 1. Vector-aligned N tail (N % 128 != 0, N % 8 == 0): route directly to tail128/tail256
@@ -1868,6 +1866,23 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
                problem.n.kind == ck_tile::GroupedGemmDimensionKind::common && problem.n.extent == 6144)
                 return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_device_args(
                     device_args, groups, stream, tile_slots, tpg);
+            if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && fk == 7168 &&
+               groups == 96 && problem.m.kind == ck_tile::GroupedGemmDimensionKind::common &&
+               problem.m.extent == 2 && problem.n.kind == ck_tile::GroupedGemmDimensionKind::common &&
+               problem.n.extent == 6144)
+            {
+                constexpr int chunk_groups = 48;
+                const auto chunk_tiles = static_cast<std::uint64_t>(chunk_groups) * tpg;
+                auto* args = static_cast<ck_tile::GemmTransKernelArgImpl<0>*>(device_args);
+                const auto launch_chunk = [&](void* chunk_args) {
+                    return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_k_device_args(
+                        chunk_args, chunk_groups, launch.num_cu, stream, chunk_tiles, tpg, false, fk);
+                };
+                const int first = launch_chunk(args);
+                if(first != 0)
+                    return first;
+                return launch_chunk(args + chunk_groups);
+            }
             return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_k_device_args(
                 device_args, groups, launch.num_cu, stream, tile_slots, tpg, full_tile, fk);
         }

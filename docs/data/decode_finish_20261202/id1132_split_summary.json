@@ -1,0 +1,141 @@
+{
+  "frozen_ms": 6.53538227081299,
+  "same_gpu_blas_ms": 6.537855625152588,
+  "split6114": {
+    "old_ms": 6.59286975,
+    "new_ms": 6.57552005,
+    "rounds_ms": [
+      [
+        6.59367085,
+        6.5761418
+      ],
+      [
+        6.59230615,
+        6.5767107
+      ],
+      [
+        6.59356645,
+        6.57533405
+      ]
+    ],
+    "ratio": 0.9938958776063637,
+    "speedup": 1.002638528947988,
+    "shapes_checked": 7
+  },
+  "split5008": {
+    "old_ms": 6.5928788,
+    "new_ms": 6.4531288,
+    "rounds_ms": [
+      [
+        6.5943303,
+        6.4489105
+      ],
+      [
+        6.59262205,
+        6.445517799999999
+      ],
+      [
+        6.59293435,
+        6.45604035
+      ]
+    ],
+    "ratio": 1.0127462930560118,
+    "speedup": 1.0216561615816502,
+    "shapes_checked": 8
+  },
+  "production": {
+    "old_ms": 6.5941814999999995,
+    "new_ms": 6.44493725,
+    "rounds_ms": [
+      [
+        6.5948894,
+        6.4415910499999995
+      ],
+      [
+        6.5936122,
+        6.45383385
+      ],
+      [
+        6.592920299999999,
+        6.4439547
+      ]
+    ],
+    "ratio": 1.014033499055866,
+    "speedup": 1.02315681971923,
+    "shapes_checked": 10
+  },
+  "guards": [
+    {
+      "id": 1131,
+      "old_ms": 6.45372895,
+      "new_ms": 6.46087885,
+      "speedup": 0.9988933548877797,
+      "ratio": 1.000449317146487
+    },
+    {
+      "id": 1138,
+      "old_ms": 3.2156473500000002,
+      "new_ms": 3.2230924,
+      "speedup": 0.9976900910442407,
+      "ratio": 1.0067521382513174
+    }
+  ],
+  "profiles": {
+    "ck": {
+      "dispatches": 1,
+      "fetch_KiB": 8261531,
+      "effective_GB_s": 1282.9200627856544,
+      "perf": "memory_sections/ck/466980_finish_benchmark.perf",
+      "counters": {
+        "SQ_WAVES": 18560,
+        "SQ_INSTS_MMOP": 132120576,
+        "SQ_INSTS_LDS": 24940800,
+        "TCP_PENDING_STALL_CYCLES_sum": 610879269,
+        "TCC_EA_RDREQ_DRAM_CREDIT_STALL_sum": 7833929
+      }
+    },
+    "blas": {
+      "dispatches": 96,
+      "fetch_KiB": 8260296,
+      "effective_GB_s": 1293.7794269206709,
+      "perf": "memory_sections/blas/467097_python3.10.perf",
+      "counters": {
+        "SQ_WAVES": 18432,
+        "SQ_INSTS_MMOP": 16515072,
+        "SQ_INSTS_LDS": 12386304,
+        "TCP_PENDING_STALL_CYCLES_sum": 272191382,
+        "TCC_EA_RDREQ_DRAM_CREDIT_STALL_sum": 54151704
+      }
+    },
+    "split": {
+      "dispatches": 2,
+      "fetch_KiB": 8261055,
+      "effective_GB_s": 1286.4868870713883,
+      "perf": "memory_sections/split/473423_candidate_benchmark.perf",
+      "counters": {
+        "SQ_WAVES": 19200,
+        "SQ_INSTS_MMOP": 132120576,
+        "SQ_INSTS_LDS": 24940800,
+        "TCP_PENDING_STALL_CYCLES_sum": 595162154,
+        "TCC_EA_RDREQ_DRAM_CREDIT_STALL_sum": 4418584
+      }
+    },
+    "k32": {
+      "dispatches": 2,
+      "fetch_KiB": 8261079,
+      "effective_GB_s": 1312.5565956441237,
+      "perf": "k32_sections/k32/13562_candidate_benchmark.perf",
+      "counters": {
+        "SQ_WAVES": 18432,
+        "SQ_INSTS_MMOP": 66060288,
+        "SQ_INSTS_LDS": 24772608,
+        "TCP_PENDING_STALL_CYCLES_sum": 556112639,
+        "TCC_EA_RDREQ_DRAM_CREDIT_STALL_sum": 70708824
+      }
+    }
+  },
+  "gated_calls": 102,
+  "failed_profile_calls": [
+    "0001_ck"
+  ]
+}
