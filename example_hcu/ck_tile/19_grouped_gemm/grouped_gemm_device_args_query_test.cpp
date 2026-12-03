@@ -1001,6 +1001,23 @@ int main()
         swizzle_pass &= expect_selection(decode_k6022_probe, 6113, "v7_decode_zero_env_mainline");
         swizzle_cases += 5;
 
+        const auto dense_bf16_nn = [](int groups, int m, int n, int k) {
+            return make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+                                        CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1,
+                                        groups, m, n, k);
+        };
+        swizzle_pass &= expect_selection(
+            dense_bf16_nn(32, 32, 1024, 2048), 6117, "decode_m32_four_stage_cooperative");
+        swizzle_pass &= expect_selection(
+            dense_bf16_nn(32, 31, 1024, 2048), 6113, "decode_m31_cooperative_fallback");
+        swizzle_pass &= expect_selection(
+            dense_bf16_nn(32, 128, 1024, 2048), 6116, "decode_m128_split_last_wave");
+        swizzle_pass &= expect_selection(
+            dense_bf16_nn(32, 127, 1024, 2048), 5019, "decode_m127_split_last_wave_fallback");
+        swizzle_pass &= expect_selection(
+            dense_bf16_nn(32, 256, 1536, 2048), 5016, "decode_m256_tail256");
+        swizzle_cases += 5;
+
         swizzle_pass &= ::setenv(enable, "1", 1) == 0;
         swizzle_pass &= ::setenv(disable, "0", 1) == 0;
         swizzle_pass &= expect_selection(slc_probe, 7040, "v7_swizzle_auto_slc");

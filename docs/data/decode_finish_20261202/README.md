@@ -1,0 +1,49 @@
+# gfx936 BF16 NN Decode 收官验证
+
+开发分支为 `opt/bf16_nn_decode`。本轮 CK 对照是第一刀提交 `99f1983` 的 `round1_prod_binary`。按任务说明，R 的分母沿用物理 GPU0 的冻结 BLAS 数据。六条 A/B 取 GroupGEMM，四条 C 取 Matmul 5794，全部与 `decode_full_analysis.json` 中的 `blas_best_ms` 一致。[冻结来源清单](/workspace/Grouped_Geem/blaslt_tuning_tools/results/bf16_nn_compare_20261027_191315/input_manifest.json)
+
+## 默认选核
+
+| 目标 | 实例 | 配置 |
+|---:|---:|---|
+| 0620 | 6117 | M32、N1024、K2048。八 wave、K32、四级预取，A/B 关闭 SLC，使用原协作写回。 |
+| 0622 | 6116 | M128、N1024、K2048。完整波使用 128×128 tile，尾波沿 M 拆成两个 64×128 tile。该目标由 240 个完整 CTA 和 32 个尾 CTA 组成。 |
+| 0662 | 5016 | M256、N1536、K2048。改用已有的 128×256 tile。 |
+
+这三个默认分支只面向 gfx936 BF16 NN 的公共尺寸的 dense 分组，同时限制尾波规模。0620、0622 验证了 G=31/35，0662 验证了 G=27/33。六个范围端点全输出与红区校验通过，两轮 ABBA 提速为 0.98% 至 3.79%。[范围端点报告](/workspace/bf16_nn_steady_release/decode_finish_20261202/range_guard/report.json)
+
+0805 的固定 TPG 候选三轮提速为 0.03%、−0.12%、0.37%，继续沿用第一刀的 5015。C 组尝试了寄存器 GEMV、协作合并读取、权重条带遍历、wave 私有 LDS、七槽流水与 A 片段合并读取，最终保留 6114 和 5008。C 组源码快照与测量留在实验目录。[实验记录](/workspace/bf16_nn_steady_release/decode_finish_20261202/README.md)
+
+## 三轮 ABBA 复测
+
+物理 GPU3，预热 10 次，每个性能样本连续发射 20 次并取均值，每次进程报告三个样本的中位数。表中耗时为各臂六个进程中位数的中位数。提速按第一刀耗时除以新耗时计算。
+
+| ID | 实例 | 第一刀 ms | 正式 ms | 提速 | 冻结 BLAS ms | R |
+|---:|---|---:|---:|---:|---:|---:|
+| 0620 | 6113 → 6117 | 0.124692 | 0.121849 | +2.33% | 0.122144 | 1.00242 |
+| 0621 | 5015 → 5015 | 0.127593 | 0.127356 | — | 0.126824 | 0.99582 |
+| 0622 | 5019 → 6116 | 0.149423 | 0.144427 | +3.46% | 0.144448 | 1.00014 |
+| 0639 | 5013 → 5013 | 0.054583 | 0.054680 | — | 0.054144 | 0.99019 |
+| 0662 | 5006 → 5016 | 0.256108 | 0.250468 | +2.25% | 0.252456 | 1.00794 |
+| 0805 | 5015 → 5015 | 0.434265 | 0.434545 | — | 0.431672 | 0.99339 |
+| 1131 | 6114 → 6114 | 6.689434 | 6.625321 | — | 6.463782 | 0.97562 |
+| 1132 | 6114 → 6114 | 6.669852 | 6.627370 | — | 6.535382 | 0.98612 |
+| 1137 | 6114 → 6114 | 3.306632 | 3.306598 | — | 3.248047 | 0.98229 |
+| 1143 | 5008 → 5008 | 1.665240 | 1.665792 | — | 1.609095 | 0.96596 |
+| 0211 | 5006 → 5006 | 0.428805 | 0.429269 | — | 0.429816 | 1.00128 |
+
+十条目标中六条达到 R≥0.99，三条达到 R≥1.00，其中 0622 位于测量波动内的临界位置。C 组四条仍低于绿线。正式构建的 43 组形状均通过三次全输出与红区校验，API 查询返回 `DEVICE_ARGS_QUERY_PASS`。176 次受门禁检查的调用均记录 GPU3 空闲、Normal 和零新增匹配内核消息。相同实例的计时波动，以及逐轮中位数和极差保存在明细中。[三轮明细](/workspace/bf16_nn_steady_release/decode_finish_20261202/release_results.csv) · [原始报告](/workspace/bf16_nn_steady_release/decode_finish_20261202/release_abba/report.json) · [GPU 门禁](/workspace/bf16_nn_steady_release/decode_finish_20261202/release_abba/health.jsonl)
+
+## 复现
+
+```bash
+cmake --build /workspace/composable_kernel/build \
+  --target tile_example_grouped_gemm_device_args_benchmark \
+           tile_example_grouped_gemm_device_args_query_test -j 16
+
+cd /workspace/bf16_nn_steady_release/decode_finish_20261202
+sha256sum -c release_input_hashes.txt
+bash replay_final.sh replay_01
+```
+
+复现脚本使用物理 GPU3、既有串行锁和正式 benchmark 对归档二进制复测。每次运行前后记录 GPU3 状态和 MKFD 内核消息，默认选核环境保持清空。[复现脚本](/workspace/bf16_nn_steady_release/decode_finish_20261202/replay_final.sh)

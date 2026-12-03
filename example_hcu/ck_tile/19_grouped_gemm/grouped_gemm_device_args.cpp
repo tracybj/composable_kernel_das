@@ -155,6 +155,10 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_cooperative_device_args(
     void*, int, hipStream_t, std::uint64_t, int, int, int, int, int);
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_k32_d4_slcb_device_args(
     void*, int, hipStream_t, std::uint64_t, int, int, int, int);
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_split_last_wave_device_args(
+    void*, int, hipStream_t, int, int);
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_m32_w8_device_args(
+    void*, int, hipStream_t);
 #endif
 
 namespace {
@@ -170,11 +174,14 @@ constexpr std::uint32_t DTypeBf16 = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16
 constexpr std::uint32_t LayoutNt  = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1;
 constexpr std::uint32_t LayoutNn  = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1;
 constexpr std::uint32_t LayoutTn  = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
+constexpr int Gfx936DecodeWaveCUs = 80;
 
 using InstanceId = ck_tile::GroupedGemmInstanceId;
 constexpr auto Bf16SplitK4Id = static_cast<ck_tile::GroupedGemmInstanceId>(6110);
 constexpr auto Bf16CoopK32D4SlcBId = static_cast<ck_tile::GroupedGemmInstanceId>(6113);
 constexpr auto Bf16M128N256K16W8Id = static_cast<ck_tile::GroupedGemmInstanceId>(6114);
+constexpr auto Bf16DecodeSplitLastWaveId = static_cast<ck_tile::GroupedGemmInstanceId>(6116);
+constexpr auto Bf16DecodeM32NoSlcAId = static_cast<ck_tile::GroupedGemmInstanceId>(6117);
 const ck_tile::GroupedGemmCandidateIdentity* find_bf16_candidate(InstanceId id)
 {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
@@ -189,6 +196,20 @@ const ck_tile::GroupedGemmCandidateIdentity* find_bf16_candidate(InstanceId id)
     {
         static constexpr ck_tile::GroupedGemmCandidateIdentity candidate{
             Bf16CoopK32D4SlcBId, "decode.nn.coop.k32.d4.slcb",
+            ck_tile::GroupedGemmCandidateFamily::decode};
+        return &candidate;
+    }
+    if(id == Bf16DecodeSplitLastWaveId)
+    {
+        static constexpr ck_tile::GroupedGemmCandidateIdentity candidate{
+            Bf16DecodeSplitLastWaveId, "decode.nn.v7.split_last_wave",
+            ck_tile::GroupedGemmCandidateFamily::decode};
+        return &candidate;
+    }
+    if(id == Bf16DecodeM32NoSlcAId)
+    {
+        static constexpr ck_tile::GroupedGemmCandidateIdentity candidate{
+            Bf16DecodeM32NoSlcAId, "decode.nn.coop.m32.k32.d4.w8.noslca",
             ck_tile::GroupedGemmCandidateFamily::decode};
         return &candidate;
     }
@@ -757,6 +778,23 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
     const auto k = problem.k.extent;
     const auto g = problem.group_count;
 
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
+    if(n == 1024 && k == 2048)
+    {
+        const auto blocks = g * (n / 128);
+        const auto tail = blocks - 3 * Gfx936DecodeWaveCUs;
+        if(tail > 0 && tail <= Gfx936DecodeWaveCUs / 2)
+        {
+            if(m == 128)
+                return {Bf16DecodeSplitLastWaveId,
+                        static_cast<ck_tile::GroupedGemmSelectionReason>(6116)};
+            if(m == 32)
+                return {Bf16DecodeM32NoSlcAId,
+                        static_cast<ck_tile::GroupedGemmSelectionReason>(6117)};
+        }
+    }
+#endif
+
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
     const auto fits_v7 = [&]() {
         return n >= 256 && n % 256 == 0 && k >= 64 && k <= 8192 && k % 16 == 0 &&
@@ -865,6 +903,12 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
         // Regime A: M in [192, 256]
         if(m >= 192)
         {
+            if(m == 256 && n == 1536 && k == 2048 &&
+               ctas256 > 2 * Gfx936DecodeWaveCUs &&
+               ctas256 <= 2 * Gfx936DecodeWaveCUs + Gfx936DecodeWaveCUs / 2 &&
+               fits_exp(128, 256))
+                return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail256,
+                           ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_tail256);
             if(m == 256 && k >= 64 && k <= 1024 && k % 64 == 0 &&
                ctas256 >= 80 && ctas256 <= 320 &&
                ctas256 % 80 > 0 && ctas256 % 80 <= 40 && fits_v7())
@@ -1220,6 +1264,10 @@ int write_selection(const ck_tile::GroupedGemmProblem& problem,
                   std::string("ck.gg.gfx936.bf16.NN.decode.nn.coop.k32.d4.slcb") :
               selected.instance_id == Bf16M128N256K16W8Id ?
                   std::string("ck.gg.gfx936.bf16.NN.v7.nn_b.small_m.128x256x16.w8") :
+              selected.instance_id == Bf16DecodeSplitLastWaveId ?
+                  std::string("ck.gg.gfx936.bf16.NN.decode.nn.v7.split_last_wave") :
+              selected.instance_id == Bf16DecodeM32NoSlcAId ?
+                  std::string("ck.gg.gfx936.bf16.NN.decode.nn.coop.m32.k32.d4.w8.noslca") :
                   ck_tile::stable_grouped_gemm_instance_id(problem, selected));
     return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
 }
@@ -1236,6 +1284,13 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     const auto layout = problem.layout;
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
+    if(instance_id == Bf16DecodeSplitLastWaveId)
+        return ck_tile_hcu_grouped_gemm_bf16_nn_decode_split_last_wave_device_args(
+            device_args, groups, stream,
+            static_cast<int>(problem.n.extent / 128), Gfx936DecodeWaveCUs);
+    if(instance_id == Bf16DecodeM32NoSlcAId)
+        return ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_m32_w8_device_args(
+            device_args, groups, stream);
     if(instance_id == Bf16SplitK4Id)
     {
         const int tpg = static_cast<int>(problem.n.extent / 64);
@@ -1967,7 +2022,8 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
     data_type_mask     = DTypeFp16 | DTypeBf16;
     layout_mask        = LayoutNt | LayoutNn | LayoutTn;
     contract_flags     = 0;
-    if(id == Bf16SplitK4Id || id == Bf16CoopK32D4SlcBId || id == Bf16M128N256K16W8Id)
+    if(id == Bf16SplitK4Id || id == Bf16CoopK32D4SlcBId || id == Bf16M128N256K16W8Id ||
+       id == Bf16DecodeSplitLastWaveId || id == Bf16DecodeM32NoSlcAId)
     {
         architecture_mask = ArchGfx936;
         data_type_mask = DTypeBf16;
