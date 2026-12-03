@@ -1,6 +1,6 @@
 # gfx936 BF16 NN Decode 收官验证
 
-开发分支为 `opt/bf16_nn_decode`。本轮 CK 对照是第一刀提交 `99f1983` 的 `round1_prod_binary`。按任务说明，R 的分母沿用物理 GPU0 的冻结 BLAS 数据。六条 A/B 取 GroupGEMM，四条 C 取 Matmul 5794，全部与 `decode_full_analysis.json` 中的 `blas_best_ms` 一致。[冻结来源清单](/workspace/Grouped_Geem/blaslt_tuning_tools/results/bf16_nn_compare_20261027_191315/input_manifest.json)
+开发分支为 `opt/bf16_nn_decode`。本轮 CK 对照是第一刀提交 `99f1983` 的 `round1_prod_binary`。R 使用物理 GPU0 的冻结 BLAS 耗时除以 CK 耗时。六条 A/B 取 GroupGEMM，四条 C 取 Matmul 5794，全部与 `decode_full_analysis.json` 中的 `blas_best_ms` 一致。[冻结来源清单](/workspace/Grouped_Geem/blaslt_tuning_tools/results/bf16_nn_compare_20261027_191315/input_manifest.json)
 
 ## 默认选核
 
@@ -15,6 +15,8 @@
 0805 的固定 TPG 候选三轮提速为 0.03%、−0.12%、0.37%，继续沿用第一刀的 5015。C 组尝试了寄存器 GEMV、协作合并读取、权重条带遍历、wave 私有 LDS、七槽流水与 A 片段合并读取，最终保留 6114 和 5008。C 组源码快照与测量留在实验目录。[实验记录](/workspace/bf16_nn_steady_release/decode_finish_20261202/README.md)
 
 GPU3 上固定 Matmul 5794 的 1143 和 1132 耗时分别为 1.614024 ms 和 6.527040 ms，与 GPU0 冻结值的差异均小于 0.31%。1132 的正式核与瘦 M 候选都实际读取约 8.46 GB。瘦 M 候选从六槽减到四槽后，读地址等待周期从 2.12 亿降至 131 万，CK 仍慢于正式 6114。计数器与 `.perf` 用于诊断，R 沿用冻结数据。[同卡 Matmul 复测](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_reference_5794/report.json) · [6114、六槽 .perf](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_c_profiles_sections/report.json) · [四槽 .perf](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_c_profile_6121_sections/report.json)
+
+续测了四 wave 的 128 列四槽版、访存与 MMAC 排程，以及 1143 的尾部拆分。1143 的 5008 移除每步 wave 优先级切换后，三轮 ABBA 中位数从 1.663849 ms 降至 1.643026 ms，提速 1.27%，冻结 R 为 0.97935。6114 的三个目标对该改动基本持平。单次混合发射和两次独立发射均验证了尾部 32 个 tile 拆成 64 个 tile，两种配置的 1143 均约为 1.675 ms。后续候选作为实验归档，四条 C 组正式路由沿用 6114 和 5008。[三轮 ABBA](/workspace/bf16_nn_steady_release/decode_finish_20261202/trial17_c_confirm/report.json) · [候选及复现](/workspace/bf16_nn_steady_release/decode_finish_20261202/README.md)
 
 ## 三轮 ABBA 复测
 
