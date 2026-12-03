@@ -126,6 +126,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k16_steady_tpg_device
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t, int, int);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_steady_packed_device_args(
     void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_transposed_device_args(
+    void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail256_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail256_fulltile_device_args(
@@ -1767,6 +1769,9 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
                     return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_steady_packed_device_args(
                         device_args, groups, stream, tile_slots, tpg);
                 const int ftpg = (tpg_exact == 12) ? 12 : ((tpg_exact == 8 && groups > ck_tile::kGroupedGemmV7ScalarScanMaxGroups) ? 8 : 0);
+                if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && ftpg == 8 && fk == 2048)
+                    return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_transposed_device_args(
+                        device_args, groups, stream, tile_slots, tpg);
                 return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k16_steady_tpg_device_args(
                     device_args, groups, launch.num_cu, stream, tile_slots, tpg, ftpg, fk);
             }

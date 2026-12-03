@@ -127,8 +127,9 @@ struct GroupedGemmV7TransposedBf16Epilogue
     using DsLayout = tuple<>;
     static constexpr index_t NumDTensor = 0;
     static constexpr auto MemoryOperation = memory_operation_enum::set;
-    static_assert(G::kWaveTileN == G::kBlockN);
-    static_assert(G::kWaveTileM * G::kWaves == G::kBlockM);
+    static constexpr int kWaveColumns = G::kBlockN / G::kWaveTileN;
+    static_assert(G::kBlockN % G::kWaveTileN == 0 && G::kWaves % kWaveColumns == 0);
+    static_assert(G::kWaveTileM * (G::kWaves / kWaveColumns) == G::kBlockM);
 
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return 0; }
 
@@ -138,8 +139,8 @@ struct GroupedGemmV7TransposedBf16Epilogue
     {
         const index_t wave = threadIdx.x / G::kWaveSize;
         const index_t lane = threadIdx.x % G::kWaveSize;
-        const index_t first_row = p.m_start + wave * G::kWaveTileM + lane / 16;
-        const index_t column = p.n_start + (lane % 16);
+        const index_t first_row = p.m_start + (wave / kWaveColumns) * G::kWaveTileM + lane / 16;
+        const index_t column = p.n_start + (wave % kWaveColumns) * G::kWaveTileN + lane % 16;
         auto* const out = static_cast<bf16_t*>(p.d_ptr);
 
         static_for<0, G::kMmacPerStage * 4, 1>{}([&](auto vi) {

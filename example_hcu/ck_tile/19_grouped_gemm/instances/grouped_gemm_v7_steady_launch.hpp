@@ -12,6 +12,7 @@ struct GemmConfigV7Steady : GemmConfigV7SmallM<128>
     static constexpr ck_tile::index_t N_Warp = 2;
     static constexpr int kBlockPerCu = (Kind == 1) ? 2 : 1;
     static constexpr int kFixedStages = FixedStages;
+    static constexpr bool kTransposeMmac = false;
     template <typename Problem>
     using ExperimentPipeline = std::conditional_t<Kind == 1,
         ck_tile::GemmPipelineV7SmallM32K32<Problem, FixedStages>,
@@ -74,8 +75,12 @@ inline int launch(const void* kargs_dev,
     using Pipeline = typename Config::template ExperimentPipeline<Problem>;
     using G = typename Pipeline::G;
     using Packed = ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<G, typename Pipeline::AccTile>;
-    using Epilogue = std::conditional_t<PackedStore, Packed,
+    using OriginalEpilogue = std::conditional_t<PackedStore, Packed,
         ck_tile::GroupedGemmV7SmallMStoreEpilogue<CDataType, typename Pipeline::AccTile, G, FullTile>>;
+    using Epilogue = std::conditional_t<Config::kTransposeMmac,
+        ck_tile::GroupedGemmV7TransposedBf16Epilogue<G, typename Pipeline::AccTile>,
+        OriginalEpilogue>;
+    static_assert(!Config::kTransposeMmac || (FullTile && std::is_same_v<CDataType, ck_tile::bf16_t>));
     if constexpr(PackedStore)
     {
         static_assert(FullTile && std::is_same_v<CDataType, ck_tile::bf16_t>);

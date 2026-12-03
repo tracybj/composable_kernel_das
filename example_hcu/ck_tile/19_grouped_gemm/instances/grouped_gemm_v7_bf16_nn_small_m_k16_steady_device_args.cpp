@@ -4,12 +4,13 @@
 #include "grouped_gemm_v7_steady_launch.hpp"
 
 namespace {
-template <int Stages>
+template <int Stages, bool TransposeMmac = false>
 struct ByteOffsetBConfig : GemmConfigV7Steady<0, Stages>
 {
+    static constexpr bool kTransposeMmac = TransposeMmac;
     template <typename Problem>
     using ExperimentPipeline = ck_tile::GemmPipelineV7SmallMK32Pgr4<
-        Problem, 128, false, Stages, 4, /*ByteOffsetB=*/true, /*WaitBeforeMmac=*/true>;
+        Problem, 128, false, Stages, 4, /*ByteOffsetB=*/true, /*WaitBeforeMmac=*/true, TransposeMmac>;
 };
 } // namespace
 
@@ -20,6 +21,16 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_steady_packed_device_
     using Bf16 = ck_tile::bf16_t;
     return v7_steady_launch::launch<ByteOffsetBConfig<128>,
         Row, Row, Row, Bf16, Bf16, float, Bf16, true, 0, false, true>(
+            args, groups, tiles, tpg, stream);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_transposed_device_args(
+    void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tpg)
+{
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    using Bf16 = ck_tile::bf16_t;
+    return v7_steady_launch::launch<ByteOffsetBConfig<64, /*TransposeMmac=*/true>,
+        Row, Row, Row, Bf16, Bf16, float, Bf16, true, 8, true>(
             args, groups, tiles, tpg, stream);
 }
 
