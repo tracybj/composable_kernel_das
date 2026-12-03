@@ -25,8 +25,11 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
     static constexpr unsigned kRowsPerRead = G::kWaveSize / kUnitsPerRow;
     static constexpr unsigned kReadsPerLane = 16 / kRowsPerRead;
     static constexpr unsigned kWaveColumns = G::kBlockN / G::kWaveTileN;
+    static constexpr unsigned kSlicesPerBatch = 2;
     static_assert(16 % kRowsPerRead == 0 && G::kWaveSize % kUnitsPerRow == 0);
-    static_assert(kSliceBytes * G::kWaves <= static_cast<unsigned>(G::kLdsBytes));
+    static_assert(G::kMTilesPerWave % kSlicesPerBatch == 0);
+    static_assert(kSlicesPerBatch * kSliceBytes * G::kWaves <=
+                  static_cast<unsigned>(G::kLdsBytes));
 
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return 0; }
 
@@ -47,54 +50,67 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
     {
         const unsigned wave = threadIdx.x / G::kWaveSize;
         const unsigned lane = threadIdx.x % G::kWaveSize;
-        const unsigned slab = wave * kSliceBytes;
+        const unsigned slab = wave * kSlicesPerBatch * kSliceBytes;
         const unsigned write_base = slab + (lane % 16) * kRowPitch + (lane / 16) * 4;
         const index_t wave_row = p.m_start + static_cast<index_t>(wave / kWaveColumns) * G::kWaveTileM;
         const index_t wave_col = p.n_start + static_cast<index_t>(wave % kWaveColumns) * G::kWaveTileN;
         auto* const out = static_cast<bf16_t*>(p.d_ptr);
 
 #pragma unroll
-        for(index_t m = 0; m < G::kMTilesPerWave; ++m)
+        for(index_t m = 0; m < G::kMTilesPerWave; m += kSlicesPerBatch)
         {
 #pragma unroll
-            for(index_t n = 0; n < G::kNTilesPerWave; ++n)
+            for(unsigned slice = 0; slice < kSlicesPerBatch; ++slice)
             {
-                const auto values = acc.v[m * G::kNTilesPerWave + n];
-                const uint32_t first = pack(values[0], values[1]);
-                const uint32_t second = pack(values[2], values[3]);
-                const unsigned addr = write_base + static_cast<unsigned>(n) * 32;
-                asm volatile("ds_write2_b32 %0, %1, %2 offset1:4"
-                             ::"v"(addr), "v"(first), "v"(second) : "memory");
+#pragma unroll
+                for(index_t n = 0; n < G::kNTilesPerWave; ++n)
+                {
+                    const auto values = acc.v[(m + slice) * G::kNTilesPerWave + n];
+                    const uint32_t first = pack(values[0], values[1]);
+                    const uint32_t second = pack(values[2], values[3]);
+                    const unsigned addr =
+                        write_base + slice * kSliceBytes + static_cast<unsigned>(n) * 32;
+                    asm volatile("ds_write2_b32 %0, %1, %2 offset1:4"
+                                 ::"v"(addr), "v"(first), "v"(second) : "memory");
+                }
             }
             v7u::wait_lds_data_arrived<false>(0);
 
-            StoreVector segments[kReadsPerLane];
+            StoreVector segments[kSlicesPerBatch][kReadsPerLane];
 #pragma unroll
-            for(unsigned j = 0; j < kReadsPerLane; ++j)
+            for(unsigned slice = 0; slice < kSlicesPerBatch; ++slice)
             {
-                const unsigned row = lane / kUnitsPerRow + kRowsPerRead * j;
-                const unsigned column = lane % kUnitsPerRow;
-                segments[j] = v7u_epi_detail::ds_read_b128(
-                    slab + row * kRowPitch + column * kVectorBytes);
+#pragma unroll
+                for(unsigned j = 0; j < kReadsPerLane; ++j)
+                {
+                    const unsigned row = lane / kUnitsPerRow + kRowsPerRead * j;
+                    const unsigned column = lane % kUnitsPerRow;
+                    segments[slice][j] = v7u_epi_detail::ds_read_b128(
+                        slab + slice * kSliceBytes + row * kRowPitch + column * kVectorBytes);
+                }
             }
             // The register permutes must remain behind the wait for the inline LDS reads.
             v7u::wait_lds_data_arrived<false>(0);
 #pragma unroll
-            for(unsigned j = 0; j < kReadsPerLane; ++j)
+            for(unsigned slice = 0; slice < kSlicesPerBatch; ++slice)
             {
-                const auto v = segments[j];
-                const StoreVector contiguous{
-                    static_cast<int32_t>(__builtin_amdgcn_perm(v[1], v[0], 0x05040100)),
-                    static_cast<int32_t>(__builtin_amdgcn_perm(v[3], v[2], 0x05040100)),
-                    static_cast<int32_t>(__builtin_amdgcn_perm(v[1], v[0], 0x07060302)),
-                    static_cast<int32_t>(__builtin_amdgcn_perm(v[3], v[2], 0x07060302))};
-                const index_t row =
-                    wave_row + m * 16 + static_cast<index_t>(lane / kUnitsPerRow + kRowsPerRead * j);
-                const index_t column =
-                    wave_col + static_cast<index_t>(lane % kUnitsPerRow) * 8;
-                auto* const dst = &out[row * p.d_stride + column];
-                __builtin_memcpy(__builtin_assume_aligned(dst, kVectorBytes),
-                                 &contiguous, sizeof(contiguous));
+#pragma unroll
+                for(unsigned j = 0; j < kReadsPerLane; ++j)
+                {
+                    const auto v = segments[slice][j];
+                    const StoreVector contiguous{
+                        static_cast<int32_t>(__builtin_amdgcn_perm(v[1], v[0], 0x05040100)),
+                        static_cast<int32_t>(__builtin_amdgcn_perm(v[3], v[2], 0x05040100)),
+                        static_cast<int32_t>(__builtin_amdgcn_perm(v[1], v[0], 0x07060302)),
+                        static_cast<int32_t>(__builtin_amdgcn_perm(v[3], v[2], 0x07060302))};
+                    const index_t row =
+                        wave_row + (m + static_cast<index_t>(slice)) * 16 +
+                        static_cast<index_t>(lane / kUnitsPerRow + kRowsPerRead * j);
+                    const index_t column = wave_col + static_cast<index_t>(lane % kUnitsPerRow) * 8;
+                    auto* const dst = &out[row * p.d_stride + column];
+                    __builtin_memcpy(__builtin_assume_aligned(dst, kVectorBytes),
+                                     &contiguous, sizeof(contiguous));
+                }
             }
         }
     }

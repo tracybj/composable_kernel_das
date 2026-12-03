@@ -62,3 +62,46 @@ bash replay_final.sh replay_01
 两个分支通过 GPU3 上 32 组全输出与红区校验和查询测试。两条各自的三轮 ABBA 均提速，邻近 638 和 1137 的计时变化在 0.06% 内。冻结 BLAS 数据的 SHA256 校验通过。十条目标目前有七条达到 R≥0.99，三条达到 R≥1.00。C 组的 1131、1137、1143 仍低于 0.99。[三轮时延和精度](/workspace/bf16_nn_steady_release/decode_finish_20261202/trial32_qualification/report.json) · [复现脚本](/workspace/bf16_nn_steady_release/decode_finish_20261202/replay_followup.sh)
 
 成对写回的第一版在 0639 上触发 GPU 页错误。正式 5013 已在 GPU3 完成恢复核对。采用版使用有编译器调度约束的 LDS 等待，复测前确认了寄存器重排顺序。A 常驻版减少了 VMEM 和 LDS 指令，1132 的读取总量仍约 8.46 GB。[故障与修正记录](/workspace/bf16_nn_steady_release/decode_finish_20261202/README.md) · [实际发射计数](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_trial32_resident/report.json)
+
+## 收官配置
+
+| ID | 默认实例 | gfx936 BF16 NN 规则分组和配置 |
+|---:|---:|---|
+| 0639 | 5013 | G8、M256、N1024、K2048。两片成对 BF16 写回共享 LDS 等待。 |
+| 0805 | 5015 | G32、M64、N2048、K4096。两片成对 BF16 写回使用已经释放的前两个 LDS 槽。 |
+| 1131 | 5008 | G96、M1、N6144、K7168。省去无效 A 片段的 LDS 读取，保持四 wave 和原 MMAC 排程，分两批 48 组在同一 stream 发射。 |
+| 1137 | 5008 | G48、M1、N6144、K7168。使用同一单行流水，单次发射。 |
+| 1143 | 5008 | G24、M1、N6144、K7168。使用同一单行流水，单次发射。 |
+
+0639 和 0805 相对上一正式构建的三轮池化中位数提速分别为 0.339% 和 0.240%，各轮提速分别为 0.309%、0.308%、0.362% 和 0.381%、0.325%、0.094%。机器码核对覆盖了最后一个输入槽的读取范围和 BF16 写回的 LDS 等待顺序。[同卡三轮对照](/workspace/bf16_nn_steady_release/decode_finish_20261202/finish_vs_previous/report.json) · [5013 汇编顺序](/workspace/bf16_nn_steady_release/decode_finish_20261202/trial37_isa_order.txt) · [5015 汇编顺序](/workspace/bf16_nn_steady_release/decode_finish_20261202/trial42_isa_order.txt)
+
+1131 将同一份 96 组输入从单次 K32 发射改为两次后，筛选耗时由 6.636211 ms 降至 6.450805 ms。1137、1143 的单次发射在各自分组规模下通过筛选。单行 A 常驻 6114、1143 的 A 分段预取、5015 的尾波拆分及 0621 的成对写回保留为实验用。0621 使用原 5015，1132 使用第二轮验收的两行 A 常驻 6114。[完整候选记录](/workspace/bf16_nn_steady_release/decode_finish_20261202/README.md) · [96 组拆批对照](/workspace/bf16_nn_steady_release/decode_finish_20261202/trial39_c/report.json)
+
+## 收官三轮 ABBA
+
+对照为第一刀的 `round1_prod_binary`。使用物理 GPU3、默认选核、预热 10 次、`3×20` 样本中位数。耗时为各臂六个进程中位数的池化中位数。R 使用原冻结 BLAS 耗时，冻结文件通过 SHA256 校验。逐轮旧、新臂中位数、极差和最大样本 CV 保存在 CSV 中。[逐轮时延和波动](/workspace/bf16_nn_steady_release/decode_finish_20261202/finish_results.csv) · [完整报告](/workspace/bf16_nn_steady_release/decode_finish_20261202/finish_qualification/report.json)
+
+| ID | 第一刀 → 最终实例 | 第一刀 ms | 最终 ms | 提速 | 冻结 BLAS ms | R |
+|---:|---|---:|---:|---:|---:|---:|
+| 0620 | 6113 → 6117 | 0.124843 | 0.121208 | +2.999% | 0.122144 | 1.007722 |
+| 0621 | 5015 → 5015 | 0.127741 | 0.127709 | +0.025% | 0.126824 | 0.993073 |
+| 0622 | 5019 → 6116 | 0.149447 | 0.144622 | +3.337% | 0.144448 | 0.998799 |
+| 0639 | 5013 → 5013 | 0.054739 | 0.054207 | +0.982% | 0.054144 | 0.998837 |
+| 0662 | 5006 → 5016 | 0.256537 | 0.250208 | +2.530% | 0.252456 | 1.008984 |
+| 0805 | 5015 → 5015 | 0.434108 | 0.433066 | +0.241% | 0.431672 | 0.996781 |
+| 1131 | 6114 → 5008 | 6.623826 | 6.447678 | +2.732% | 6.463782 | 1.002498 |
+| 1132 | 6114 → 6114 | 6.628147 | 6.594384 | +0.512% | 6.535382 | 0.991053 |
+| 1137 | 6114 → 5008 | 3.306238 | 3.211096 | +2.963% | 3.248047 | 1.011507 |
+| 1143 | 5008 → 5008 | 1.662710 | 1.617562 | +2.791% | 1.609095 | 0.994766 |
+| 0211 | 5006 → 5006 | 0.427822 | 0.427809 | +0.003% | 0.429816 | 1.004692 |
+
+十条目标在每轮的候选臂中位数均达到 0.99，四条的池化中位数达到 1.00。0622 的各轮新臂中位数跨过了 1.00，表中记录合并结果。0621 和 0211 的耗时差处在测量波动内。0211 作为附加对照单列。43 组全输出和红区均通过三次校验，选核测试返回 `DEVICE_ARGS_QUERY_PASS`。主验收的 176 次调用前后 GPU3 均为空闲、Normal，且无新增匹配的内核日志。[精度日志](/workspace/bf16_nn_steady_release/decode_finish_20261202/finish_qualification/report.json) · [GPU 门禁](/workspace/bf16_nn_steady_release/decode_finish_20261202/finish_qualification/health.jsonl)
+
+1131 的实际发射记录在同一队列显示 dispatch 8 和 9。两个网格各 589,824 线程、2,304 个 CTA、9,216 个 wave，均使用 32 KiB LDS。用于定位的 `.perf` 对应第一批 dispatch 8，计时验收来自正式 benchmark。[两个网格和计数](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_finish_split_counts/finish_benchmark/results.txt) · [第一批 .perf](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_finish_split_perf/finish_benchmark/431262_finish_benchmark.perf)
+
+```bash
+cd /workspace/bf16_nn_steady_release/decode_finish_20261202
+bash replay_completion.sh completion_replay
+```
+
+复现脚本先核对第一刀、冻结数据与最终构建的 SHA256，然后持有既有 GPU3 锁执行全部验收。[复现脚本](/workspace/bf16_nn_steady_release/decode_finish_20261202/replay_completion.sh) · [最终构建摘要](/workspace/bf16_nn_steady_release/decode_finish_20261202/finish_sha256.txt)
