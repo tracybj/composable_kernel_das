@@ -132,7 +132,7 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
     # CSV 内使用分号避免和列分隔符冲突；传给 benchmark 时恢复为逗号列表。
     lengths = [item for item in row["group_lengths"].split(";") if item != ""]
     scaled_int8 = row["dtype"] in ("int8_bf16", "int8_fp16")
-    int8 = row["dtype"] == "int8" or scaled_int8
+    int8 = scaled_int8
     command = [
         str(args.binary),
         f"--m={positive(row, 'm', 0)}",
@@ -165,16 +165,6 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         command.append(f"--blas-root={args.blas_root}")
     if scaled_int8:
         command.append(f"--gemm-repeat={positive(row, 'gemm_repeat', 50)}")
-    if row['dtype']=='int8':
-        command.append(f"--repeat={positive(row,'repeat',50)}")
-        if row.get('time','')!='':
-            timed=int(row['time'])
-            if timed not in (0,1):raise ValueError('time must be 0 or 1')
-            command.append(f"--time={timed}")
-        if row.get('blas_index','')!='':
-            index=int(row['blas_index'])
-            if index<0:raise ValueError('blas_index must be nonnegative')
-            command.append(f"--blas-index={index}")
     return command
 
 

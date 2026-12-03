@@ -7,4 +7,3 @@ providers/grouped_gemm_bw_bf16_nn_fixed.cu
 providers/grouped_gemm_bw_bf16_nn_fast.cu
 providers/grouped_gemm_bw_bf16_tn_transposed.cu
 providers/grouped_gemm_bw_bf16_tn_logical_k_tail.cu
-../24_grouped_gemm_int8_nt/instances.cpp
