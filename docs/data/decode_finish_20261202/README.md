@@ -107,3 +107,5 @@ bash replay_completion.sh completion_replay
 ```
 
 复现脚本先核对第一刀、冻结数据与最终构建的 SHA256，然后持有既有 GPU3 锁执行全部验收。[复现脚本](/workspace/bf16_nn_steady_release/decode_finish_20261202/replay_completion.sh) · [最终构建摘要](/workspace/bf16_nn_steady_release/decode_finish_20261202/finish_sha256.txt)
+
+ID1131 同为 48+48 的单行特化版与普通 5008 经过三轮交错，普通版耗时增加 3.56%，保留单行特化版。[12 月 3 日 ID1131 对照](id1131_k32.md)
