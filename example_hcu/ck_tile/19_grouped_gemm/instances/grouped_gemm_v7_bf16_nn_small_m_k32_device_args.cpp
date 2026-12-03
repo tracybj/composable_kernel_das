@@ -29,16 +29,16 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_device_arg
             Row, Row, Row, Bf16, Bf16, float, Bf16>(
             chunk_args, chunk_groups, chunk_tiles, tiles_per_group, stream);
     };
-    constexpr int kChunkGroups = 48;
-    if(groups == 2 * kChunkGroups)
+    if(groups == 24 || groups == 96)
     {
-        // Two 48-group grids sustain more bandwidth than one 96-group grid.
+        // Two equal grids were faster for these group counts on the single-row path.
+        const int chunk_groups = groups / 2;
         const std::uint64_t chunk_tiles = tiles / 2;
         const auto* group_args = static_cast<const ck_tile::GemmTransKernelArgImpl<0>*>(args);
-        const int first = launch(group_args, kChunkGroups, chunk_tiles);
+        const int first = launch(group_args, chunk_groups, chunk_tiles);
         if(first != 0)
             return first;
-        return launch(group_args + kChunkGroups, kChunkGroups, chunk_tiles);
+        return launch(group_args + chunk_groups, chunk_groups, chunk_tiles);
     }
     return launch(args, groups, tiles);
 }
