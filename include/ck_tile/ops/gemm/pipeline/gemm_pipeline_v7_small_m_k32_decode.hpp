@@ -415,7 +415,8 @@ struct V7SmallMK32Pgr4Geometry
     static constexpr index_t kLdsBytes         = kNumStages * kLdsBytesPerStage;
 };
 
-template <typename Problem, index_t TileN, bool kSlcB = false, int FixedStages = 0, int Waves = 4>
+template <typename Problem, index_t TileN, bool kSlcB = false, int FixedStages = 0, int Waves = 4,
+          bool ByteOffsetB = false, bool WaitBeforeMmac = false>
 struct Bf16NNScheduleV7SmallMK32Pgr4 : Bf16NNMatrixPipelineTraits<Problem, V7SmallMK32Pgr4Geometry<TileN, Waves>, V7SmallMAccTile<V7SmallMK32Pgr4Geometry<TileN, Waves>>>
 {
     using G = V7SmallMK32Pgr4Geometry<TileN, Waves>;
@@ -438,7 +439,7 @@ struct Bf16NNScheduleV7SmallMK32Pgr4 : Bf16NNMatrixPipelineTraits<Problem, V7Sma
     struct Addr
     {
         v7u::buffer_rsrc_t a_rsrc, b_rsrc;
-        uint64_t b_pair;
+        std::conditional_t<ByteOffsetB, uint32_t, uint64_t> b_address;
         uint64_t a_pair;
         uint32_t a_rd[G::kMTilesPerWave];
         uint32_t b_rb[G::kNTilesPerWave / 2];
@@ -486,24 +487,31 @@ struct Bf16NNScheduleV7SmallMK32Pgr4 : Bf16NNMatrixPipelineTraits<Problem, V7Sma
                 v7u::buffer_load_dwordx4_idxen_lds(s.a_rsrc, s.a_pair, so_a, m0_a);
         };
         auto emit_b = [&]() {
-            if constexpr(kSlcB)
+            if constexpr(ByteOffsetB)
             {
-                v7u::buffer_load_dwordx4_idxen_lds_t(s.b_rsrc, s.b_pair, so_b, m0_b);
+                static_assert(!kSlcB && G::kBlockN == 128 && Waves == 4);
+                const uint32_t second = s.b_address + 4u * static_cast<uint32_t>(s.b_stride_bytes);
+                v7u::buffer_load_dwordx4_offen_lds(s.b_rsrc, s.b_address, so_b, m0_b);
+                v7u::buffer_load_dwordx4_offen_lds(s.b_rsrc, second, so_b, m0_b + 4096u);
+            }
+            else if constexpr(kSlcB)
+            {
+                v7u::buffer_load_dwordx4_idxen_lds_t(s.b_rsrc, s.b_address, so_b, m0_b);
                 if constexpr(G::kBlockN == 128 && Waves == 4)
                 {
                     const uint32_t so_b2 =
                         __builtin_amdgcn_readfirstlane(so_b + 4u * (uint32_t)s.b_stride_bytes);
-                    v7u::buffer_load_dwordx4_idxen_lds_t(s.b_rsrc, s.b_pair, so_b2, m0_b + 4096u);
+                    v7u::buffer_load_dwordx4_idxen_lds_t(s.b_rsrc, s.b_address, so_b2, m0_b + 4096u);
                 }
             }
             else
             {
-                v7u::buffer_load_dwordx4_idxen_lds(s.b_rsrc, s.b_pair, so_b, m0_b);
+                v7u::buffer_load_dwordx4_idxen_lds(s.b_rsrc, s.b_address, so_b, m0_b);
                 if constexpr(G::kBlockN == 128 && Waves == 4)
                 {
                     const uint32_t so_b2 =
                         __builtin_amdgcn_readfirstlane(so_b + 4u * (uint32_t)s.b_stride_bytes);
-                    v7u::buffer_load_dwordx4_idxen_lds(s.b_rsrc, s.b_pair, so_b2, m0_b + 4096u);
+                    v7u::buffer_load_dwordx4_idxen_lds(s.b_rsrc, s.b_address, so_b2, m0_b + 4096u);
                 }
             }
         };
@@ -562,9 +570,19 @@ struct Bf16NNScheduleV7SmallMK32Pgr4 : Bf16NNMatrixPipelineTraits<Problem, V7Sma
             read_a_slot(a_bank[kBankNext]);
             v7u::wait_lds_data_arrived<false>(G::kReadsPerStage);
             issue_loads(s, kt + G::kPrefetchDist, kLoadSlot);
-            mmac_tile(acc, a_bank, b_bank, kBankCur);
-            wait_buf_2();
-            v7u::wait_all_warp_arrived();
+            if constexpr(WaitBeforeMmac)
+            {
+                // Publish the next LDS panel before computing from the current register bank.
+                wait_buf_2();
+                v7u::wait_all_warp_arrived();
+                mmac_tile(acc, a_bank, b_bank, kBankCur);
+            }
+            else
+            {
+                mmac_tile(acc, a_bank, b_bank, kBankCur);
+                wait_buf_2();
+                v7u::wait_all_warp_arrived();
+            }
         }
         else
         {
@@ -602,8 +620,8 @@ struct Bf16NNScheduleV7SmallMK32Pgr4 : Bf16NNMatrixPipelineTraits<Problem, V7Sma
     CK_TILE_DEVICE static void run_tile(const V7UniformTileParams& p, AccTile& acc, void* smem);
 };
 
-template <typename Problem, index_t TileN, bool kSlcB, int FixedStages, int Waves>
-CK_TILE_DEVICE void Bf16NNScheduleV7SmallMK32Pgr4<Problem, TileN, kSlcB, FixedStages, Waves>::run_tile(
+template <typename Problem, index_t TileN, bool kSlcB, int FixedStages, int Waves, bool ByteOffsetB, bool WaitBeforeMmac>
+CK_TILE_DEVICE void Bf16NNScheduleV7SmallMK32Pgr4<Problem, TileN, kSlcB, FixedStages, Waves, ByteOffsetB, WaitBeforeMmac>::run_tile(
     const V7UniformTileParams& p, AccTile& acc, void* smem)
 {
     using namespace v7u_detail;
@@ -636,11 +654,15 @@ CK_TILE_DEVICE void Bf16NNScheduleV7SmallMK32Pgr4<Problem, TileN, kSlcB, FixedSt
         const uint32_t b_k    = (r16 & 3u) + 8u * (r16 >> 2) + ((narrow || Waves == 8) ? 4u * (row >> 4) : 0u);
         const uint32_t octet  = (uint32_t)(lane & (narrow ? 7 : 15)) ^ (4u * (r16 & 1u));
         const uint32_t col    = (uint32_t)n_block_start + 8u * octet;
-        uint32_t stride       = v7u::fast_srd_stride((uint32_t)S.b_stride_bytes);
-        const uint32_t offset = b_k * ((uint32_t)S.b_stride_bytes - stride) + col * 2u;
-        S.b_pair              = (uint64_t)b_k | ((uint64_t)offset << 32);
-        S.b_rsrc              = make_buffer_rsrc(
-            p.b_ptr, stride, (uint32_t)((int64_t)p.k * S.b_stride_bytes), false);
+        const uint32_t pitch = static_cast<uint32_t>(S.b_stride_bytes);
+        const uint32_t stride = ByteOffsetB ? 0u : v7u::fast_srd_stride(pitch);
+        const uint32_t offset = b_k * (pitch - stride) + col * 2u;
+        if constexpr(ByteOffsetB)
+            S.b_address = offset;
+        else
+            S.b_address = static_cast<uint64_t>(b_k) | (static_cast<uint64_t>(offset) << 32);
+        S.b_rsrc = make_buffer_rsrc(
+            p.b_ptr, stride, static_cast<uint32_t>(static_cast<int64_t>(p.k) * pitch), false);
     }
 
     // A = [M, K], K-contiguous
@@ -2023,8 +2045,10 @@ struct Bf16NNScheduleV7M128K32S2 : Bf16NNMatrixPipelineTraits<Problem, V7M128K32
 template <typename Problem, int FixedStages = 0>
 using GemmPipelineV7SmallM32K32 = Bf16NNMatrixPipeline<Bf16NNScheduleV7SmallM32K32<Problem, FixedStages>>;
 
-template <typename Problem, index_t TileN, bool kSlcB = false, int FixedStages = 0, int Waves = 4>
-using GemmPipelineV7SmallMK32Pgr4 = Bf16NNMatrixPipeline<Bf16NNScheduleV7SmallMK32Pgr4<Problem, TileN, kSlcB, FixedStages, Waves>>;
+template <typename Problem, index_t TileN, bool kSlcB = false, int FixedStages = 0, int Waves = 4,
+          bool ByteOffsetB = false, bool WaitBeforeMmac = false>
+using GemmPipelineV7SmallMK32Pgr4 = Bf16NNMatrixPipeline<
+    Bf16NNScheduleV7SmallMK32Pgr4<Problem, TileN, kSlcB, FixedStages, Waves, ByteOffsetB, WaitBeforeMmac>>;
 
 
 

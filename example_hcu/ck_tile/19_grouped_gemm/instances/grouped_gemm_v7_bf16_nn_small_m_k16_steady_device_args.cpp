@@ -3,12 +3,21 @@
 // P6f independent experimental instance 5015; attribute contract in selector.
 #include "grouped_gemm_v7_steady_launch.hpp"
 
+namespace {
+struct PackedStoreConfig : GemmConfigV7Steady<0, 128>
+{
+    template <typename Problem>
+    using ExperimentPipeline = ck_tile::GemmPipelineV7SmallMK32Pgr4<
+        Problem, 128, false, kFixedStages, 4, /*ByteOffsetB=*/true, /*WaitBeforeMmac=*/true>;
+};
+} // namespace
+
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_steady_packed_device_args(
     void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tpg)
 {
     using Row = ck_tile::tensor_layout::gemm::RowMajor;
     using Bf16 = ck_tile::bf16_t;
-    return v7_steady_launch::launch<GemmConfigV7Steady<0, 128>,
+    return v7_steady_launch::launch<PackedStoreConfig,
         Row, Row, Row, Bf16, Bf16, float, Bf16, true, 0, false, true>(
             args, groups, tiles, tpg, stream);
 }
