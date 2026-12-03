@@ -32,11 +32,36 @@ struct Bf16NNTailGeometry
     static constexpr index_t kBPackMask = TileN == 256 ? 31 : 15;
 };
 
+// Four waves cover the full 128 columns and distinct 32-row strips.
+struct Bf16NNTailWideWave : Bf16NNTailGeometry<128>
+{
+    static constexpr index_t kWaveTileM = 32, kWaveTileN = 128;
+    static constexpr index_t kMTilesPerWave = 2, kNTilesPerWave = 8;
+    static constexpr index_t kNWaveShift = 0, kNWaveMask = 0;
+};
+
+template <index_t TileN, bool TransposeWideWave>
+using Bf16NNTailWaveGeometry = std::conditional_t<TransposeWideWave, Bf16NNTailWideWave,
+                                                  Bf16NNTailGeometry<TileN>>;
+
 namespace bf16_nn_tail {
 template <typename G, uint32_t Offset>
 CK_TILE_DEVICE void read_a(uint32_t base, v7u::vec4_bf16 (&out)[G::kMTilesPerWave])
 {
-    v7u::ds_read_b64_x4<Offset>(base, out[0], out[1], out[2], out[3]);
+    if constexpr(G::kMTilesPerWave == 2)
+        v7sm::read_a<G, Offset>(base, out);
+    else
+        v7u::ds_read_b64_x4<Offset>(base, out[0], out[1], out[2], out[3]);
+}
+
+template <typename G, uint32_t Offset>
+CK_TILE_DEVICE void read_b(const uint32_t (&rb)[G::kNTilesPerWave / 2],
+                           v7u::vec4_bf16 (&out)[G::kNTilesPerWave])
+{
+    if constexpr(G::kNTilesPerWave == 8)
+        v7u::ds_read_m32x16_x8<Offset>(rb, out);
+    else
+        v7sm::read_b<G, Offset>(rb, out);
 }
 
 template <index_t TileN>
@@ -57,13 +82,14 @@ CK_TILE_DEVICE void load_a(v7u::buffer_rsrc_t rsrc, uint64_t pair,
 }
 } // namespace bf16_nn_tail
 
-template <typename Problem, index_t TileN, int FixedStages = 0>
+template <typename Problem, index_t TileN, int FixedStages = 0, bool TransposeWideWave = false>
 struct Bf16NNTailSchedule
     : Bf16NNMatrixPipelineTraits<Problem,
-                                 Bf16NNTailGeometry<TileN>,
-                                 V7SmallMAccTile<Bf16NNTailGeometry<TileN>>>
+                                 Bf16NNTailWaveGeometry<TileN, TransposeWideWave>,
+                                 V7SmallMAccTile<Bf16NNTailWaveGeometry<TileN, TransposeWideWave>>>
 {
-    using G       = Bf16NNTailGeometry<TileN>;
+    using G       = Bf16NNTailWaveGeometry<TileN, TransposeWideWave>;
+    static_assert(!TransposeWideWave || TileN == 128);
     static_assert(TileN == 128 || TileN == 256);
     using AccTile = V7SmallMAccTile<G>;
     static constexpr V7UniformKind kKind = V7UniformKind::NN;
@@ -103,16 +129,22 @@ struct Bf16NNTailSchedule
                                       const BOpBank& b_bank,
                                       int bank)
     {
+        const auto multiply = [](const auto& a, const auto& b, const auto& c) {
+            if constexpr(TransposeWideWave)
+                return v7u::mmac_bf16(b, a, c);
+            else
+                return v7u::mmac_bf16(a, b, c);
+        };
         // The pragma-unrolled loop body is written out for bank 0 so the MMAC
         // burst starts with a `s_setprio 3` as in the reference kernel.
-        acc.v[0] = v7u::mmac_bf16(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
+        acc.v[0] = multiply(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
         v7u::set_prio<3>();
 #pragma unroll
         for(index_t i = 1; i < G::kMmacPerStage; ++i)
         {
             const index_t m = i / G::kNTilesPerWave;
             const index_t n = i % G::kNTilesPerWave;
-            acc.v[i]       = v7u::mmac_bf16(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
+            acc.v[i]       = multiply(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
         }
         v7u::set_prio<1>();
     }
@@ -127,12 +159,12 @@ struct Bf16NNTailSchedule
         {
             if constexpr(kKind == V7UniformKind::NN)
             {
-                v7sm::read_b<G, kReadSlot>(s.b_rb, b_bank[kBank]);
+                bf16_nn_tail::read_b<G, kReadSlot>(s.b_rb, b_bank[kBank]);
                 bf16_nn_tail::read_a<G, kReadSlot>(s.a_rd, a_bank[kBank]);
             }
             else
             {
-                v7sm::read_b<G, kReadSlot>(s.b_rb, b_bank[kBank]);
+                bf16_nn_tail::read_b<G, kReadSlot>(s.b_rb, b_bank[kBank]);
                 v7u::ds_read_m32x16_x4<kReadSlot>(s.a_rb, a_bank[kBank]);
             }
         }
@@ -219,8 +251,8 @@ struct Bf16NNTailSchedule
 // ring arithmetic follows the original V7 kernel. The smaller MMAC bursts
 // require the additional LDS completion wait before each block barrier.
 // ---------------------------------------------------------------------------
-template <typename Problem, index_t TileN, int FixedStages>
-CK_TILE_DEVICE void Bf16NNTailSchedule<Problem, TileN, FixedStages>::run_tile(
+template <typename Problem, index_t TileN, int FixedStages, bool TransposeWideWave>
+CK_TILE_DEVICE void Bf16NNTailSchedule<Problem, TileN, FixedStages, TransposeWideWave>::run_tile(
     const V7UniformTileParams& p, AccTile& acc, void* smem)
 {
     using namespace v7u_detail;
@@ -365,7 +397,7 @@ CK_TILE_DEVICE void Bf16NNTailSchedule<Problem, TileN, FixedStages>::run_tile(
     {
         ds_read_m32x16_x4<0>(S.a_rb, a_bank[0]);
     }
-    v7sm::read_b<G, 0>(S.b_rb, b_bank[0]);
+    bf16_nn_tail::read_b<G, 0>(S.b_rb, b_bank[0]);
     wait_all_buffer_data_arrived<true>(2 * (G::kNumStages - 2));
     if constexpr(kKind == V7UniformKind::NN)
     {
@@ -375,7 +407,7 @@ CK_TILE_DEVICE void Bf16NNTailSchedule<Problem, TileN, FixedStages>::run_tile(
     {
         ds_read_m32x16_x4<G::kLdsBytesPerStage>(S.a_rb, a_bank[1]);
     }
-    v7sm::read_b<G, G::kLdsBytesPerStage>(S.b_rb, b_bank[1]);
+    bf16_nn_tail::read_b<G, G::kLdsBytesPerStage>(S.b_rb, b_bank[1]);
     wait_all_buffer_data_arrived<true>(2);
     // lgkmcnt(0), not 8: the pre-loop load below overwrites slot 0, so both
     // prologue bursts must be fully drained first.
@@ -550,8 +582,9 @@ CK_TILE_DEVICE void Bf16NNTailSchedule<Problem, TileN, FixedStages>::run_tile(
 }
 
 // Compatibility names select policies; they are not independent pipelines.
-template <typename Problem, index_t TileN, int FixedStages = 0>
-using GemmPipelineV7Tail128 = Bf16NNMatrixPipeline<Bf16NNTailSchedule<Problem, TileN, FixedStages>>;
+template <typename Problem, index_t TileN, int FixedStages = 0, bool TransposeWideWave = false>
+using GemmPipelineV7Tail128 =
+    Bf16NNMatrixPipeline<Bf16NNTailSchedule<Problem, TileN, FixedStages, TransposeWideWave>>;
 
 template <typename Problem, index_t TileN, int FixedStages = 0>
 using GemmPipelineV7Tail256 = Bf16NNMatrixPipeline<Bf16NNTailSchedule<Problem, TileN, FixedStages>>;

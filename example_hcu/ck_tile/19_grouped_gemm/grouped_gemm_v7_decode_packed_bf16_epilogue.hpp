@@ -5,6 +5,13 @@
 #include "grouped_gemm_v7_uniform_epilogue.hpp"
 
 namespace ck_tile {
+namespace v7u_epi_detail {
+CK_TILE_DEVICE uint32_t rounded_bf16_bits(float value)
+{
+    const uint32_t bits = bit_cast<uint32_t>(value);
+    return bits + 0x7fffu + ((bits >> 16) & 1u);
+}
+} // namespace v7u_epi_detail
 
 // Packed writeback for full tiles after the fixed K tail releases the input ring.
 template <typename G, typename AccTile>
@@ -33,15 +40,10 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
 
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return 0; }
 
-    CK_TILE_DEVICE static uint32_t rounded_bits(float value)
-    {
-        const uint32_t bits = bit_cast<uint32_t>(value);
-        return bits + 0x7fffu + ((bits >> 16) & 1u);
-    }
-
     CK_TILE_DEVICE static uint32_t pack(float first, float second)
     {
-        return __builtin_amdgcn_perm(rounded_bits(second), rounded_bits(first), 0x07060302);
+        return __builtin_amdgcn_perm(v7u_epi_detail::rounded_bf16_bits(second),
+                                     v7u_epi_detail::rounded_bf16_bits(first), 0x07060302);
     }
 
     CK_TILE_DEVICE static void store_tile(const V7UniformTileParams& p,
@@ -113,6 +115,45 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
                 }
             }
         }
+    }
+};
+
+// With reversed MMAC operands, lane % 16 owns contiguous output columns.
+template <typename G, typename AccTile>
+struct GroupedGemmV7TransposedBf16Epilogue
+{
+    using ODataType = bf16_t;
+    using DsDataType = tuple<>;
+    using DsLayout = tuple<>;
+    static constexpr index_t NumDTensor = 0;
+    static constexpr auto MemoryOperation = memory_operation_enum::set;
+    static_assert(G::kWaveTileN == G::kBlockN);
+    static_assert(G::kWaveTileM * G::kWaves == G::kBlockM);
+
+    CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return 0; }
+
+    CK_TILE_DEVICE static void store_tile(const V7UniformTileParams& p,
+                                          const AccTile& acc,
+                                          void*)
+    {
+        const index_t wave = threadIdx.x / G::kWaveSize;
+        const index_t lane = threadIdx.x % G::kWaveSize;
+        const index_t first_row = p.m_start + wave * G::kWaveTileM + lane / 16;
+        const index_t column = p.n_start + (lane % 16);
+        auto* const out = static_cast<bf16_t*>(p.d_ptr);
+
+        static_for<0, G::kMmacPerStage * 4, 1>{}([&](auto vi) {
+            constexpr int v = decltype(vi)::value;
+            constexpr int n = v % G::kNTilesPerWave;
+            constexpr int component = (v / G::kNTilesPerWave) % 4;
+            constexpr int m = v / (4 * G::kNTilesPerWave);
+            const index_t row = first_row + 16 * m + 4 * component;
+            auto* dst = out + static_cast<long_index_t>(row) * p.d_stride + column;
+            const auto bits = v7u_epi_detail::rounded_bf16_bits(
+                acc.v[m * G::kNTilesPerWave + n][component]);
+            asm volatile("global_store_short_d16_hi %0, %1, off offset:%2"
+                         :: "v"(dst), "v"(bits), "n"(16 * sizeof(bf16_t) * n) : "memory");
+        });
     }
 };
 

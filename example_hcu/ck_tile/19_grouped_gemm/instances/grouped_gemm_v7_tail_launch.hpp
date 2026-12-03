@@ -10,6 +10,8 @@ struct GemmConfigV7Tail128 : GemmConfigV7SmallM<128>
     static constexpr ck_tile::index_t M_Tile = 128;
 };
 namespace v7_tail_launch {
+enum class StoreMode { Default, Packed, TransposedWideWave };
+
 template <typename Config,
           typename ALayout,
           typename BLayout,
@@ -19,7 +21,7 @@ template <typename Config,
           typename AccDataType,
           typename CDataType,
           bool FullTile = false, int FixedStages = 0, int FixedTilesPerGroup = 0, int FixedNTiles = 0,
-          bool PackedStore = false>
+          StoreMode Store = StoreMode::Default>
 inline int launch(const void* kargs_dev,
                   int group_count,
                   std::uint64_t tile_slots,
@@ -61,16 +63,19 @@ inline int launch(const void* kargs_dev,
                                                           2,
                                                           2>;
 
-    using Pipeline = ck_tile::GemmPipelineV7Tail128<Problem, 128, FixedStages>;
-    static_assert(!PackedStore ||
+    constexpr bool transpose = Store == StoreMode::TransposedWideWave;
+    using Pipeline = ck_tile::GemmPipelineV7Tail128<Problem, 128, FixedStages, transpose>;
+    static_assert(Store == StoreMode::Default ||
                   (FullTile && FixedStages > 0 && std::is_same_v<CDataType, ck_tile::bf16_t>));
     using DefaultEpilogue =
         ck_tile::GroupedGemmV7TailStoreEpilogue<CDataType, typename Pipeline::AccTile, typename Pipeline::G, FullTile>;
-    // The fixed tail drains VMEM and synchronizes after its final shared operand read.
-    using Epilogue = std::conditional_t<PackedStore,
-        ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<typename Pipeline::G,
-                                                      typename Pipeline::AccTile>,
-        DefaultEpilogue>;
+    using G = typename Pipeline::G;
+    using AccTile = typename Pipeline::AccTile;
+    using Epilogue = std::conditional_t<transpose,
+        ck_tile::GroupedGemmV7TransposedBf16Epilogue<G, AccTile>,
+        std::conditional_t<Store == StoreMode::Packed,
+                           ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<G, AccTile>,
+                           DefaultEpilogue>>;
     using Partitioner = ck_tile::GemmSpatiallyLocalTilePartitioner<Shape,
                                                                   Config::TileParitionerGroupNum,
                                                                   Config::TileParitionerM01>;

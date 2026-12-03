@@ -31,7 +31,7 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_packed_device_args(
     using Row = ck_tile::tensor_layout::gemm::RowMajor;
     using Bf16 = ck_tile::bf16_t;
     return v7_tail_launch::launch<GemmConfigV7Tail128, Row, Row, Row, Bf16, Bf16, float,
-        Bf16, true, 128, 16, 8, true>(args, groups, tiles, tiles_per_group, stream);
+        Bf16, true, 128, 16, 8, v7_tail_launch::StoreMode::TransposedWideWave>(args, groups, tiles, tiles_per_group, stream);
 }
 
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_k_device_args(
