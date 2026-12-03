@@ -14,6 +14,8 @@
 
 0805 的固定 TPG 候选三轮提速为 0.03%、−0.12%、0.37%，继续沿用第一刀的 5015。C 组尝试了寄存器 GEMV、协作合并读取、权重条带遍历、wave 私有 LDS、七槽流水与 A 片段合并读取，最终保留 6114 和 5008。C 组源码快照与测量留在实验目录。[实验记录](/workspace/bf16_nn_steady_release/decode_finish_20261202/README.md)
 
+GPU3 上固定 Matmul 5794 的 1143 和 1132 耗时分别为 1.614024 ms 和 6.527040 ms，与 GPU0 冻结值的差异均小于 0.31%。1132 的正式核与瘦 M 候选都实际读取约 8.46 GB。瘦 M 候选从六槽减到四槽后，读地址等待周期从 2.12 亿降至 131 万，CK 仍慢于正式 6114。计数器与 `.perf` 用于诊断，R 沿用冻结数据。[同卡 Matmul 复测](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_reference_5794/report.json) · [6114、六槽 .perf](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_c_profiles_sections/report.json) · [四槽 .perf](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_c_profile_6121_sections/report.json)
+
 ## 三轮 ABBA 复测
 
 物理 GPU3，预热 10 次，每个性能样本连续发射 20 次并取均值，每次进程报告三个样本的中位数。表中耗时为各臂六个进程中位数的中位数。提速按第一刀耗时除以新耗时计算。
