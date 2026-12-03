@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 #include "grouped_gemm_v7_small_m_launch.hpp"
+#include "../grouped_gemm_v7_decode_packed_bf16_epilogue.hpp"
 #include "../grouped_gemm_v7_tail_epilogue.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_bf16_nn_tail.hpp"
 struct GemmConfigV7Tail128 : GemmConfigV7SmallM<128>
@@ -17,7 +18,8 @@ template <typename Config,
           typename BDataType,
           typename AccDataType,
           typename CDataType,
-          bool FullTile = false, int FixedStages = 0, int FixedTilesPerGroup = 0, int FixedNTiles = 0>
+          bool FullTile = false, int FixedStages = 0, int FixedTilesPerGroup = 0, int FixedNTiles = 0,
+          bool PackedStore = false>
 inline int launch(const void* kargs_dev,
                   int group_count,
                   std::uint64_t tile_slots,
@@ -60,8 +62,15 @@ inline int launch(const void* kargs_dev,
                                                           2>;
 
     using Pipeline = ck_tile::GemmPipelineV7Tail128<Problem, 128, FixedStages>;
-    using Epilogue =
+    static_assert(!PackedStore ||
+                  (FullTile && FixedStages > 0 && std::is_same_v<CDataType, ck_tile::bf16_t>));
+    using DefaultEpilogue =
         ck_tile::GroupedGemmV7TailStoreEpilogue<CDataType, typename Pipeline::AccTile, typename Pipeline::G, FullTile>;
+    // The fixed tail drains VMEM and synchronizes after its final shared operand read.
+    using Epilogue = std::conditional_t<PackedStore,
+        ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<typename Pipeline::G,
+                                                      typename Pipeline::AccTile>,
+        DefaultEpilogue>;
     using Partitioner = ck_tile::GemmSpatiallyLocalTilePartitioner<Shape,
                                                                   Config::TileParitionerGroupNum,
                                                                   Config::TileParitionerM01>;

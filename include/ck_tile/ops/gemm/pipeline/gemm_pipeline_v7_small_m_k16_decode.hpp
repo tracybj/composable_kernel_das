@@ -579,7 +579,7 @@ CK_TILE_DEVICE void Bf16NNScheduleV7Square128Pgr4<Problem, TileN>::run_tile(
     if(kt < S.n_stages) { stage_step<0, true, false>(S, acc, a_bank, b_bank, kt); ++kt; }
 }
 
-template <index_t BM, index_t BN>
+template <index_t BM, index_t BN, int ResidentRows = 0>
 struct V7RectK16W8Geometry
 {
     static_assert((BM == 128 && BN == 256) || (BM == 256 && BN == 128));
@@ -599,20 +599,37 @@ struct V7RectK16W8Geometry
     static constexpr index_t kOpRing           = 3;
     static constexpr index_t kPhaseCycle       = 12;
     static constexpr index_t kPrefetchDist     = 4;
-    static constexpr index_t kLdsBytesA        = BM * kStageK * 2;
+    static constexpr index_t kResidentK        = 7168;
+    static constexpr index_t kResidentRowBytes = kResidentK * 2;
+    static constexpr index_t kLdsBytesA        = ResidentRows == 0 ? BM * kStageK * 2 : 0;
     static constexpr index_t kLdsBytesB        = kStageK * BN * 2;
-    static constexpr index_t kLdsBytesPerStage = kLdsBytesA + kLdsBytesB; // 12288
-    static constexpr index_t kLdsBytes         = kNumStages * kLdsBytesPerStage; // 49152
+    static constexpr index_t kLdsBytesPerStage = kLdsBytesA + kLdsBytesB;
+    static constexpr index_t kResidentBase     = kNumStages * kLdsBytesPerStage;
+    static constexpr index_t kZeroBase         = kResidentBase + ResidentRows * kResidentRowBytes;
+    static constexpr index_t kLdsBytes         = kZeroBase + (ResidentRows == 0 ? 0 : kStageK * 2);
+    static_assert(kLdsBytes <= 65536);
 };
 
 using V7M128N256K16W8Geometry = V7RectK16W8Geometry<128, 256>;
 using V7M256N128K16W8Geometry = V7RectK16W8Geometry<256, 128>;
 
-template <typename Problem, bool M256_N128 = false, bool kSlcB = false, int FixedStages = 0, bool kMLe32 = false>
-struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::conditional_t<M256_N128, V7M256N128K16W8Geometry, V7M128N256K16W8Geometry>, V7SmallMAccTile<std::conditional_t<M256_N128, V7M256N128K16W8Geometry, V7M128N256K16W8Geometry>>>
+template <bool M256_N128, int ResidentRows>
+using V7RectK16Geometry = std::conditional_t<M256_N128,
+                                             V7M256N128K16W8Geometry,
+                                             V7RectK16W8Geometry<128, 256, ResidentRows>>;
+
+template <typename Problem, bool M256_N128 = false, bool kSlcB = false, int FixedStages = 0,
+          bool kMLe32 = false, int ResidentRows = 0>
+struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<
+    Problem, V7RectK16Geometry<M256_N128, ResidentRows>,
+    V7SmallMAccTile<V7RectK16Geometry<M256_N128, ResidentRows>>>
 {
-    using G = std::conditional_t<M256_N128, V7M256N128K16W8Geometry, V7M128N256K16W8Geometry>;
+    using G = V7RectK16Geometry<M256_N128, ResidentRows>;
     using AccTile = V7SmallMAccTile<G>;
+    static constexpr index_t kOperandReads =
+        ResidentRows > 0 ? 1 + G::kNTilesPerWave / 2 : G::kReadsPerStage;
+    static_assert(ResidentRows == 0 || (!M256_N128 && ResidentRows <= 2 &&
+                  FixedStages * G::kStageK == G::kResidentK));
     static constexpr V7UniformKind kKind      = V7UniformKind::NN;
 
     static constexpr V7UniformKind kind       = kKind;
@@ -632,11 +649,62 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
         uint64_t a_pair;
         uint32_t b_vaddr;
         uint32_t a_rd;
+        uint32_t a_stage_mask;
         uint32_t b_rb[G::kNTilesPerWave / 2];
         uint32_t m0_a_base, m0_b_base;
         int b_stride_bytes;
         int n_stages;
     };
+
+    CK_TILE_DEVICE static void preload_a(const V7UniformTileParams& p, int tid)
+    {
+        constexpr uint32_t kLaneBytes = 16;
+        constexpr uint32_t kWaveBytes = G::kWaveSize * kLaneBytes;
+        constexpr uint32_t kStripesPerRow = G::kResidentRowBytes / kWaveBytes;
+        static_assert(G::kResidentRowBytes % kWaveBytes == 0);
+        const uint32_t wave = static_cast<uint32_t>(tid) / G::kWaveSize;
+        const uint32_t lane_bytes = (static_cast<uint32_t>(tid) % G::kWaveSize) * kLaneBytes;
+        const uint32_t row_pitch = static_cast<uint32_t>(p.a_stride) * 2;
+        const auto rsrc = v7u::make_buffer_rsrc(
+            p.a_ptr, row_pitch, (static_cast<uint32_t>(p.m) - 1) * row_pitch + G::kResidentRowBytes,
+            false);
+
+        if(tid < G::kStageK / 4)
+        {
+            const uint32_t addr = G::kZeroBase + static_cast<uint32_t>(tid) * 8;
+            const v7u::vec4_bf16 zeros{0, 0, 0, 0};
+            asm volatile("ds_write_b64 %0, %1" :: "v"(addr), "v"(zeros) : "memory");
+        }
+        for(uint32_t stripe = wave; stripe < ResidentRows * kStripesPerRow; stripe += G::kWaves)
+        {
+            const uint32_t row = static_cast<uint32_t>(p.m_start) + stripe / kStripesPerRow;
+            const uint32_t offset = row * row_pitch + (stripe % kStripesPerRow) * kWaveBytes;
+            v7u::buffer_load_dwordx4_offen_lds(
+                rsrc, lane_bytes, __builtin_amdgcn_readfirstlane(offset),
+                __builtin_amdgcn_readfirstlane(G::kResidentBase + stripe * kWaveBytes));
+        }
+        v7u::wait_lds_data_arrived<false>(0);
+        v7u::wait_all_buffer_data_arrived<true>(0);
+    }
+
+    template <uint32_t Offset>
+    CK_TILE_DEVICE static void read_a(const Addr& s,
+                                     int kStage,
+                                     v7u::vec4_bf16 (&out)[G::kMTilesPerWave])
+    {
+        if constexpr(ResidentRows > 0)
+        {
+            const uint32_t addr = s.a_rd + (static_cast<uint32_t>(kStage * G::kStageK * 2) &
+                                             s.a_stage_mask);
+            asm volatile("ds_read_b64 %0, %1" : "=&v"(out[0]) : "v"(addr) : "memory");
+            const v7u::vec4_bf16 zeros{0, 0, 0, 0};
+            out[1] = zeros;
+            out[2] = zeros;
+            out[3] = zeros;
+        }
+        else
+            v7sq::read_a<G, Offset>(s.a_rd, out);
+    }
 
     CK_TILE_DEVICE static void load_b_lds(const v7u::buffer_rsrc_t& rsrc,
                                           uint32_t vaddr,
@@ -710,9 +778,9 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
             if constexpr(kSteady)
             {
                 v7sm::read_b<G, kReadSlot>(s.b_rb, b_bank[kBankNext]);
-                v7sq::read_a<G, kReadSlot>(s.a_rd, a_bank[kBankNext]);
+                read_a<kReadSlot>(s, kt + 2, a_bank[kBankNext]);
                 issue_loads<kLoadA, kLoadB>(s, kt + G::kPrefetchDist, kLoadSlot);
-                v7u::wait_lds_data_arrived<false>(G::kReadsPerStage);
+                v7u::wait_lds_data_arrived<false>(kOperandReads);
                 mmac_tile(acc, a_bank, b_bank, kBankCur);
                 v7u::wait_all_buffer_data_arrived<false>(kLoads);
                 if constexpr(kBarrier)
@@ -724,8 +792,8 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
                 if(do_read)
                 {
                     v7sm::read_b<G, kReadSlot>(s.b_rb, b_bank[kBankNext]);
-                    v7sq::read_a<G, kReadSlot>(s.a_rd, a_bank[kBankNext]);
-                    v7u::wait_lds_data_arrived<false>(G::kReadsPerStage);
+                    read_a<kReadSlot>(s, kt + 2, a_bank[kBankNext]);
+                    v7u::wait_lds_data_arrived<false>(kOperandReads);
                 }
                 else
                 {
@@ -783,14 +851,14 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
         }
         wait_all_buffer_data_arrived<true>(kLoads * (G::kNumStages - 2));
         wait_all_warp_arrived();
-        v7sq::read_a<G, 0>(S.a_rd, a_bank[0]);
+        read_a<0>(S, 0, a_bank[0]);
         v7sm::read_b<G, 0>(S.b_rb, b_bank[0]);
         wait_all_buffer_data_arrived<true>(kLoads);
         if(S.n_stages > 1)
         {
-            v7sq::read_a<G, G::kLdsBytesPerStage>(S.a_rd, a_bank[1]);
+            read_a<G::kLdsBytesPerStage>(S, 1, a_bank[1]);
             v7sm::read_b<G, G::kLdsBytesPerStage>(S.b_rb, b_bank[1]);
-            wait_lds_data_arrived<false>(G::kReadsPerStage);
+            wait_lds_data_arrived<false>(kOperandReads);
         }
         else
         {
@@ -889,6 +957,15 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
         S.m0_b_base      = __builtin_amdgcn_readfirstlane((uint32_t)(G::kLdsBytesA + wid * 1024));
 
         // A = [M, K], K-contiguous
+        if constexpr(ResidentRows > 0)
+        {
+            const int row = wave_m_start + (lane & 15);
+            const bool active = row < ResidentRows;
+            S.a_rd = active ? G::kResidentBase + row * G::kResidentRowBytes + (lane >> 4) * 8
+                            : G::kZeroBase;
+            S.a_stage_mask = active ? 0xffffffffu : 0;
+        }
+        else
         {
             const int a_stride_bytes = (int)p.a_stride * 2;
             const int a_row_global   = m_block_start + (M256_N128 ? wid : (wid & 3)) * 32 + (lane >> 1);
@@ -950,7 +1027,12 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
 
         AOpBank a_bank;
         BOpBank b_bank;
-        if constexpr(M256_N128)
+        if constexpr(ResidentRows > 0)
+        {
+            preload_a(p, tid);
+            run_loop<false, true>(S, acc, a_bank, b_bank);
+        }
+        else if constexpr(M256_N128)
         {
             if(wid < 4)
                 run_loop<true, true>(S, acc, a_bank, b_bank);
@@ -977,8 +1059,10 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<Problem, std::cond
     }
 };
 
-template <typename Problem, bool kSlcB = false, int FixedStages = 0, bool kMLe32 = false>
-using GemmPipelineV7M128N256K16W8 = Bf16NNMatrixPipeline<Bf16NNScheduleV7RectK16W8<Problem, false, kSlcB, FixedStages, kMLe32>>;
+template <typename Problem, bool kSlcB = false, int FixedStages = 0, bool kMLe32 = false,
+          int ResidentRows = 0>
+using GemmPipelineV7M128N256K16W8 = Bf16NNMatrixPipeline<
+    Bf16NNScheduleV7RectK16W8<Problem, false, kSlcB, FixedStages, kMLe32, ResidentRows>>;
 
 template <typename Problem>
 using GemmPipelineV7M256N128K16W8 = Bf16NNMatrixPipeline<Bf16NNScheduleV7RectK16W8<Problem, true>>;

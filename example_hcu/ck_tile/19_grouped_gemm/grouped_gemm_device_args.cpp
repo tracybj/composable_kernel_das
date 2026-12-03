@@ -96,6 +96,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_device
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, ck_tile::index_t, bool);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, ck_tile::index_t, bool, int, bool, bool);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_resident_a_device_args(
+    void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_a_noslc_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_a_noslc_m01_8_device_args(
@@ -110,6 +112,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_fulltile_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_k_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t, int);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_packed_device_args(
+    void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_steady_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_steady_k_device_args(
@@ -1329,6 +1333,10 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
         if(common_dense && problem.n.extent == 6144 && problem.k.extent == 7168 &&
            problem.m.extent >= 1 && problem.m.extent <= 32)
         {
+            if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && groups == 96 &&
+               problem.m.extent == 2)
+                return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_resident_a_device_args(
+                    device_args, groups, stream, tile_slots, tpg);
             return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
                 device_args, groups, launch.num_cu, stream, tile_slots, tpg,
                 false, 7168, false, problem.m.extent == 1);
@@ -1699,7 +1707,13 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
             if(full_tile)
             {
                 if(problem.k.kind == ck_tile::GroupedGemmDimensionKind::common && problem.k.extent == 2048)
+                {
+                    if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && groups == 8 &&
+                       problem.m.extent == 256 && problem.n.extent == 1024)
+                        return ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_packed_device_args(
+                            device_args, groups, stream, tile_slots, tpg);
                     return ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_k_device_args(device_args, groups, launch.num_cu, stream, tile_slots, tpg, 2048);
+                }
                 return ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_fulltile_device_args(device_args, groups, launch.num_cu, stream, tile_slots, tpg);
             }
             return ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_device_args(device_args, groups, launch.num_cu, stream, tile_slots, tpg);

@@ -51,3 +51,14 @@ bash replay_final.sh replay_01
 ```
 
 复现脚本使用物理 GPU3、既有串行锁和正式 benchmark 对归档二进制复测。每次运行前后记录 GPU3 状态和 MKFD 内核消息，默认选核环境保持清空。[复现脚本](/workspace/bf16_nn_steady_release/decode_finish_20261202/replay_final.sh)
+
+## 第二轮正式采用
+
+| ID | gfx936 BF16 NN 条件 | 实例和改动 | 第一刀 ms | 当前 CK ms | 提速 | 冻结 R |
+|---:|---|---|---:|---:|---:|---:|
+| 0639 | G8、M256、N1024、K2048，规则组 | 5013 成对 BF16 写回，复用固定 K 尾段同步 | 0.054563 | 0.054272 | +0.54% | 0.99764 |
+| 1132 | G96、M2、N6144、K7168，规则组 | 6114 两行 A 常驻 LDS，无效 A 片段在寄存器置零 | 6.629134 | 6.596025 | +0.50% | 0.99081 |
+
+两个分支通过 GPU3 上 32 组全输出与红区校验和查询测试。两条各自的三轮 ABBA 均提速，邻近 638 和 1137 的计时变化在 0.06% 内。冻结 BLAS 数据的 SHA256 校验通过。十条目标目前有七条达到 R≥0.99，三条达到 R≥1.00。C 组的 1131、1137、1143 仍低于 0.99。[三轮时延和精度](/workspace/bf16_nn_steady_release/decode_finish_20261202/trial32_qualification/report.json) · [复现脚本](/workspace/bf16_nn_steady_release/decode_finish_20261202/replay_followup.sh)
+
+成对写回的第一版在 0639 上触发 GPU 页错误。正式 5013 已在 GPU3 完成恢复核对。采用版使用有编译器调度约束的 LDS 等待，复测前确认了寄存器重排顺序。A 常驻版减少了 VMEM 和 LDS 指令，1132 的读取总量仍约 8.46 GB。[故障与修正记录](/workspace/bf16_nn_steady_release/decode_finish_20261202/README.md) · [实际发射计数](/workspace/bf16_nn_steady_release/decode_finish_20261202/gpu3_trial32_resident/report.json)

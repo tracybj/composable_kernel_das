@@ -24,6 +24,16 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_fulltile_device_args(
     return v7_tail_launch::launch<GemmConfigV7Tail128,Row,Row,Row,ck_tile::bf16_t,ck_tile::bf16_t,float,ck_tile::bf16_t,true>(args,groups,tiles,tiles_per_group,stream);
 }
 
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_packed_device_args(
+    void* args, int groups, hipStream_t stream, std::uint64_t tiles,
+    ck_tile::index_t tiles_per_group)
+{
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    using Bf16 = ck_tile::bf16_t;
+    return v7_tail_launch::launch<GemmConfigV7Tail128, Row, Row, Row, Bf16, Bf16, float,
+        Bf16, true, 128, 16, 8, true>(args, groups, tiles, tiles_per_group, stream);
+}
+
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_k_device_args(
     void* args, int groups, std::uint32_t num_cu, hipStream_t stream,
     std::uint64_t tiles, ck_tile::index_t tiles_per_group, int fixed_k)

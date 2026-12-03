@@ -212,6 +212,30 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x128_k32_device_ar
         device_args, group_count, tile_slots, tiles_per_group, stream);
 }
 
+namespace {
+
+template <int Rows>
+struct GemmConfigV7ResidentA : GemmConfigV7SmallExperiment<6>
+{
+    template <typename Problem>
+    using ExperimentPipeline = ck_tile::GemmPipelineV7M128N256K16W8<Problem,
+                                                                    false,
+                                                                    7168 / 16,
+                                                                    false,
+                                                                    Rows>;
+};
+
+} // namespace
+
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_resident_a_device_args(
+    void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tiles_per_group)
+{
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    using Bf16 = ck_tile::bf16_t;
+    return v7_small_experiment_launch::launch<GemmConfigV7ResidentA<2>,
+        Row, Row, Row, Bf16, Bf16, float, Bf16>(args, groups, tiles, tiles_per_group, stream);
+}
+
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
     void* device_args, int group_count, std::uint32_t num_cu, hipStream_t stream,
     std::uint64_t tile_slots, ck_tile::index_t tiles_per_group,
