@@ -70,8 +70,9 @@ struct SplitLastWave
             Bf16, typename Pipeline::AccTile, typename Pipeline::G, true>::store_tile(p, acc, nullptr);
     }
 
+    template <typename TilesPerGroup>
     CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args,
-                                   int tiles_per_group,
+                                   TilesPerGroup tiles_per_group,
                                    int head_tiles) const
     {
         const int block = ck_tile::get_block_1d_id();
@@ -120,11 +121,17 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_split_last_wave_device_ar
         return -1;
     const int total = groups * tiles_per_group;
     const int tail = total % cu;
-    const auto kernel = ck_tile::make_kernel<SplitLastWave::kBlockSize, 1>(
-        SplitLastWave{}, dim3(static_cast<unsigned>(total + tail)),
-        dim3(SplitLastWave::kBlockSize), SplitLastWave::kLdsBytes,
-        ck_tile::cast_pointer_to_constant_address_space(args), tiles_per_group, total - tail);
-    ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
+    const auto launch = [&](auto divisor) {
+        const auto kernel = ck_tile::make_kernel<SplitLastWave::kBlockSize, 1>(
+            SplitLastWave{}, dim3(static_cast<unsigned>(total + tail)),
+            dim3(SplitLastWave::kBlockSize), SplitLastWave::kLdsBytes,
+            ck_tile::cast_pointer_to_constant_address_space(args), divisor, total - tail);
+        ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
+    };
+    if(tiles_per_group == 8)
+        launch(ck_tile::number<8>{});
+    else
+        launch(tiles_per_group);
     return 0;
 }
 
