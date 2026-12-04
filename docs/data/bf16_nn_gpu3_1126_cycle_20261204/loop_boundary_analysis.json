@@ -1,0 +1,355 @@
+{
+  "case": 1126,
+  "shape": {
+    "G": 8,
+    "M": 16384,
+    "N": 4096,
+    "K": 7168
+  },
+  "kernel_revision": "614dd2b59fec4a8263b78d0fdae9600e8cdf8beb",
+  "physical_gpu_of_input_traces": 3,
+  "source_manifest_sha256": "095c11c019912c87193da3544dd0ec726bb6a9f7031245962cd24332f1e0ea79",
+  "method": "Offline decode of existing dispatches. No GPU launches or new CK timing in this analysis.",
+  "captures": [
+    {
+      "arm": "ck",
+      "cu": 0,
+      "file": "/workspace/bf16_nn_steady_release/gpu3_1126_followup_20261204/sqtt/ck/1604187_tile_example_grouped_gemm_device_args_benchmark.perf",
+      "sha256": "332f7a81a626dc7be3dcf24ccfbbea7971929702e882db0dbc07887b62913c85"
+    },
+    {
+      "arm": "ck",
+      "cu": 1,
+      "file": "/workspace/bf16_nn_steady_release/gpu3_1126_followup_20261204/sqtt_cu1/ck/1612034_tile_example_grouped_gemm_device_args_benchmark.perf",
+      "sha256": "103138844eec230f11cd60f8a4785c81e96607a525206cd56606de725a444e3d"
+    },
+    {
+      "arm": "blas",
+      "cu": 0,
+      "file": "/workspace/bf16_nn_steady_release/gpu3_1126_followup_20261204/sqtt/blas/1604388_python3.10.perf",
+      "sha256": "e672033f4218b4b2a6c35e5251bf0703ed9f4d2ba77ade12bebc92d0e1851fa1"
+    },
+    {
+      "arm": "blas",
+      "cu": 1,
+      "file": "/workspace/bf16_nn_steady_release/gpu3_1126_followup_20261204/sqtt_cu1/blas/1612181_python3.10.perf",
+      "sha256": "5f5f989d70f5f95b58920d7ab2aceea9714f860bd78b66292fb3ede93225c3d1"
+    }
+  ],
+  "ck_per_cu": [
+    {
+      "cu": 0,
+      "source_sha256": "332f7a81a626dc7be3dcf24ccfbbea7971929702e882db0dbc07887b62913c85",
+      "ctas": 103,
+      "waves": 824,
+      "receipt": "SQTT_EVENTS_PASS 103 824 103",
+      "residency": 27180780,
+      "window": 12753760,
+      "full": {
+        "n": 3811,
+        "median": 60,
+        "sum": 225544,
+        "min": 24,
+        "max": 64
+      },
+      "steady": {
+        "n": 1957,
+        "median": 60,
+        "sum": 117724,
+        "min": 60,
+        "max": 64
+      },
+      "after_branch": {
+        "n": 1957,
+        "median": 40,
+        "sum": 78280,
+        "min": 40,
+        "max": 40
+      },
+      "arrival_lead": {
+        "n": 1957,
+        "median": 104,
+        "sum": 99620,
+        "min": -780,
+        "max": 108
+      },
+      "arrival_lead_ge60": 1487,
+      "full_post_pct": 0.8297922281847688,
+      "steady_post_pct": 0.9230532799739057,
+      "full_post_clocks": {
+        "60": 3564,
+        "24": 99,
+        "64": 144,
+        "28": 4
+      },
+      "steady_post_clocks": {
+        "60": 1881,
+        "64": 76
+      },
+      "branch_to_mmac_clocks": {
+        "40": 1957
+      },
+      "potential_before_branch_pct": 0.28259674667172907
+    },
+    {
+      "cu": 1,
+      "source_sha256": "103138844eec230f11cd60f8a4785c81e96607a525206cd56606de725a444e3d",
+      "ctas": 103,
+      "waves": 824,
+      "receipt": "SQTT_EVENTS_PASS 103 824 103",
+      "residency": 27155748,
+      "window": 12739108,
+      "full": {
+        "n": 3811,
+        "median": 60,
+        "sum": 228956,
+        "min": 24,
+        "max": 68
+      },
+      "steady": {
+        "n": 1957,
+        "median": 60,
+        "sum": 119492,
+        "min": 60,
+        "max": 68
+      },
+      "after_branch": {
+        "n": 1957,
+        "median": 40,
+        "sum": 78680,
+        "min": 40,
+        "max": 44
+      },
+      "arrival_lead": {
+        "n": 1957,
+        "median": 104,
+        "sum": 110780,
+        "min": -596,
+        "max": 108
+      },
+      "arrival_lead_ge60": 1516,
+      "full_post_pct": 0.8431216845877344,
+      "steady_post_pct": 0.9379934607666408,
+      "full_post_clocks": {
+        "68": 36,
+        "64": 907,
+        "28": 22,
+        "60": 2765,
+        "24": 81
+      },
+      "steady_post_clocks": {
+        "64": 476,
+        "68": 21,
+        "60": 1460
+      },
+      "branch_to_mmac_clocks": {
+        "40": 1857,
+        "44": 100
+      },
+      "potential_before_branch_pct": 0.29266732037725496
+    }
+  ],
+  "first_issue_in_long_gaps": [
+    {
+      "arm": "ck",
+      "cu": 0,
+      "capture_sha256": "332f7a81a626dc7be3dcf24ccfbbea7971929702e882db0dbc07887b62913c85",
+      "with_all": 251,
+      "missing_any": 0,
+      "classification": {
+        "s_addk_i32 | taken=True": 152,
+        "v_mmac_f32_16x16x16_bf16 | taken=False": 99
+      },
+      "wave_sites": [
+        {
+          "first_instruction": "s_addk_i32 | taken=True",
+          "sites": "0x47610",
+          "count": 152,
+          "median_post_all_clk": 60.0,
+          "total_post_all_clk": 9120
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x47324",
+          "count": 25,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 0
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x4703c",
+          "count": 23,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 0
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x46a5c",
+          "count": 19,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 0
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x46d4c",
+          "count": 19,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 0
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x4676c",
+          "count": 13,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 0
+        }
+      ]
+    },
+    {
+      "arm": "ck",
+      "cu": 1,
+      "capture_sha256": "103138844eec230f11cd60f8a4785c81e96607a525206cd56606de725a444e3d",
+      "with_all": 263,
+      "missing_any": 0,
+      "classification": {
+        "s_addk_i32 | taken=True": 152,
+        "v_mmac_f32_16x16x16_bf16 | taken=False": 111
+      },
+      "wave_sites": [
+        {
+          "first_instruction": "s_addk_i32 | taken=True",
+          "sites": "0x47610",
+          "count": 152,
+          "median_post_all_clk": 60.0,
+          "total_post_all_clk": 9380
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x4703c",
+          "count": 29,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 52
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x46d4c",
+          "count": 28,
+          "median_post_all_clk": 0.0,
+          "total_post_all_clk": 44
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x47324",
+          "count": 21,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 40
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x46a5c",
+          "count": 19,
+          "median_post_all_clk": 4,
+          "total_post_all_clk": 40
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x4676c",
+          "count": 13,
+          "median_post_all_clk": 4,
+          "total_post_all_clk": 32
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x47494",
+          "count": 1,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 0
+        }
+      ]
+    },
+    {
+      "arm": "blas",
+      "cu": 0,
+      "capture_sha256": "e672033f4218b4b2a6c35e5251bf0703ed9f4d2ba77ade12bebc92d0e1851fa1",
+      "with_all": 65,
+      "missing_any": 1,
+      "classification": {
+        "v_mmac_f32_16x16x16_bf16 | taken=False": 65
+      },
+      "wave_sites": [
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x7f35d48",
+          "count": 39,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 52
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x7f360a8",
+          "count": 26,
+          "median_post_all_clk": 4.0,
+          "total_post_all_clk": 60
+        }
+      ]
+    },
+    {
+      "arm": "blas",
+      "cu": 1,
+      "capture_sha256": "5f5f989d70f5f95b58920d7ab2aceea9714f860bd78b66292fb3ede93225c3d1",
+      "with_all": 96,
+      "missing_any": 0,
+      "classification": {
+        "v_mmac_f32_16x16x16_bf16 | taken=False": 96
+      },
+      "wave_sites": [
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x7f35d48",
+          "count": 50,
+          "median_post_all_clk": 0.0,
+          "total_post_all_clk": 76
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x7f360a8",
+          "count": 45,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 72
+        },
+        {
+          "first_instruction": "v_mmac_f32_16x16x16_bf16 | taken=False",
+          "sites": "0x7f35ef8",
+          "count": 1,
+          "median_post_all_clk": 0,
+          "total_post_all_clk": 0
+        }
+      ]
+    }
+  ],
+  "aggregate": {
+    "ctas": 206,
+    "crossings": 7622,
+    "steady_crossings": 3914,
+    "compute_group_lead_at_least_60": 3003,
+    "weighted_post_release_pct": 0.8364538860488105,
+    "weighted_before_taken_branch_pct": 0.28762971384553687
+  },
+  "comparison": {
+    "existing_gpu3_ck_ms": 18.0149835,
+    "frozen_matmul_ms": 18.228466033935547,
+    "threshold_ms": 17.87104513130936,
+    "required_latency_reduction_pct": 0.7989925091557271
+  },
+  "illustrative_model": {
+    "assumption": "The entire post-release interval disappears with zero replacement cost, two sampled CUs represent the workload, and all other timing is unchanged.",
+    "ck_ms": 17.864296470443197,
+    "margin_ms": 0.006748660866161771
+  },
+  "commands": [
+    "python3 -B -u replay_boundary.py 0 1",
+    "for cu in 0 1; do python3 -B -u all_crossings.py \"$cu\"; done",
+    "for arm in ck blas; do for cu in 0 1; do python3 -B -u first_issue.py \"$arm\" \"$cu\"; done; done",
+    "python3 -B summarize.py"
+  ]
+}

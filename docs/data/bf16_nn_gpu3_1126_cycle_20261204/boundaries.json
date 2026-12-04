@@ -1,0 +1,172 @@
+{
+  "1125": {
+    "dims": [
+      8,
+      8192,
+      4096,
+      7168
+    ],
+    "instance": 7041,
+    "trace": {
+      "instance": 7041,
+      "dispatches": [
+        [
+          "4096",
+          "512",
+          "65536",
+          "_ZN7ck_tile6kentryILi512ELi1EN17v7_swizzle_launch26GroupedGemmV7SwizzleKernelINS_17GroupedGemmKernelINS_33GemmSpatiallyLocalTilePartitionerINS_13TileGemmShapeINS_8sequenceIJLi256ELi256ELi64EEEENS6_IJLi4ELi2ELi1EEEENS6_IJLi16ELi16ELi16EEEELb0ELb0EEELi1ELi1EEENS_20Bf16NNMatrixPipelineINS_26Bf16NNScheduleV7CacheNoSlcINS_28UniversalGemmPipelineProblemIttfSA_NS_23TileGemmUniversalTraitsILb0ELb0ELb0ELb0ENS_13tensor_layout4gemm8RowMajorESI_SI_Lb0ELb0ELb0ELi1ELb0ELb0ELb1ELb1EEELNS_21GemmPipelineSchedulerE1ELb1ELNS_10TailNumberE10ENS_9null_typeESM_Lb0ELi2ELi2EEELNS_13V7UniformKindE0ELb0EEEEENS_33GroupedGemmV7UniformStoreEpilogueItNS_16V7UniformAccTileENS_17V7UniformGeometryEEELNS_18GroupedGemmMFilterE0ELi0ELb0EEEEEJPU3AS4KviijEEEvDpT2_"
+        ]
+      ]
+    },
+    "full": {
+      "ck_vs_blas": [
+        [
+          "0",
+          "268435456",
+          "0"
+        ],
+        [
+          "1",
+          "268435456",
+          "0"
+        ],
+        [
+          "2",
+          "268435456",
+          "0"
+        ]
+      ],
+      "ck_redzone": [
+        [
+          "0",
+          "32",
+          "0"
+        ],
+        [
+          "1",
+          "32",
+          "0"
+        ],
+        [
+          "2",
+          "32",
+          "0"
+        ]
+      ],
+      "blas_redzone": [
+        [
+          "0",
+          "32",
+          "0"
+        ],
+        [
+          "1",
+          "32",
+          "0"
+        ],
+        [
+          "2",
+          "32",
+          "0"
+        ]
+      ]
+    }
+  },
+  "1130": {
+    "dims": [
+      12,
+      16384,
+      4096,
+      7168
+    ],
+    "instance": 7041,
+    "trace": {
+      "instance": 7041,
+      "dispatches": [
+        [
+          "12288",
+          "512",
+          "65536",
+          "_ZN7ck_tile6kentryILi512ELi1EN17v7_swizzle_launch26GroupedGemmV7SwizzleKernelINS_17GroupedGemmKernelINS_33GemmSpatiallyLocalTilePartitionerINS_13TileGemmShapeINS_8sequenceIJLi256ELi256ELi64EEEENS6_IJLi4ELi2ELi1EEEENS6_IJLi16ELi16ELi16EEEELb0ELb0EEELi1ELi1EEENS_20Bf16NNMatrixPipelineINS_26Bf16NNScheduleV7CacheNoSlcINS_28UniversalGemmPipelineProblemIttfSA_NS_23TileGemmUniversalTraitsILb0ELb0ELb0ELb0ENS_13tensor_layout4gemm8RowMajorESI_SI_Lb0ELb0ELb0ELi1ELb0ELb0ELb1ELb1EEELNS_21GemmPipelineSchedulerE1ELb1ELNS_10TailNumberE10ENS_9null_typeESM_Lb0ELi2ELi2EEELNS_13V7UniformKindE0ELb0EEEEENS_33GroupedGemmV7UniformStoreEpilogueItNS_16V7UniformAccTileENS_17V7UniformGeometryEEELNS_18GroupedGemmMFilterE0ELi0ELb0EEEEEJPU3AS4KviijEEEvDpT2_"
+        ]
+      ]
+    },
+    "full": {
+      "ck_vs_blas": [
+        [
+          "0",
+          "805306368",
+          "0"
+        ],
+        [
+          "1",
+          "805306368",
+          "0"
+        ],
+        [
+          "2",
+          "805306368",
+          "0"
+        ]
+      ],
+      "ck_redzone": [
+        [
+          "0",
+          "32",
+          "0"
+        ],
+        [
+          "1",
+          "32",
+          "0"
+        ],
+        [
+          "2",
+          "32",
+          "0"
+        ]
+      ],
+      "blas_redzone": [
+        [
+          "0",
+          "32",
+          "0"
+        ],
+        [
+          "1",
+          "32",
+          "0"
+        ],
+        [
+          "2",
+          "32",
+          "0"
+        ]
+      ]
+    }
+  },
+  "fallback": {
+    "case": 1126,
+    "disabled_environment": {},
+    "target": [
+      [
+        "8192",
+        "512",
+        "65536",
+        "_ZN7ck_tile6kentryILi512ELi1EN7v7_tu_612_GLOBAL__N_117DensePackedKernelILi64ELi16ELi7168EEEJPU3AS4vEEEvDpT2_"
+      ]
+    ],
+    "baseline": {
+      "instance": 7072,
+      "dispatches": [
+        [
+          "8192",
+          "512",
+          "65536",
+          "_ZN7ck_tile6kentryILi512ELi1EN7v7_tu_612_GLOBAL__N_117DensePackedKernelILi64ELi16ELi7168EEEJPU3AS4vEEEvDpT2_"
+        ]
+      ]
+    },
+    "raw": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/bounds_recheck"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "current": {
+    "first_D2L": "0x44734",
+    "static_instr_before_first_input": 172,
+    "rcp_before": 1,
+    "total_static": 2850
+  },
+  "four_early8": {
+    "first_D2L": "0x1f34",
+    "static_instr_before_first_input": 172,
+    "rcp_before": 1,
+    "total_static": 2693
+  },
+  "map_start": {
+    "first_D2L": "0x1e7c",
+    "static_instr_before_first_input": 129,
+    "rcp_before": 0,
+    "total_static": 2646
+  }
+}

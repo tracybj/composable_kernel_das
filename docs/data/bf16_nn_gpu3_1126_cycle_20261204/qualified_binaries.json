@@ -1,0 +1,71 @@
+{
+  "both": {
+    "configuration": {
+      "binary": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/rotated/tile_example_grouped_gemm_device_args_benchmark",
+      "env": {
+        "CK_EXPERIMENT_BOUNDARY": "both"
+      },
+      "sha256": "10de7fa7a8ccafeb9e12eaf1977e330abccf69211af0f7010884a064e7bd85da"
+    },
+    "source": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/rotated/kernel.cpp",
+    "source_sha256": "eb4f373637e56f72291463f71cd0aff5c5d9077b28dda79824b2c9e3647cfeff",
+    "symbol": "_ZN7ck_tile6kentryILi512ELi1EN12_GLOBAL__N_120BoundaryPackedKernelILi64ELi16ELi7168ELi8EEEJPU3AS4vEEEvDpT2_",
+    "opt_in_only": true
+  },
+  "early8": {
+    "configuration": {
+      "binary": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/parity/tile_example_grouped_gemm_device_args_benchmark",
+      "env": {
+        "CK_EXPERIMENT_ODD_STAGE": "early8"
+      },
+      "sha256": "a53d77fc1e42be4e470d1b5ad93bbfbaf7ade8313d93c184cd55498f73ac239a",
+      "kernel": "ParityPackedKernel"
+    },
+    "source": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/parity/kernel.cpp",
+    "source_sha256": "2ce07d0ffe779cb783572b42d8b2ecd92352eaf686ec550ed7dd2cad48781f52",
+    "symbol": "_ZN7ck_tile6kentryILi512ELi1EN12_GLOBAL__N_118ParityPackedKernelILi64ELi16ELi7168ELi1EEEJPU3AS4vEEEvDpT2_",
+    "opt_in_only": true
+  },
+  "four_early8": {
+    "configuration": {
+      "binary": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/four/tile_example_grouped_gemm_device_args_benchmark",
+      "env": {
+        "CK_EXPERIMENT_FOUR": "four_early8"
+      },
+      "sha256": "0a4fdda3429559bc94eac390173fac1958475e05fabd26f551fa75d3276032bc",
+      "kernel": "FourPackedKernel"
+    },
+    "source": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/four/kernel.cpp",
+    "source_sha256": "95056b170c5e62dbc249ee87493739216a125c29c5549a065a1dcf9599ecb2c3",
+    "symbol": "_ZN7ck_tile6kentryILi512ELi1EN12_GLOBAL__N_116FourPackedKernelILi64ELi16ELi7168ELi1EEEJPU3AS4vEEEvDpT2_",
+    "opt_in_only": true
+  },
+  "map_only": {
+    "configuration": {
+      "binary": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/map_control/tile_example_grouped_gemm_device_args_benchmark",
+      "env": {
+        "CK_EXPERIMENT_CONTROL": "map_only"
+      },
+      "sha256": "2ebe93f8a92f8f77e3db6519e21c88b07f2cc7fde13aa6cdd222040fcaede129",
+      "kernel": "MapControlKernel"
+    },
+    "source": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/map_control/kernel.cpp",
+    "source_sha256": "ac9bbacdaaec56798409f7a4e83b83d59e6d67c26a75f92364b5f0ea1b165498",
+    "symbol": "_ZN7ck_tile6kentryILi512ELi1EN12_GLOBAL__N_116MapControlKernelILi64ELi16ELi7168ELi2EEEJPU3AS4vEEEvDpT2_",
+    "opt_in_only": true
+  },
+  "map_start": {
+    "configuration": {
+      "binary": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/bounded_map/tile_example_grouped_gemm_device_args_benchmark",
+      "env": {
+        "CK_EXPERIMENT_MAP": "map_start"
+      },
+      "sha256": "2f1908f31dbe81c99bbea4117aacee322284ff03728288be29126fb75973a685",
+      "kernel": "MapPackedKernel"
+    },
+    "source": "/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/bounded_map/kernel.cpp",
+    "source_sha256": "fab2332f36a37b4839528157be8a3612ae56c33969a10483bc5fe2f2f7d982d6",
+    "symbol": "_ZN7ck_tile6kentryILi512ELi1EN12_GLOBAL__N_115MapPackedKernelILi64ELi16ELi7168ELi1EEEJPU3AS4vEEEvDpT2_",
+    "opt_in_only": true
+  }
+}
