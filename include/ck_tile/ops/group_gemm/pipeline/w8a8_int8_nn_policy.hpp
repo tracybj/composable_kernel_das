@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 #include "ck_tile/core.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
 #include <cstdint>
 #include <type_traits>
 
 namespace ck_tile {
 
-constexpr unsigned Int8NNHalfwordBits = 16;
-constexpr uint32_t Int8NNBf16RoundingBias = 0x7fffU;
+constexpr unsigned Int8NNHalfwordBits = group_gemm_bf16_bits::DiscardedBits;
+constexpr uint32_t Int8NNBf16RoundingBias = group_gemm_bf16_bits::RoundToNearestEvenBias;
 
 // Convert float to OutDataType (bf16_t or fp16_t/half_t).
 // Preserve STANDARD BF16 RNE without splitting and restoring EXEC per element.

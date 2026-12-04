@@ -510,6 +510,79 @@ int ck_tile_hcu_grouped_gemm_run_device_args_v2(
 // Size in bytes of one opaque device kernel argument element (ck_tile::GemmTransKernelArg).
 size_t ck_tile_hcu_grouped_gemm_device_args_size_v2(void);
 
+// Offline candidate enumeration, per-problem compatibility probing, and explicit
+// instance execution across v1 (FP16/BF16) and unified v2 (INT8 NN/NT).
+typedef enum ck_tile_hcu_grouped_gemm_candidate_support_status_v1
+{
+    CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1        = 0,
+    CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1      = 1,
+    CK_TILE_HCU_GROUPED_GEMM_SUPPORT_INVALID_ARGUMENT_V1 = 2,
+    CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_ARCH_V1 = 3
+} ck_tile_hcu_grouped_gemm_candidate_support_status_v1;
+
+typedef struct ck_tile_hcu_grouped_gemm_candidate_probe_v1
+{
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t instance_id;
+    int32_t support_status; // ck_tile_hcu_grouped_gemm_candidate_support_status_v1
+    int32_t family;
+    uint32_t architecture_mask;
+    uint32_t data_type_mask;
+    uint32_t layout_mask;
+    uint32_t contract_flags;
+    uint64_t workspace_bytes;
+    char canonical_name[CK_TILE_HCU_GROUPED_GEMM_INSTANCE_NAME_CAPACITY];
+    uint64_t reserved[4];
+} ck_tile_hcu_grouped_gemm_candidate_probe_v1;
+
+typedef struct ck_tile_hcu_grouped_gemm_candidate_probe_v2
+{
+    uint32_t struct_size;
+    uint32_t abi_version;   // CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2
+    uint32_t instance_id;
+    int32_t support_status; // ck_tile_hcu_grouped_gemm_candidate_support_status_v1
+    uint32_t architecture_mask;
+    uint32_t a_data_type_mask;
+    uint32_t b_data_type_mask;
+    uint32_t c_data_type_mask;
+    uint32_t layout_mask;
+    uint32_t quant_mode_mask;
+    uint32_t contract_flags;
+    uint64_t workspace_bytes;
+    char canonical_name[CK_TILE_HCU_GROUPED_GEMM_INSTANCE_NAME_CAPACITY];
+    uint64_t reserved[4];
+} ck_tile_hcu_grouped_gemm_candidate_probe_v2;
+
+// Enumerate compiled candidate IDs. Pass instance_ids=NULL with capacity=0 to query *count.
+int ck_tile_hcu_grouped_gemm_list_candidates_v1(
+    uint32_t* instance_ids, size_t capacity, size_t* count);
+
+int ck_tile_hcu_grouped_gemm_probe_instance_v1(
+    const ck_tile_hcu_grouped_gemm_problem_v1* problem,
+    uint32_t instance_id,
+    ck_tile_hcu_grouped_gemm_candidate_probe_v1* probe);
+
+int ck_tile_hcu_grouped_gemm_run_instance_v1(
+    const ck_tile_hcu_grouped_gemm_problem_v1* problem,
+    uint32_t instance_id,
+    const ck_tile_hcu_grouped_gemm_launch_v1* launch,
+    ck_tile_hcu_grouped_gemm_selection_v1* selection);
+
+int ck_tile_hcu_grouped_gemm_list_candidates_v2(
+    uint32_t* instance_ids, size_t capacity, size_t* count);
+
+int ck_tile_hcu_grouped_gemm_probe_instance_v2(
+    const ck_tile_hcu_grouped_gemm_problem_v2* problem,
+    uint32_t instance_id,
+    ck_tile_hcu_grouped_gemm_candidate_probe_v2* probe);
+
+int ck_tile_hcu_grouped_gemm_run_instance_v2(
+    const ck_tile_hcu_grouped_gemm_problem_v2* problem,
+    uint32_t instance_id,
+    const ck_tile_hcu_grouped_gemm_launch_v2* launch,
+    ck_tile_hcu_grouped_gemm_selection_v2* selection);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

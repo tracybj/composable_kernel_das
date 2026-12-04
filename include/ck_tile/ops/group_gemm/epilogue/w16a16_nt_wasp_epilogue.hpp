@@ -11,6 +11,9 @@
 #pragma once
 
 #include "ck_tile/core.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/lds_swizzle_addr.hpp"
+#include "ck_tile/ops/group_gemm/epilogue/vectorized_store_epilogue.hpp"
 
 #if defined(CK_TILE_GROUPED_GEMM_WASP_DEBUG_RECORD)
 // Debug only: what each CTA's consumer waves actually saw when they reached the
@@ -110,14 +113,7 @@ struct GroupedGemmWaspStoreEpilogue
 
     CK_TILE_DEVICE static uint16_t FloatToBf16RneNonNan(float value)
     {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
-        const uint32_t bits    = ck_tile::bit_cast<uint32_t>(value);
-        const uint32_t rounded = bits + 0x7fffU + ((bits >> 16) & 1U);
-        return static_cast<uint16_t>(rounded >> 16);
-#else
-        return ck_tile::bit_cast<uint16_t>(
-            ck_tile::type_convert<ck_tile::bf16_t>(value));
-#endif
+        return ck_tile::f32_to_bf16_rne(value);
     }
 
     // In each 16-row microtile, consecutive 8 B vectors occupy separate
@@ -125,10 +121,8 @@ struct GroupedGemmWaspStoreEpilogue
     // distribute lanes across the LDS banks.
     CK_TILE_DEVICE static int LdsOffset(int row, int col)
     {
-        const int vector = col / 4;
-        const int permuted_row = (row & 15) ^ ((vector & 6) << 1);
-        return (row / 16) * (16 * kLdsRowBytes) + vector * (16 * kLdsVectorBytes) +
-               permuted_row * kLdsVectorBytes + (col & 3) * sizeof(ODataType);
+        return ck_tile::lds_bank_swizzle_16x_offset(
+            row, col, kLdsRowBytes, kLdsVectorBytes, sizeof(ODataType));
     }
 
     template <bool UseBuffer>
@@ -154,32 +148,9 @@ struct GroupedGemmWaspStoreEpilogue
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
         __builtin_amdgcn_sched_barrier(0);
 
-        const uint64_t span = (uint64_t(kChunkRows - 1) * ldd + kWaveN) * sizeof(ODataType);
-        if(UseBuffer && rows - row_base >= kChunkRows && cols - col_base >= kWaveN && span <= UINT32_MAX)
-        {
-            auto* base = d_ptr + ck_tile::long_index_t(row_base) * ldd + col_base;
-            const auto resource = ck_tile::make_wave_buffer_resource(base, static_cast<uint32_t>(span));
-            const uint32_t offset = (lane_row * uint32_t(ldd) + lane_col) * sizeof(ODataType);
-            const uint32_t step = kRowsPerPass * uint32_t(ldd) * sizeof(ODataType);
-#pragma unroll
-            for(int pass = 0; pass < kPasses; ++pass)
-            {
-                const auto data = ck_tile::bit_cast<ck_tile::int32x4_t>(values[pass]);
-                asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen"
-                             :: "v"(data), "v"(offset), "s"(resource), "s"(pass * step)
-                             : "memory");
-            }
-        }
-        else
-        {
-            // The WASP NT contract requires full N tiles. M may end within a chunk.
-            ck_tile::static_for<0, kPasses, 1>{}([&](auto pass) {
-                const int row = row_base + pass.value * kRowsPerPass + lane_row;
-                if(!kBoundsCheck || row < rows)
-                    *reinterpret_cast<EpiVec8*>(d_ptr + ck_tile::long_index_t(row) * ldd +
-                                                col_base + lane_col) = values[pass.value];
-            });
-        }
+        ck_tile::vectorized_store_chunk_16b<ODataType, kPasses, kRowsPerPass, kChunkRows, kWaveN,
+                                            kBoundsCheck>(
+            values, d_ptr, ldd, rows, cols, row_base, col_base, lane_row, lane_col, UseBuffer);
     }
 
     template <bool UseBuffer>

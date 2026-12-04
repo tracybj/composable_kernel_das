@@ -10,6 +10,7 @@
 #include <iostream>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -267,18 +268,6 @@ int main()
     const auto target = ck_tile::get_hcu_target_enum();
     if(target == ck_tile::hcu_target_enum::gfx936)
     {
-#if defined(CK_TILE_TEST_BF16_NN_DECODE_PROVIDERS)
-        const auto decode = [](int g, int m, int n, int k) {
-            return make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
-                                        CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, g, m, n, k);
-        };
-        passed &= expect_selection(decode(32, 32, 1024, 2048), 6117, "coop_m32");
-        passed &= expect_selection(decode(32, 31, 1024, 2048), 6113, "coop_m31_fallback");
-        passed &= expect_selection(decode(32, 128, 1024, 2048), 6116, "split_last_wave");
-        passed &= expect_selection(decode(32, 127, 1024, 2048), 5019, "split_last_wave_fallback");
-        passed &= expect_selection(decode(32, 256, 1536, 2048), 5016, "decode_tail256");
-        passed &= expect_selection(decode(64, 64, 256, 512), 6110, "decode_splitk4");
-#endif
         auto selected = make_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
                                      CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1,
                                      1,
@@ -354,6 +343,22 @@ int main()
         auto p3_empty = p3_homogeneous;
         p3_empty.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1;
         passed &= expect_selection(p3_empty, 4000, "gfx936_p3_empty_rejected");
+#if defined(CK_TILE_TEST_BF16_NN_DECODE_PROVIDERS)
+        auto bf16_nn = [&](std::uint32_t g, std::uint64_t m, std::uint64_t n, std::uint64_t k) {
+            return make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+                                        CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1,
+                                        g,
+                                        m,
+                                        n,
+                                        k);
+        };
+        passed &= expect_selection(bf16_nn(32, 32, 1024, 2048), 6117, "coop_m32");
+        passed &= expect_selection(bf16_nn(32, 31, 1024, 2048), 6113, "coop_m31_fallback");
+        passed &= expect_selection(bf16_nn(32, 128, 1024, 2048), 6116, "split_last_wave");
+        passed &= expect_selection(bf16_nn(32, 127, 1024, 2048), 5019, "split_last_wave_fallback");
+        passed &= expect_selection(bf16_nn(32, 256, 1536, 2048), 5016, "decode_tail256");
+        passed &= expect_selection(bf16_nn(64, 64, 256, 512), 6110, "decode_splitk4");
+#endif
     }
     else if(target == ck_tile::hcu_target_enum::gfx938)
     {
@@ -510,6 +515,121 @@ int main()
     passed &= ck_tile_hcu_grouped_gemm_run_device_args_v1(
                   &run_problem, &launch, nullptr) ==
               CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INSTANCE_MISMATCH_V1;
+
+    // Tuning enumeration & probing checks across v1, v2 (INT8 NN), and ext_v2 (INT8 NT).
+    bool tuning_passed = true;
+    {
+        std::size_t v1_count = 0;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v1(nullptr, 0, &v1_count) == 0 && v1_count > 0;
+        std::vector<std::uint32_t> v1_ids(v1_count);
+        tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v1(v1_ids.data(), v1_ids.size(), &v1_count) == 0;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v1(v1_ids.data(), 1, nullptr) ==
+                  CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v1(nullptr, 1, &v1_count) ==
+                  CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
+
+        auto v1_prob = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
+                                            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1,
+                                            1, 64, 128, 128);
+        ck_tile_hcu_grouped_gemm_candidate_probe_v1 v1_probe{};
+        v1_probe.struct_size = sizeof(v1_probe);
+        v1_probe.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v1(
+                      &v1_prob, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V4_64_NONPADDING_V1, &v1_probe) == 0 &&
+                  v1_probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1 &&
+                  v1_probe.canonical_name[0] != '\0';
+        tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v1(
+                      &v1_prob, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_V1, &v1_probe) == 0 &&
+                  v1_probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v1(
+                      &v1_prob, 999999u, &v1_probe) == 0 &&
+                  v1_probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+    }
+
+    if(target == ck_tile::hcu_target_enum::gfx936)
+    {
+        std::size_t v2_count = 0;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v2(nullptr, 0, &v2_count) == 0 && v2_count > 0;
+        std::vector<std::uint32_t> v2_ids(v2_count);
+        tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v2(v2_ids.data(), v2_ids.size(), &v2_count) == 0;
+
+        ck_tile_hcu_grouped_gemm_problem_v2 p2{};
+        p2.struct_size  = sizeof(p2);
+        p2.abi_version  = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
+        p2.a_data_type  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+        p2.b_data_type  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+        p2.c_data_type  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2;
+        p2.layout       = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1;
+        p2.quant_mode   = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2;
+        p2.group_count  = 4;
+        p2.k_batch      = 1;
+        p2.quant_flags  = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_DENSE_CHANNEL_SCALE_V2 |
+                         CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
+        p2.m            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, 32};
+        p2.n            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, 1024};
+        p2.k            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, 2048};
+        p2.max_m        = 32;
+        p2.max_stride_a = 2048;
+        p2.max_stride_b = 1024;
+        p2.max_stride_c = 1024;
+
+        ck_tile_hcu_grouped_gemm_selection_v2 s2{};
+        s2.struct_size = sizeof(s2);
+        s2.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_select_device_args_v2(&p2, &s2) == 0;
+
+        ck_tile_hcu_grouped_gemm_candidate_probe_v2 pr2{};
+        pr2.struct_size = sizeof(pr2);
+        pr2.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(&p2, s2.instance_id, &pr2) == 0 &&
+                  pr2.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(
+                      &p2, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2 + 109u, &pr2) == 0 &&
+                  pr2.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+
+        std::size_t ext_count = 0;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v2(nullptr, 0, &ext_count) == 0 && ext_count > 0;
+        std::vector<std::uint32_t> ext_ids(ext_count);
+        tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v2(ext_ids.data(), ext_ids.size(), &ext_count) == 0;
+
+        ck_tile_hcu_grouped_gemm_problem_v2 ep{};
+        ep.struct_size  = sizeof(ep);
+        ep.abi_version  = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
+        ep.a_data_type  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+        ep.b_data_type  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+        ep.c_data_type  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2;
+        ep.layout       = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1;
+        ep.quant_mode   = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2;
+        ep.group_count  = 4;
+        ep.k_batch      = 1;
+        ep.m            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, 256};
+        ep.n            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, 1024};
+        ep.k            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, 2048};
+        ep.max_m        = 256;
+        ep.max_stride_a = 2048;
+        ep.max_stride_b = 2048;
+        ep.max_stride_c = 1024;
+
+        ck_tile_hcu_grouped_gemm_selection_v1 es{};
+        es.struct_size = sizeof(es);
+        es.abi_version = 1;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_select_device_args_v2(&ep, &es) == 0;
+
+        ck_tile_hcu_grouped_gemm_candidate_probe_v2 epr{};
+        epr.struct_size = sizeof(epr);
+        epr.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(&ep, es.instance_id, &epr) == 0 &&
+                  epr.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1;
+        // WASP 256x256 with MasksInactiveN=false requires n%256==0 and m%256==0; m=17 must reject instead of scalar fallback.
+        auto ep_unaligned = ep;
+        ep_unaligned.m.extent = 17;
+        ep_unaligned.max_m    = 17;
+        tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(&ep_unaligned, es.instance_id, &epr) == 0 &&
+                  epr.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+    }
+
+    std::cout << "TUNING_ABI_QUERY=" << (tuning_passed ? "PASS" : "FAIL") << "\n";
+    passed &= tuning_passed;
 
     std::cout << "DEVICE_ARGS_QUERY_" << (passed ? "PASS" : "FAIL")
               << " registry=" << expected.size() << "\n";

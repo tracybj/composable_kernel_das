@@ -135,6 +135,173 @@ int launch_m_only_hybrid(ck_tile::GroupedGemmLayout layout,
     return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
 }
 
+template <typename Config,
+          typename PrecType,
+          ck_tile::GroupedGemmLayout TargetLayout,
+          ck_tile::GroupedGemmMFilter MFilter = ck_tile::GroupedGemmMFilter::All,
+          ck_tile::index_t MFilterAlign       = 0>
+int launch_layout_only(void* device_args,
+                       int group_count,
+                       std::uint32_t num_cu,
+                       hipStream_t stream)
+{
+    if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nt)
+        return launch_one<Config, PrecType, Row, Col, MFilter, MFilterAlign>(
+            device_args, group_count, num_cu, stream);
+    else if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nn)
+        return launch_one<Config, PrecType, Row, Row, MFilter, MFilterAlign>(
+            device_args, group_count, num_cu, stream);
+    else if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::tn)
+        return launch_one<Config, PrecType, Col, Row, MFilter, MFilterAlign>(
+            device_args, group_count, num_cu, stream);
+    return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
+}
+
+template <typename AlignedConfig,
+          typename TailConfig,
+          typename PrecType,
+          ck_tile::GroupedGemmLayout TargetLayout>
+int launch_m_only_hybrid_only(void* device_args,
+                              int group_count,
+                              std::uint32_t num_cu,
+                              hipStream_t stream)
+{
+    if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nt)
+        return launch_m_only_hybrid_one<AlignedConfig, TailConfig, PrecType, Row, Col>(
+            device_args, group_count, num_cu, stream);
+    else if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nn)
+        return launch_m_only_hybrid_one<AlignedConfig, TailConfig, PrecType, Row, Row>(
+            device_args, group_count, num_cu, stream);
+    else if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::tn)
+        return launch_m_only_hybrid_one<AlignedConfig, TailConfig, PrecType, Col, Row>(
+            device_args, group_count, num_cu, stream);
+    return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
+}
+
+template <typename PrecType, ck_tile::GroupedGemmLayout TargetLayout>
+int launch_registry_candidate_layout(ck_tile::GroupedGemmInstanceId instance_id,
+                                     void* device_args,
+                                     int group_count,
+                                     std::uint32_t num_cu,
+                                     hipStream_t stream)
+{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch-enum"
+    switch(instance_id)
+    {
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY_GFX936)
+    case ck_tile::GroupedGemmInstanceId::gfx936_v3_256_m_only_padding:
+        if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nt)
+            return launch_m_only_hybrid_one<
+                GemmConfigComputeV3RegPrefetch256W16Group8Aligned<PrecType>,
+                RegistryV3WarpRakedMOnlyTail<PrecType>,
+                PrecType,
+                Row,
+                Col>(device_args, group_count, num_cu, stream);
+        break;
+    case ck_tile::GroupedGemmInstanceId::gfx936_v3_dsreadm_backward_m_only_padding:
+        if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nn)
+            return launch_m_only_hybrid_one<
+                GemmConfigComputeV3DsreadmStage256W8<PrecType>,
+                RegistryV4M4M01_4MOnlyTail<PrecType>,
+                PrecType,
+                Row,
+                Row>(device_args, group_count, num_cu, stream);
+        if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::tn)
+            return launch_m_only_hybrid_one<
+                GemmConfigComputeV3DsreadmStage256W8<PrecType>,
+                RegistryV4M4M01_4MOnlyTail<PrecType>,
+                PrecType,
+                Col,
+                Row>(device_args, group_count, num_cu, stream);
+        break;
+    case ck_tile::GroupedGemmInstanceId::gfx936_v3_default_backward_m_only_padding:
+        if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nn)
+            return launch_m_only_hybrid_one<
+                GemmConfigComputeV3RegPrefetch256W16Group8DefaultPolicyAllLayouts<PrecType>,
+                RegistryV4M4M01_4MOnlyTail<PrecType>,
+                PrecType,
+                Row,
+                Row>(device_args, group_count, num_cu, stream);
+        break;
+#endif
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY_GFX938)
+    case ck_tile::GroupedGemmInstanceId::gfx938_mls_large_256:
+        return launch_layout_only<GemmConfigMls256<PrecType>, PrecType, TargetLayout>(
+            device_args, group_count, num_cu, stream);
+    case ck_tile::GroupedGemmInstanceId::gfx938_mls_small_128:
+        if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nt)
+            return launch_one<GemmConfigMls<PrecType>, PrecType, Row, Col>(
+                device_args, group_count, num_cu, stream);
+        break;
+#endif
+    case ck_tile::GroupedGemmInstanceId::v4_128_m_only_padding:
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY_GFX936)
+        if constexpr(TargetLayout != ck_tile::GroupedGemmLayout::nn)
+            return launch_m_only_hybrid_only<
+                GemmConfigComputeV4SquareM4M01_4<PrecType>,
+                RegistryV4M4M01_4MOnlyTail<PrecType>,
+                PrecType,
+                TargetLayout>(device_args, group_count, num_cu, stream);
+        else
+#endif
+        return launch_m_only_hybrid_only<GemmConfigComputeV4SquareM4<PrecType>,
+                                         GemmConfigComputeV4SquareM4MOnlyPad<PrecType>,
+                                         PrecType,
+                                         TargetLayout>(
+            device_args, group_count, num_cu, stream);
+    case ck_tile::GroupedGemmInstanceId::v4_128_full_padding:
+        if constexpr(std::is_same_v<PrecType, ck_tile::bf16_t>)
+        {
+            return launch_layout_only<GemmConfigComputeV4SquareWideMpad<PrecType>,
+                                      PrecType,
+                                      TargetLayout>(device_args, group_count, num_cu, stream);
+        }
+        break;
+    case ck_tile::GroupedGemmInstanceId::v4_64_nonpadding:
+        return launch_layout_only<GemmConfigComputeV4<PrecType>, PrecType, TargetLayout>(
+            device_args, group_count, num_cu, stream);
+    case ck_tile::GroupedGemmInstanceId::v4_64_full_padding:
+        return launch_layout_only<GemmConfigComputeV4Mpad<PrecType>, PrecType, TargetLayout>(
+            device_args, group_count, num_cu, stream);
+    case ck_tile::GroupedGemmInstanceId::v4_64_m01_4_gfx936:
+        if constexpr(std::is_same_v<PrecType, ck_tile::bf16_t>)
+        {
+            if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nt ||
+                         TargetLayout == ck_tile::GroupedGemmLayout::nn)
+                return launch_layout_only<GemmConfigComputeV4M01_4Gfx936<PrecType>,
+                                          PrecType,
+                                          TargetLayout>(
+                    device_args, group_count, num_cu, stream);
+        }
+        break;
+    case ck_tile::GroupedGemmInstanceId::v6_m32_nonpadding_mle8_family_b_gfx936:
+        if constexpr(std::is_same_v<PrecType, ck_tile::half_t>)
+        {
+            if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nn)
+                return launch_layout_only<GemmConfigComputeV6FamilyBM32Mle8Gfx936<PrecType>,
+                                          PrecType,
+                                          TargetLayout>(
+                    device_args, group_count, num_cu, stream);
+        }
+        break;
+    case ck_tile::GroupedGemmInstanceId::v3_128_m4_full_padding:
+    case ck_tile::GroupedGemmInstanceId::v3_128_m4_full_padding_gfx936:
+        if constexpr(std::is_same_v<PrecType, ck_tile::half_t>)
+        {
+            if constexpr(TargetLayout == ck_tile::GroupedGemmLayout::nn)
+                return launch_layout_only<GemmConfigComputeV3SquareM4Mpad<PrecType>,
+                                          PrecType,
+                                          TargetLayout>(
+                    device_args, group_count, num_cu, stream);
+        }
+        break;
+    default: break;
+    }
+#pragma clang diagnostic pop
+    return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
+}
+
 template <typename PrecType>
 int launch_registry_candidate(ck_tile::GroupedGemmInstanceId instance_id,
                               ck_tile::GroupedGemmLayout layout,

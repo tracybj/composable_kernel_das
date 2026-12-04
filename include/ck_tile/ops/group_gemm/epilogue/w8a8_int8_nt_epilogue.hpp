@@ -1,20 +1,12 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w8a8_int8_nt_policy.hpp"
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 
 namespace ck_tile {
 using Int8NtScaleArgs = ck_tile_hcu_grouped_gemm_int8_scale_v2;
-
-namespace int8_nt_bf16_bits {
-constexpr uint32_t DiscardedBits          = 16;
-constexpr uint32_t RoundToNearestEvenBias = 0x7fffU;
-constexpr uint32_t Fp32MagnitudeMask      = 0x7fffffffU;
-constexpr uint32_t Fp32Infinity           = 0x7f800000U;
-constexpr uint32_t Fp32HighHalfMask       = 0xffff0000U;
-constexpr uint32_t Fp32QuietNanBit        = 0x00400000U;
-constexpr uint32_t Bf16QuietNanBit        = 0x40U;
-} // namespace int8_nt_bf16_bits
+namespace int8_nt_bf16_bits = group_gemm_bf16_bits;
 
 // Keep the FP32 rounding boundary before the selected 16-bit conversion.
 // Explicit select avoids a divergent NaN-handling region for every BF16 value.
@@ -650,13 +642,7 @@ CK_TILE_DEVICE float canonicalize_factor(float f)
 
 CK_TILE_DEVICE uint32_t round_bf16_bits(float result)
 {
-    const uint32_t bits = bit_cast<uint32_t>(result);
-    uint32_t lsb, rounded;
-    asm volatile("v_bfe_u32 %[lsb], %[bits], 16, 1\n\t"
-                 "v_add3_u32 %[rounded], %[bits], %[bias], %[lsb]"
-                 : [lsb] "=&v"(lsb), [rounded] "=&v"(rounded)
-                 : [bits] "v"(bits), [bias] "s"(int8_nt_bf16_bits::RoundToNearestEvenBias));
-    return rounded;
+    return f32_to_bf16_bits_rne_asm(result);
 }
 
 template <bool BFloat>

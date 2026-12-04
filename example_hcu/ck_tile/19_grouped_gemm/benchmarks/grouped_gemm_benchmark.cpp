@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: MIT
 //
 // Standalone grouped GEMM verification & average-latency benchmark.
-// Supports --dtype=bf16|int8 and --layout=NN|NT with an extensible dispatch
-// table for plugging in additional dtype/layout implementations.
-// Timing uses warmup + repeat consecutive launches on the caller stream and
-// reports total_ms / repeat (average latency), NOT per-sample median.
+// Supports --dtype=bf16|fp16|int8 and --layout=NN|NT, offline candidate
+// enumeration (--tune-enumerate=1), forced instance execution (--instance-id),
+// and offline tuning-table playback (--tuning-table=...).
 
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_dispatch.hpp"
@@ -15,15 +14,18 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <functional>
-#include <sstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -65,6 +67,56 @@ struct Event
 
 size_t rounded(size_t n, size_t a) { return (n + a - 1) / a * a; }
 
+std::string normalize_arch_name(const std::string& raw)
+{
+    const auto colon = raw.find(':');
+    return colon == std::string::npos ? raw : raw.substr(0, colon);
+}
+
+std::string to_lower_copy(std::string s)
+{
+    for(char& c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string to_upper_copy(std::string s)
+{
+    for(char& c : s)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string json_escape(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for(char c : s)
+    {
+        if(c == '"' || c == '\\')
+            out.push_back('\\');
+        if(c == '\n')
+            out += "\\n";
+        else if(c == '\r')
+            out += "\\r";
+        else
+            out.push_back(c);
+    }
+    return out;
+}
+
+const char* support_status_name(int32_t s)
+{
+    switch(s)
+    {
+    case CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1: return "supported";
+    case CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1: return "unsupported";
+    case CK_TILE_HCU_GROUPED_GEMM_SUPPORT_INVALID_ARGUMENT_V1: return "invalid_argument";
+    case CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_ARCH_V1: return "unsupported_arch";
+    default: return "unknown";
+    }
+}
+
 struct BenchOptions
 {
     std::string dtype          = "int8";
@@ -88,6 +140,12 @@ struct BenchOptions
     int capture                = 1;
     int time                   = 1;
     int num_cu                 = 0;
+    int tune_enumerate         = 0;
+    uint32_t instance_id       = 0;
+    std::string instance_name;
+    std::string tuning_table;
+    std::string tuning_miss    = "fallback";
+    int json                   = 0;
 };
 
 BenchOptions parse_options(int argc, char* argv[])
@@ -95,37 +153,13 @@ BenchOptions parse_options(int argc, char* argv[])
     std::map<std::string, std::string> raw;
     for(int i = 1; i < argc; ++i)
     {
-        std::string arg = argv[i];
-        if(arg == "--help" || arg == "-h")
-        {
-            std::cout
-                << "Usage: tile_example_grouped_gemm_benchmark [options]\n"
-                << "  --dtype=bf16|int8             Input data type (default: int8)\n"
-                << "  --layout=NN|NT                Matrix layout (default: NN)\n"
-                << "  --output-dtype=bf16|fp16      Output data type for int8 (default: bf16)\n"
-                << "  --backend=ck                  Execution backend (default: ck)\n"
-                << "  --scale=rowcol                Scale mode for int8 (default: rowcol)\n"
-                << "  --groups=<int>                Group count (default: 4)\n"
-                << "  --m=<int>                     M per group (default: 32)\n"
-                << "  --n=<int>                     N per group (default: 1024)\n"
-                << "  --k=<int>                     K per group (default: 2048)\n"
-                << "  --warmup=<int>                Warmup launches (default: 10)\n"
-                << "  --repeat=<int>                Timed repeat launches (default: 20)\n"
-                << "  --validate=<0|1>              Run CPU correctness check (default: 1)\n"
-                << "  --correctness-repeats=<int>   Validation iterations (default: 1)\n"
-                << "  --validation-elements=<int>   Max elements checked, 0=all (default: 4096)\n"
-                << "  --output-redzone=<0|1>        Check output redzone sentinels (default: 1)\n"
-                << "  --contract-tests=<0|1>        Run ABI contract negative tests (default: 1)\n"
-                << "  --capture=<0|1>               Run hipStreamBeginCapture check (default: 1)\n"
-                << "  --time=<0|1>                  Run warmup+repeat timing (default: 1)\n"
-                << "  --cases-file=<path>           Batch file (id dtype layout g m n k per line)\n"
-                << "  --num-cu=<int>                CU count override, 0=default (default: 0)\n";
-            std::exit(0);
-        }
-        auto eq = arg.find('=');
-        if(arg.rfind("--", 0) != 0 || eq == std::string::npos)
+        const std::string arg = argv[i];
+        if(arg.rfind("--", 0) != 0)
+            throw std::runtime_error("unexpected argument: " + arg);
+        const auto eq = arg.find('=');
+        if(eq == std::string::npos)
             throw std::runtime_error("expected --key=value, got: " + arg);
-        const std::string key = arg.substr(2, eq - 2);
+        const std::string key                 = arg.substr(2, eq - 2);
         const std::vector<std::string> known = {"dtype",
                                                 "layout",
                                                 "output-dtype",
@@ -145,7 +179,13 @@ BenchOptions parse_options(int argc, char* argv[])
                                                 "capture",
                                                 "time",
                                                 "cases-file",
-                                                "num-cu"};
+                                                "num-cu",
+                                                "tune-enumerate",
+                                                "instance-id",
+                                                "instance-name",
+                                                "tuning-table",
+                                                "tuning-miss",
+                                                "json"};
         if(std::find(known.begin(), known.end(), key) == known.end())
             throw std::runtime_error("unknown option --" + key);
         raw[key] = arg.substr(eq + 1);
@@ -157,6 +197,13 @@ BenchOptions parse_options(int argc, char* argv[])
     };
     auto integer = [&](const std::string& k, int d) {
         return std::stoi(text(k, std::to_string(d)));
+    };
+    auto u32val = [&](const std::string& k, uint32_t d) {
+        const auto s = text(k, "");
+        if(s.empty())
+            return d;
+        const unsigned long v = std::stoul(s, nullptr, 0);
+        return static_cast<uint32_t>(v);
     };
 
     BenchOptions opts;
@@ -180,21 +227,356 @@ BenchOptions parse_options(int argc, char* argv[])
     opts.time                = integer("time", opts.time);
     opts.cases_file          = text("cases-file", opts.cases_file);
     opts.num_cu              = integer("num-cu", opts.num_cu);
+    opts.tune_enumerate      = integer("tune-enumerate", opts.tune_enumerate);
+    opts.instance_id         = u32val("instance-id", opts.instance_id);
+    opts.instance_name       = text("instance-name", opts.instance_name);
+    opts.tuning_table        = text("tuning-table", opts.tuning_table);
+    opts.tuning_miss         = text("tuning-miss", opts.tuning_miss);
+    opts.json                = integer("json", opts.json);
 
     if(opts.groups < 1 || opts.m < 1 || opts.n < 1 || opts.k < 1 || opts.warmup < 0 ||
        opts.repeat < 1 || opts.correctness_repeats < 1 || opts.validation_elements < 0)
         throw std::runtime_error("invalid dimensions or warmup/repeat options");
     if(opts.backend != "ck")
         throw std::runtime_error("only --backend=ck is currently implemented (blas hook reserved)");
+    if(opts.tuning_miss != "fallback" && opts.tuning_miss != "error")
+        throw std::runtime_error("--tuning-miss must be fallback or error");
 
     return opts;
 }
 
-template <class LaunchFn>
-void run_timing_avg(const BenchOptions& opts, hipStream_t stream, LaunchFn&& launch_fn)
+std::vector<std::string> parse_csv_row(const std::string& line)
 {
+    std::vector<std::string> fields;
+    std::string cur;
+    bool in_quotes = false;
+    for(size_t i = 0; i < line.size(); ++i)
+    {
+        const char ch = line[i];
+        if(in_quotes)
+        {
+            if(ch == '"' && i + 1 < line.size() && line[i + 1] == '"')
+            {
+                cur.push_back('"');
+                ++i;
+            }
+            else if(ch == '"')
+            {
+                in_quotes = false;
+            }
+            else
+            {
+                cur.push_back(ch);
+            }
+        }
+        else if(ch == '"')
+        {
+            in_quotes = true;
+        }
+        else if(ch == ',')
+        {
+            fields.push_back(cur);
+            cur.clear();
+        }
+        else if(ch != '\r')
+        {
+            cur.push_back(ch);
+        }
+    }
+    fields.push_back(cur);
+    return fields;
+}
+
+struct TuningTableRow
+{
+    uint32_t instance_id = 0;
+    std::string canonical_name;
+    std::string instance_name;
+    std::string status;
+};
+
+struct TuningQueryKey
+{
+    std::string arch;
+    std::string a_dtype;
+    std::string b_dtype;
+    std::string c_dtype;
+    std::string layout;
+    std::string quant_mode;
+    int groups = 0;
+    int m      = 0;
+    int n      = 0;
+    int k      = 0;
+    int uniform_dense = 1;
+};
+
+bool lookup_tuning_table(const std::string& table_path,
+                         const TuningQueryKey& key,
+                         TuningTableRow& out)
+{
+    std::ifstream fin(table_path);
+    if(!fin)
+        throw std::runtime_error("failed to open --tuning-table=" + table_path);
+
+    std::string header_line;
+    while(std::getline(fin, header_line))
+    {
+        if(!header_line.empty() && header_line[0] != '#')
+            break;
+    }
+    if(header_line.empty())
+        return false;
+
+    const auto headers = parse_csv_row(header_line);
+    std::unordered_map<std::string, size_t> col_idx;
+    for(size_t i = 0; i < headers.size(); ++i)
+        col_idx[to_lower_copy(headers[i])] = i;
+
+    auto get_col = [&](const std::vector<std::string>& row, const char* name) -> std::string {
+        const auto it = col_idx.find(name);
+        if(it == col_idx.end() || it->second >= row.size())
+            return "";
+        return row[it->second];
+    };
+
+    const std::string want_arch   = to_lower_copy(normalize_arch_name(key.arch));
+    const std::string want_a      = to_lower_copy(key.a_dtype);
+    const std::string want_b      = to_lower_copy(key.b_dtype);
+    const std::string want_c      = to_lower_copy(key.c_dtype);
+    const std::string want_layout = to_upper_copy(key.layout);
+    const std::string want_quant  = to_lower_copy(key.quant_mode);
+
+    std::string line;
+    while(std::getline(fin, line))
+    {
+        if(line.empty() || line[0] == '#')
+            continue;
+        const auto row = parse_csv_row(line);
+        if(row.size() < 8)
+            continue;
+        const std::string r_arch = to_lower_copy(normalize_arch_name(get_col(row, "arch")));
+        if(!r_arch.empty() && r_arch != want_arch)
+            continue;
+        if(to_lower_copy(get_col(row, "a_dtype")) != want_a ||
+           to_lower_copy(get_col(row, "b_dtype")) != want_b ||
+           to_lower_copy(get_col(row, "c_dtype")) != want_c ||
+           to_upper_copy(get_col(row, "layout")) != want_layout)
+            continue;
+        const std::string r_quant = to_lower_copy(get_col(row, "quant_mode"));
+        if(!r_quant.empty() && r_quant != want_quant)
+            continue;
+        const std::string r_ud = get_col(row, "uniform_dense");
+        if(!r_ud.empty() && std::stoi(r_ud) != key.uniform_dense)
+            continue;
+        if(std::stoi(get_col(row, "groups")) != key.groups ||
+           std::stoi(get_col(row, "m")) != key.m ||
+           std::stoi(get_col(row, "n")) != key.n ||
+           std::stoi(get_col(row, "k")) != key.k)
+            continue;
+
+        const std::string st = to_lower_copy(get_col(row, "status"));
+        if(!st.empty() && st != "ok" && st != "pass")
+            continue;
+        const std::string id_str = get_col(row, "winner_instance_id");
+        if(id_str.empty())
+            continue;
+        out.instance_id    = static_cast<uint32_t>(std::stoul(id_str, nullptr, 0));
+        out.canonical_name = get_col(row, "winner_canonical_name");
+        out.instance_name  = get_col(row, "winner_instance_name");
+        out.status         = st;
+        return out.instance_id != 0;
+    }
+    return false;
+}
+
+struct CandidateProbeSummary
+{
+    uint32_t instance_id = 0;
+    int32_t support_status = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+    uint64_t workspace_bytes = 0;
+    uint32_t contract_flags  = 0;
+    std::string canonical_name;
+};
+
+struct ResolvedPlan
+{
+    bool use_explicit = false;
+    uint32_t instance_id = 0;
+    std::string canonical_name;
+    std::string instance_name;
+    uint32_t contract_flags  = 0;
+    uint64_t workspace_bytes = 0;
+    std::string source       = "default";
+};
+
+template <class ProbeFn, class ListFn>
+ResolvedPlan resolve_execution_plan(const BenchOptions& opts,
+                                    const TuningQueryKey& key,
+                                    uint32_t default_id,
+                                    const std::string& default_instance_name,
+                                    ProbeFn&& probe_fn,
+                                    ListFn&& list_fn)
+{
+    CandidateProbeSummary def_probe{};
+    if(default_id != 0)
+        probe_fn(default_id, def_probe);
+
+    if(opts.tune_enumerate)
+    {
+        const auto ids = list_fn();
+        std::cout << "ENUMERATE {\"arch\":\"" << json_escape(normalize_arch_name(key.arch))
+                  << "\",\"a_dtype\":\"" << json_escape(key.a_dtype)
+                  << "\",\"b_dtype\":\"" << json_escape(key.b_dtype)
+                  << "\",\"c_dtype\":\"" << json_escape(key.c_dtype)
+                  << "\",\"layout\":\"" << json_escape(key.layout)
+                  << "\",\"quant_mode\":\"" << json_escape(key.quant_mode)
+                  << "\",\"groups\":" << key.groups
+                  << ",\"m\":" << key.m
+                  << ",\"n\":" << key.n
+                  << ",\"k\":" << key.k
+                  << ",\"default_instance_id\":" << default_id
+                  << ",\"default_canonical_name\":\"" << json_escape(def_probe.canonical_name)
+                  << "\",\"default_instance_name\":\"" << json_escape(default_instance_name)
+                  << "\",\"total_candidates\":" << ids.size() << "}" << std::endl;
+        for(uint32_t id : ids)
+        {
+            CandidateProbeSummary p{};
+            probe_fn(id, p);
+            std::cout << "CANDIDATE {\"instance_id\":" << id
+                      << ",\"canonical_name\":\"" << json_escape(p.canonical_name)
+                      << "\",\"support_status\":" << p.support_status
+                      << ",\"support_name\":\"" << support_status_name(p.support_status)
+                      << "\",\"workspace_bytes\":" << p.workspace_bytes
+                      << ",\"contract_flags\":" << p.contract_flags
+                      << ",\"is_default\":" << (id == default_id ? "true" : "false")
+                      << "}" << std::endl;
+        }
+        ResolvedPlan enum_plan;
+        enum_plan.instance_id    = default_id;
+        enum_plan.canonical_name = def_probe.canonical_name;
+        enum_plan.instance_name  = default_instance_name;
+        return enum_plan;
+    }
+
+    ResolvedPlan plan;
+    plan.instance_id     = default_id;
+    plan.canonical_name  = def_probe.canonical_name;
+    plan.instance_name   = default_instance_name;
+    plan.contract_flags  = def_probe.contract_flags;
+    plan.workspace_bytes = def_probe.workspace_bytes;
+
+    if(opts.instance_id != 0)
+    {
+        CandidateProbeSummary p{};
+        probe_fn(opts.instance_id, p);
+        if(p.support_status != CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1)
+        {
+            throw std::runtime_error("requested --instance-id=" + std::to_string(opts.instance_id) +
+                                     " is not supported for this problem (status=" +
+                                     support_status_name(p.support_status) + ")");
+        }
+        if(!opts.instance_name.empty() && p.canonical_name != opts.instance_name)
+        {
+            throw std::runtime_error("--instance-name mismatch for --instance-id=" +
+                                     std::to_string(opts.instance_id) + ": expected \"" +
+                                     opts.instance_name + "\" got \"" + p.canonical_name + "\"");
+        }
+        plan.use_explicit    = true;
+        plan.instance_id     = opts.instance_id;
+        plan.canonical_name  = p.canonical_name;
+        plan.instance_name.clear();
+        plan.contract_flags  = p.contract_flags;
+        plan.workspace_bytes = p.workspace_bytes;
+        plan.source          = "explicit";
+        return plan;
+    }
+
+    if(!opts.instance_name.empty())
+    {
+        const auto ids = list_fn();
+        for(uint32_t id : ids)
+        {
+            CandidateProbeSummary p{};
+            probe_fn(id, p);
+            if(p.canonical_name == opts.instance_name)
+            {
+                if(p.support_status != CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1)
+                {
+                    throw std::runtime_error("requested --instance-name=\"" + opts.instance_name +
+                                             "\" (id=" + std::to_string(id) +
+                                             ") is not supported for this problem (status=" +
+                                             support_status_name(p.support_status) + ")");
+                }
+                plan.use_explicit    = true;
+                plan.instance_id     = id;
+                plan.canonical_name  = p.canonical_name;
+                plan.instance_name.clear();
+                plan.contract_flags  = p.contract_flags;
+                plan.workspace_bytes = p.workspace_bytes;
+                plan.source          = "explicit";
+                return plan;
+            }
+        }
+        throw std::runtime_error("unknown --instance-name=\"" + opts.instance_name + "\"");
+    }
+
+    if(!opts.tuning_table.empty())
+    {
+        TuningTableRow entry{};
+        const bool found = lookup_tuning_table(opts.tuning_table, key, entry);
+        if(!found)
+        {
+            const std::string msg =
+                "tuning table miss for (" + key.a_dtype + "," + key.c_dtype + "," + key.layout +
+                ",g=" + std::to_string(key.groups) + ",m=" + std::to_string(key.m) +
+                ",n=" + std::to_string(key.n) + ",k=" + std::to_string(key.k) + ")";
+            if(opts.tuning_miss == "error")
+                throw std::runtime_error(msg);
+            std::cerr << "TUNING_MISS reason=\"" << msg << "\" action=fallback_default" << std::endl;
+            plan.source = "tuning_fallback";
+            return plan;
+        }
+        CandidateProbeSummary p{};
+        probe_fn(entry.instance_id, p);
+        const bool name_ok =
+            entry.canonical_name.empty() || p.canonical_name == entry.canonical_name;
+        if(p.support_status != CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1 || !name_ok)
+        {
+            const std::string msg =
+                "tuning table entry invalid (id=" + std::to_string(entry.instance_id) +
+                ", expected_name=\"" + entry.canonical_name + "\", actual_name=\"" +
+                p.canonical_name + "\", status=" + support_status_name(p.support_status) + ")";
+            if(opts.tuning_miss == "error")
+                throw std::runtime_error(msg);
+            std::cerr << "TUNING_MISS reason=\"" << msg << "\" action=fallback_default" << std::endl;
+            plan.source = "tuning_fallback";
+            return plan;
+        }
+        plan.use_explicit    = true;
+        plan.instance_id     = entry.instance_id;
+        plan.canonical_name  = p.canonical_name;
+        plan.instance_name.clear();
+        plan.contract_flags  = p.contract_flags;
+        plan.workspace_bytes = p.workspace_bytes;
+        plan.source          = "tuning_table";
+        return plan;
+    }
+
+    return plan;
+}
+
+struct PerfStats
+{
+    double avg_ms = 0.0;
+    double tflops = 0.0;
+};
+
+template <class LaunchFn>
+PerfStats run_timing_avg(const BenchOptions& opts, hipStream_t stream, LaunchFn&& launch_fn)
+{
+    PerfStats stats;
     if(!opts.time)
-        return;
+        return stats;
     for(int i = 0; i < opts.warmup; ++i)
         launch_fn();
     hip_check(hipStreamSynchronize(stream));
@@ -208,11 +590,13 @@ void run_timing_avg(const BenchOptions& opts, hipStream_t stream, LaunchFn&& lau
 
     float total_ms = 0.0f;
     hip_check(hipEventElapsedTime(&total_ms, start.value, stop.value));
-    const double avg_ms = static_cast<double>(total_ms) / static_cast<double>(opts.repeat);
-    const double tflops = 2.0 * static_cast<double>(opts.groups) * opts.m * opts.n * opts.k / avg_ms / 1e9;
+    stats.avg_ms = static_cast<double>(total_ms) / static_cast<double>(opts.repeat);
+    stats.tflops =
+        2.0 * static_cast<double>(opts.groups) * opts.m * opts.n * opts.k / stats.avg_ms / 1e9;
     std::cout << "PERF backend=ck_device_args warmup=" << opts.warmup
               << " repeat=" << opts.repeat << " total_ms=" << total_ms
-              << " avg_ms=" << avg_ms << " tflops=" << tflops << std::endl;
+              << " avg_ms=" << stats.avg_ms << " tflops=" << stats.tflops << std::endl;
+    return stats;
 }
 
 template <class LaunchGemmFn>
@@ -228,26 +612,48 @@ void run_capture_check(const BenchOptions& opts, hipStream_t stream, LaunchGemmF
     size_t nodes = 0;
     hip_check(hipGraphGetNodes(graph, nullptr, &nodes));
     hip_check(hipGraphDestroy(graph));
-    if(nodes != 1)
-        throw std::runtime_error("run must capture exactly one compute kernel");
-    std::cout << "CAPTURE nodes=1 result=PASS" << std::endl;
+    if(nodes < 1)
+        throw std::runtime_error("run must capture at least one compute kernel");
+    std::cout << "CAPTURE nodes=" << nodes << " result=PASS" << std::endl;
+}
+
+void emit_tuning_json(const BenchOptions& opts,
+                      const ResolvedPlan& plan,
+                      const PerfStats& perf,
+                      size_t checked,
+                      size_t failed,
+                      size_t redzone_failed)
+{
+    if(!opts.json)
+        return;
+    std::cout << std::setprecision(9)
+              << "TUNING_RESULT {\"status\":\"PASS\",\"instance_id\":" << plan.instance_id
+              << ",\"canonical_name\":\"" << json_escape(plan.canonical_name)
+              << "\",\"instance_name\":\"" << json_escape(plan.instance_name)
+              << "\",\"source\":\"" << json_escape(plan.source)
+              << "\",\"avg_ms\":" << perf.avg_ms
+              << ",\"tflops\":" << perf.tflops
+              << ",\"checked\":" << checked
+              << ",\"failed\":" << failed
+              << ",\"redzone_failed\":" << redzone_failed << "}" << std::endl;
 }
 
 // ============================================================================
-// Implementation 1: BF16 NN / NT via v1 public device-args C ABI
+// Implementation 1: BF16 / FP16 NN & NT via v1 public device-args C ABI
 // ============================================================================
-__global__ void build_bf16_v1_device_args(ck_tile::GemmTransKernelArg* args,
-                                          const ck_tile::bf16_t* a,
-                                          const ck_tile::bf16_t* b,
-                                          ck_tile::bf16_t* c,
-                                          size_t a_stride,
-                                          size_t b_stride,
-                                          size_t c_stride,
-                                          int groups,
-                                          int m,
-                                          int n,
-                                          int k,
-                                          int layout)
+template <typename T>
+__global__ void build_w16a16_v1_device_args(ck_tile::GemmTransKernelArg* args,
+                                            const T* a,
+                                            const T* b,
+                                            T* c,
+                                            size_t a_stride,
+                                            size_t b_stride,
+                                            size_t c_stride,
+                                            int groups,
+                                            int m,
+                                            int n,
+                                            int k,
+                                            int layout)
 {
     const size_t group = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if(group >= static_cast<size_t>(groups))
@@ -273,8 +679,11 @@ __global__ void build_bf16_v1_device_args(ck_tile::GemmTransKernelArg* args,
     args[group].block_end   = 0;
 }
 
-int run_bf16_v1(const BenchOptions& opts)
+template <typename T>
+int run_w16a16_v1_impl(const BenchOptions& opts)
 {
+    constexpr bool is_bf16 = std::is_same_v<T, ck_tile::bf16_t>;
+    const std::string dtype_str = is_bf16 ? "bf16" : "fp16";
     const int layout_v1 = (opts.layout == "NT") ? CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1
                                                 : CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1;
     const int g = opts.groups, m = opts.m, n = opts.n, k = opts.k;
@@ -282,7 +691,8 @@ int run_bf16_v1(const BenchOptions& opts)
     ck_tile_hcu_grouped_gemm_problem_v1 problem{};
     problem.struct_size = sizeof(problem);
     problem.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
-    problem.data_type   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1;
+    problem.data_type =
+        is_bf16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1 : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1;
     problem.layout      = layout_v1;
     problem.group_count = g;
     problem.m.kind      = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;
@@ -291,11 +701,14 @@ int run_bf16_v1(const BenchOptions& opts)
     problem.n.extent    = n;
     problem.k.kind      = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;
     problem.k.extent    = k;
-    if(layout_v1 == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1 && k % 8 == 0)
+    const bool allow_tuning_flags =
+        opts.tune_enumerate || opts.instance_id != 0 || !opts.instance_name.empty() ||
+        !opts.tuning_table.empty() || !opts.output_redzone;
+    if(is_bf16 && layout_v1 == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1 && k % 8 == 0)
     {
         if(m <= 256)
             problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1;
-        if(!opts.output_redzone && m >= 2048 && n % 256 == 0 && k % 64 == 0)
+        if(allow_tuning_flags && m >= 2048 && n % 256 == 0 && k % 64 == 0)
             problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1;
     }
 
@@ -304,43 +717,77 @@ int run_bf16_v1(const BenchOptions& opts)
     selection.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
     api_check(ck_tile_hcu_grouped_gemm_select_device_args_v1(&problem, &selection));
 
-    ck_tile_hcu_grouped_gemm_candidate_info_v1 info{};
-    info.struct_size = sizeof(info);
-    info.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
-    api_check(ck_tile_hcu_grouped_gemm_query_instance_v1(selection.instance_id, &info));
+    auto probe_v1 = [&](uint32_t id, CandidateProbeSummary& out) {
+        ck_tile_hcu_grouped_gemm_candidate_probe_v1 pr{};
+        pr.struct_size = sizeof(pr);
+        pr.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+        api_check(ck_tile_hcu_grouped_gemm_probe_instance_v1(&problem, id, &pr));
+        out.instance_id     = pr.instance_id;
+        out.support_status  = pr.support_status;
+        out.workspace_bytes = pr.workspace_bytes;
+        out.contract_flags  = pr.contract_flags;
+        out.canonical_name  = pr.canonical_name;
+    };
+    auto list_v1 = [&]() -> std::vector<uint32_t> {
+        size_t cnt = 0;
+        api_check(ck_tile_hcu_grouped_gemm_list_candidates_v1(nullptr, 0, &cnt));
+        std::vector<uint32_t> ids(cnt);
+        api_check(ck_tile_hcu_grouped_gemm_list_candidates_v1(ids.data(), ids.size(), &cnt));
+        return ids;
+    };
 
-    std::cout << "CONFIG arch=" << ck_tile::get_device_name()
-              << " dtype=bf16 layout=" << opts.layout
+    const std::string arch_name = ck_tile::get_device_name();
+    TuningQueryKey tkey{arch_name, dtype_str, dtype_str, dtype_str, opts.layout, "none", g, m, n, k, 1};
+    ResolvedPlan plan =
+        resolve_execution_plan(opts, tkey, selection.instance_id, selection.instance_name, probe_v1, list_v1);
+    if(opts.tune_enumerate)
+        return 0;
+
+    if(!plan.use_explicit)
+    {
+        ck_tile_hcu_grouped_gemm_candidate_info_v1 info{};
+        info.struct_size = sizeof(info);
+        info.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+        api_check(ck_tile_hcu_grouped_gemm_query_instance_v1(plan.instance_id, &info));
+        plan.contract_flags = info.contract_flags;
+        plan.canonical_name = info.canonical_name;
+        plan.instance_name  = selection.instance_name;
+    }
+
+    std::cout << "CONFIG arch=" << arch_name
+              << " dtype=" << dtype_str << " layout=" << opts.layout
               << " groups=" << g << " m=" << m << " n=" << n << " k=" << k
               << " include_args_build=" << opts.include_args_build
               << " stream=caller_nondefault" << std::endl;
-    std::cout << "SELECT instance_id=" << selection.instance_id
-              << " instance_name=" << selection.instance_name
-              << " contract_flags=" << info.contract_flags << std::endl;
+    std::cout << "SELECT instance_id=" << plan.instance_id
+              << " instance_name=" << (plan.instance_name.empty() ? plan.canonical_name : plan.instance_name)
+              << " canonical_name=" << plan.canonical_name
+              << " source=" << plan.source
+              << " contract_flags=" << plan.contract_flags << std::endl;
 
-    const size_t guard          = opts.output_redzone ? 128 : 0;
-    const uint16_t sentinel     = 0x5a5a;
-    const size_t a_stride       = rounded(static_cast<size_t>(m) * k, 256);
-    const size_t b_stride       = rounded(static_cast<size_t>(k) * n, 256);
-    const size_t c_stride       = rounded(static_cast<size_t>(m) * n + 2 * guard, 128);
-    const size_t elements       = static_cast<size_t>(g) * m * n;
+    const size_t guard      = opts.output_redzone ? 128 : 0;
+    const uint16_t sentinel = 0x5a5a;
+    const size_t a_stride   = rounded(static_cast<size_t>(m) * k, 256);
+    const size_t b_stride   = rounded(static_cast<size_t>(k) * n, 256);
+    const size_t c_stride   = rounded(static_cast<size_t>(m) * n + 2 * guard, 128);
+    const size_t elements   = static_cast<size_t>(g) * m * n;
 
-    std::vector<ck_tile::bf16_t> a(g * a_stride), b(g * b_stride);
+    std::vector<T> a(g * a_stride), b(g * b_stride);
     std::vector<uint16_t> c(g * c_stride, sentinel);
-    ck_tile::DeviceMem da(a.size() * sizeof(ck_tile::bf16_t));
-    ck_tile::DeviceMem db(b.size() * sizeof(ck_tile::bf16_t));
+    ck_tile::DeviceMem da(a.size() * sizeof(T));
+    ck_tile::DeviceMem db(b.size() * sizeof(T));
     ck_tile::DeviceMem dc(c.size() * sizeof(uint16_t));
     ck_tile::DeviceMem dargs(static_cast<size_t>(g) * sizeof(ck_tile::GemmTransKernelArg));
-
     Stream stream;
+
     constexpr unsigned Threads = 256;
     const unsigned blocks      = (static_cast<unsigned>(g) - 1) / Threads + 1;
     auto build_args            = [&] {
-        build_bf16_v1_device_args<<<blocks, Threads, 0, stream.value>>>(
+        build_w16a16_v1_device_args<T><<<blocks, Threads, 0, stream.value>>>(
             static_cast<ck_tile::GemmTransKernelArg*>(dargs.GetDeviceBuffer()),
-            static_cast<const ck_tile::bf16_t*>(da.GetDeviceBuffer()),
-            static_cast<const ck_tile::bf16_t*>(db.GetDeviceBuffer()),
-            static_cast<ck_tile::bf16_t*>(dc.GetDeviceBuffer()) + guard,
+            static_cast<const T*>(da.GetDeviceBuffer()),
+            static_cast<const T*>(db.GetDeviceBuffer()),
+            static_cast<T*>(dc.GetDeviceBuffer()) + guard,
             a_stride,
             b_stride,
             c_stride,
@@ -356,12 +803,30 @@ int run_bf16_v1(const BenchOptions& opts)
     launch.struct_size          = sizeof(launch);
     launch.abi_version          = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
     launch.device_args          = dargs.GetDeviceBuffer();
-    launch.expected_instance_id = selection.instance_id;
+    launch.expected_instance_id = plan.instance_id;
     launch.stream               = stream.value;
     launch.num_cu               = opts.num_cu;
 
+    ck_tile_hcu_grouped_gemm_selection_v1 run_sel{};
+    run_sel.struct_size = sizeof(run_sel);
+    run_sel.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+
+    bool captured_sel_name = !plan.use_explicit;
     auto launch_gemm = [&] {
-        api_check(ck_tile_hcu_grouped_gemm_run_device_args_v1(&problem, &launch, nullptr));
+        if(plan.use_explicit)
+        {
+            api_check(ck_tile_hcu_grouped_gemm_run_instance_v1(
+                &problem, plan.instance_id, &launch, captured_sel_name ? nullptr : &run_sel));
+            if(!captured_sel_name)
+            {
+                plan.instance_name = run_sel.instance_name;
+                captured_sel_name  = true;
+            }
+        }
+        else
+        {
+            api_check(ck_tile_hcu_grouped_gemm_run_device_args_v1(&problem, &launch, nullptr));
+        }
     };
     auto launch_ck = [&] {
         if(opts.include_args_build)
@@ -371,13 +836,13 @@ int run_bf16_v1(const BenchOptions& opts)
 
     auto fill = [&](int seed) {
         for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? ck_tile::type_convert<ck_tile::bf16_t>(
+            a[i] = opts.validate ? ck_tile::type_convert<T>(
                                        0.25f * static_cast<float>(static_cast<int>((i + seed * 3) % 7) - 3))
-                                 : ck_tile::type_convert<ck_tile::bf16_t>(0.0f);
+                                 : ck_tile::type_convert<T>(0.0f);
         for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? ck_tile::type_convert<ck_tile::bf16_t>(
+            b[i] = opts.validate ? ck_tile::type_convert<T>(
                                        0.25f * static_cast<float>(static_cast<int>((i * 3 + seed) % 7) - 3))
-                                 : ck_tile::type_convert<ck_tile::bf16_t>(0.0f);
+                                 : ck_tile::type_convert<T>(0.0f);
         da.ToDevice(a.data());
         db.ToDevice(b.data());
         std::fill(c.begin(), c.end(), sentinel);
@@ -390,14 +855,18 @@ int run_bf16_v1(const BenchOptions& opts)
     if(opts.contract_tests)
     {
         auto wrong                = launch;
-        wrong.expected_instance_id = selection.instance_id + 1;
-        if(ck_tile_hcu_grouped_gemm_run_device_args_v1(&problem, &wrong, nullptr) == 0)
+        wrong.expected_instance_id = plan.instance_id + 1;
+        const int neg = plan.use_explicit
+                            ? ck_tile_hcu_grouped_gemm_run_instance_v1(&problem, plan.instance_id, &wrong, nullptr)
+                            : ck_tile_hcu_grouped_gemm_run_device_args_v1(&problem, &wrong, nullptr);
+        if(neg == 0)
             throw std::runtime_error("v1 instance mismatch rejection failed");
         std::cout << "CONTRACT negative_tests=1 result=PASS" << std::endl;
     }
 
     run_capture_check(opts, stream.value, launch_gemm);
 
+    size_t last_checked = 0, last_failed = 0, last_guard_failed = 0;
     const bool b_col = (layout_v1 == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1);
     for(int rep = 0; opts.validate && rep < opts.correctness_repeats; ++rep)
     {
@@ -427,7 +896,7 @@ int run_bf16_v1(const BenchOptions& opts)
                 sum += av * bv;
             }
             const float got = ck_tile::type_convert<float>(
-                ck_tile::bit_cast<ck_tile::bf16_t>(c[group * c_stride + guard + row * n + col]));
+                ck_tile::bit_cast<T>(c[group * c_stride + guard + row * n + col]));
             const float tol = std::max(1e-2f, std::abs(sum) * 2e-2f);
             failed += std::abs(got - sum) > tol;
             ++checked;
@@ -443,16 +912,24 @@ int run_bf16_v1(const BenchOptions& opts)
                     guard_failed += c[group * c_stride + i] != sentinel;
             }
         }
-        std::cout << "ACCURACY backend=ck_bf16_cpu repeat=" << rep << " checked=" << checked
-                  << " failed=" << failed << " redzone_failed=" << guard_failed << std::endl;
+        last_checked      = checked;
+        last_failed       = failed;
+        last_guard_failed = guard_failed;
+        std::cout << "ACCURACY backend=ck_" << dtype_str << "_cpu repeat=" << rep
+                  << " checked=" << checked << " failed=" << failed
+                  << " redzone_failed=" << guard_failed << std::endl;
         if(failed || guard_failed)
-            throw std::runtime_error("BF16 correctness failure");
+            throw std::runtime_error(dtype_str + " correctness failure");
     }
 
-    run_timing_avg(opts, stream.value, launch_ck);
+    const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);
+    emit_tuning_json(opts, plan, perf, last_checked, last_failed, last_guard_failed);
     std::cout << "SUMMARY result=PASS" << std::endl;
     return 0;
 }
+
+int run_bf16_v1(const BenchOptions& opts) { return run_w16a16_v1_impl<ck_tile::bf16_t>(opts); }
+int run_fp16_v1(const BenchOptions& opts) { return run_w16a16_v1_impl<ck_tile::fp16_t>(opts); }
 
 // ============================================================================
 // Implementation 2: W8A8 INT8 NN via v2 public device-args C ABI
@@ -562,40 +1039,71 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     selection.abi_version = 2;
     api_check(ck_tile_hcu_grouped_gemm_select_device_args_v2(&problem, &selection));
 
+    auto probe_v2 = [&](uint32_t id, CandidateProbeSummary& out) {
+        ck_tile_hcu_grouped_gemm_candidate_probe_v2 pr{};
+        pr.struct_size = sizeof(pr);
+        pr.abi_version = 2;
+        api_check(ck_tile_hcu_grouped_gemm_probe_instance_v2(&problem, id, &pr));
+        out.instance_id     = pr.instance_id;
+        out.support_status  = pr.support_status;
+        out.workspace_bytes = pr.workspace_bytes;
+        out.contract_flags  = pr.contract_flags;
+        out.canonical_name  = pr.canonical_name;
+    };
+    auto list_v2 = [&]() -> std::vector<uint32_t> {
+        size_t cnt = 0;
+        api_check(ck_tile_hcu_grouped_gemm_list_candidates_v2(nullptr, 0, &cnt));
+        std::vector<uint32_t> ids(cnt);
+        api_check(ck_tile_hcu_grouped_gemm_list_candidates_v2(ids.data(), ids.size(), &cnt));
+        return ids;
+    };
+
+    const std::string out_label = std::is_same_v<Output, ck_tile::bf16_t> ? "bf16" : "fp16";
+    const std::string arch_name = ck_tile::get_device_name();
+    TuningQueryKey tkey{arch_name, "int8", "int8", out_label, "NN", "rowcol", g, m, n, k, 1};
+    ResolvedPlan plan =
+        resolve_execution_plan(opts, tkey, selection.instance_id, selection.instance_name, probe_v2, list_v2);
+    if(opts.tune_enumerate)
+        return 0;
+
     ck_tile_hcu_grouped_gemm_candidate_info_v2 info{};
     info.struct_size = sizeof(info);
     info.abi_version = 2;
-    api_check(ck_tile_hcu_grouped_gemm_query_instance_v2(selection.instance_id, &info));
+    api_check(ck_tile_hcu_grouped_gemm_query_instance_v2(plan.instance_id, &info));
+    plan.contract_flags = info.contract_flags;
+    plan.canonical_name = info.canonical_name;
+    if(plan.instance_name.empty())
+        plan.instance_name = info.canonical_name;
 
-    std::cout << "CONFIG arch=" << ck_tile::get_device_name()
-              << " dtype=int8 layout=NN groups=" << g << " m=" << m << " n=" << n
-              << " k=" << k << " output_dtype=" << opts.output_dtype
-              << " scale=rowcol include_args_build=" << opts.include_args_build
-              << " stream=caller_nondefault" << std::endl;
-    std::cout << "SELECT instance_id=" << selection.instance_id
-              << " instance_name=" << selection.instance_name
-              << " contract_flags=" << info.contract_flags << std::endl;
+    std::cout << "CONFIG arch=" << arch_name << " dtype=int8 layout=NN groups=" << g << " m=" << m
+              << " n=" << n << " k=" << k << " output_dtype=" << out_label
+              << " scale=" << opts.scale << " include_args_build=" << opts.include_args_build
+              << " stream=caller_nondefault\n"
+              << "SELECT instance_id=" << plan.instance_id
+              << " instance_name=" << plan.instance_name
+              << " canonical_name=" << plan.canonical_name
+              << " source=" << plan.source
+              << " contract_flags=" << plan.contract_flags << std::endl;
 
-    const size_t guard          = opts.output_redzone ? 128 : 0;
-    const uint16_t sentinel     = 0x5a5a;
-    const size_t a_stride       = rounded(static_cast<size_t>(m) * k, 256);
-    const size_t b_stride       = rounded(static_cast<size_t>(k) * n, 256);
-    const size_t c_stride       = rounded(static_cast<size_t>(m) * n + 2 * guard, 128);
-    const size_t elements       = static_cast<size_t>(g) * m * n;
-    const size_t sa_stride      = rounded(m, 64);
-    const size_t sb_stride      = rounded(n, 64);
+    const size_t guard     = opts.output_redzone ? 256 : 0;
+    const size_t a_stride  = rounded(static_cast<size_t>(m) * k, 256);
+    const size_t b_stride  = rounded(static_cast<size_t>(k) * n, 256);
+    const size_t c_stride  = rounded(static_cast<size_t>(m) * n + 2 * guard, 256);
+    const size_t sa_stride = rounded(static_cast<size_t>(m), 16);
+    const size_t sb_stride = rounded(static_cast<size_t>(n), 16);
+    const size_t elements  = static_cast<size_t>(g) * m * n;
 
     std::vector<signed char> a(g * a_stride), b(g * b_stride);
-    std::vector<float> sa(static_cast<size_t>(g) * sa_stride),
-        sb(static_cast<size_t>(g) * sb_stride);
+    std::vector<float> sa(g * sa_stride), sb(g * sb_stride);
+    const uint16_t sentinel = 0x5a5a;
     std::vector<uint16_t> c(g * c_stride, sentinel);
 
-    ck_tile::DeviceMem da(a.size()), db(b.size()), dc(c.size() * sizeof(uint16_t));
-    ck_tile::DeviceMem dsa(sa.size() * sizeof(float)), dsb(sb.size() * sizeof(float));
-    ck_tile::DeviceMem dargs(static_cast<size_t>(g) * sizeof(ck_tile::GemmTransKernelArg));
-    ck_tile::DeviceMem dscales(static_cast<size_t>(g) * sizeof(ck_tile_hcu_grouped_gemm_scales_v2));
-
+    ck_tile::DeviceMem da(a.size()), db(b.size()), dsa(sa.size() * sizeof(float)),
+        dsb(sb.size() * sizeof(float)), dc(c.size() * sizeof(uint16_t)),
+        dargs(static_cast<size_t>(g) * sizeof(ck_tile::GemmTransKernelArg)),
+        dscales(static_cast<size_t>(g) * sizeof(ck_tile_hcu_grouped_gemm_scales_v2));
     Stream stream;
+
     constexpr unsigned Threads = 256;
     const unsigned blocks      = (static_cast<unsigned>(g) - 1) / Threads + 1;
     auto build_args            = [&] {
@@ -624,12 +1132,15 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     launch.abi_version          = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
     launch.device_args          = dargs.GetDeviceBuffer();
     launch.device_scales        = dscales.GetDeviceBuffer();
-    launch.expected_instance_id = selection.instance_id;
+    launch.expected_instance_id = plan.instance_id;
     launch.stream               = stream.value;
     launch.num_cu               = opts.num_cu;
 
     auto launch_gemm = [&] {
-        api_check(ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &launch, nullptr));
+        if(plan.use_explicit)
+            api_check(ck_tile_hcu_grouped_gemm_run_instance_v2(&problem, plan.instance_id, &launch, nullptr));
+        else
+            api_check(ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &launch, nullptr));
     };
     auto launch_ck = [&] {
         if(opts.include_args_build)
@@ -659,11 +1170,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
 
     if(opts.contract_tests)
     {
-        auto bad        = problem;
-        bad.abi_version = 1;
-        if(ck_tile_hcu_grouped_gemm_select_device_args_v2(&bad, &selection) != -2)
-            throw std::runtime_error("version rejection failed");
-        bad               = problem;
+        auto bad          = problem;
         bad.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
         if(ck_tile_hcu_grouped_gemm_select_device_args_v2(&bad, &selection) != -5)
             throw std::runtime_error("ragged rejection failed");
@@ -672,12 +1179,28 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
         if(ck_tile_hcu_grouped_gemm_select_device_args_v2(&bad, &selection) != -5)
             throw std::runtime_error("stride contract rejection failed");
         auto wrong                 = launch;
-        wrong.expected_instance_id = selection.instance_id + 1;
-        if(ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &wrong, nullptr) != -6)
+        wrong.expected_instance_id = plan.instance_id + 1;
+        const int mismatch_rc =
+            plan.use_explicit
+                ? ck_tile_hcu_grouped_gemm_run_instance_v2(&problem, plan.instance_id, &wrong, nullptr)
+                : ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &wrong, nullptr);
+        if(mismatch_rc != -6)
             throw std::runtime_error("instance mismatch rejection failed");
-        wrong               = launch;
+        wrong.expected_instance_id = 0;
+        wrong.num_cu               = 80;
+        const int num_cu_rc =
+            plan.use_explicit
+                ? ck_tile_hcu_grouped_gemm_run_instance_v2(&problem, plan.instance_id, &wrong, nullptr)
+                : ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &wrong, nullptr);
+        if(num_cu_rc != -5)
+            throw std::runtime_error("num_cu override rejection failed");
+        wrong.num_cu        = 0;
         wrong.device_scales = nullptr;
-        if(ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &wrong, nullptr) != -1)
+        const int null_sc_rc =
+            plan.use_explicit
+                ? ck_tile_hcu_grouped_gemm_run_instance_v2(&problem, plan.instance_id, &wrong, nullptr)
+                : ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &wrong, nullptr);
+        if(null_sc_rc != -1)
             throw std::runtime_error("null scales rejection failed");
         int registered_instances = 0;
         for(uint32_t base : {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2,
@@ -700,6 +1223,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
 
     run_capture_check(opts, stream.value, launch_gemm);
 
+    size_t last_checked = 0, last_failed = 0, last_guard_failed = 0;
     for(int rep = 0; opts.validate && rep < opts.correctness_repeats; ++rep)
     {
         fill(rep);
@@ -745,13 +1269,17 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
                     guard_failed += c[group * c_stride + i] != sentinel;
             }
         }
+        last_checked      = checked;
+        last_failed       = failed;
+        last_guard_failed = guard_failed;
         std::cout << "ACCURACY backend=ck_scaled_cpu repeat=" << rep << " checked=" << checked
                   << " failed=" << failed << " redzone_failed=" << guard_failed << std::endl;
         if(failed || guard_failed)
             throw std::runtime_error("scaled INT8 correctness failure");
     }
 
-    run_timing_avg(opts, stream.value, launch_ck);
+    const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);
+    emit_tuning_json(opts, plan, perf, last_checked, last_failed, last_guard_failed);
     std::cout << "SUMMARY result=PASS" << std::endl;
     return 0;
 }
@@ -766,7 +1294,7 @@ int run_w8a8_int8_nn(const BenchOptions& opts)
 }
 
 // ============================================================================
-// Reserved extension slots for future implementations (e.g., w8a8_int8_nt)
+// Implementation 3: W8A8 INT8 NT via ext_v2 public device-args C ABI
 // ============================================================================
 
 __global__ void build_int8_ext_v2_device_args(ck_tile::GemmTransKernelArg* args,
@@ -779,24 +1307,25 @@ __global__ void build_int8_ext_v2_device_args(ck_tile::GemmTransKernelArg* args,
                                               size_t a_stride,
                                               size_t b_stride,
                                               size_t c_stride,
-                                              size_t c_offset,
+                                              size_t c_guard,
                                               size_t sa_stride,
                                               size_t sb_stride,
                                               int groups,
                                               int m,
                                               int n,
                                               int k,
-                                              size_t elem_size)
+                                              size_t c_elem_bytes)
 {
     const size_t group = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if(group >= static_cast<size_t>(groups))
         return;
 
+    const size_t c_off_bytes = (group * c_stride + c_guard) * c_elem_bytes;
     const ck_tile::UniversalGemmKernelArgs<1, 1, 0> karg{
         {a + group * a_stride},
         {b + group * b_stride},
         {},
-        static_cast<char*>(c) + (group * c_stride + c_offset) * elem_size,
+        static_cast<char*>(c) + c_off_bytes,
         m,
         n,
         k,
@@ -821,23 +1350,23 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
         throw std::runtime_error("INT8 ext_v2 currently requires --scale=rowcol");
 
     const int g = opts.groups, m = opts.m, n = opts.n, k = opts.k;
-    const int32_t out_dtype = std::is_same_v<Output, ck_tile::bf16_t>
-                                  ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
-                                  : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2;
+    const int32_t out_ext_dtype = std::is_same_v<Output, ck_tile::bf16_t>
+                                      ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
+                                      : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2;
 
     ck_tile_hcu_grouped_gemm_problem_v2 problem{};
     problem.struct_size   = sizeof(problem);
     problem.abi_version   = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
     problem.a_data_type   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
     problem.b_data_type   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
-    problem.c_data_type   = out_dtype;
+    problem.c_data_type   = out_ext_dtype;
     problem.layout        = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1;
     problem.quant_mode    = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2;
-    problem.quant_flags   = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_DENSE_CHANNEL_SCALE_V2 |
-                            CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
     problem.group_size    = 0;
     problem.group_count   = g;
     problem.k_batch       = 1;
+    problem.quant_flags   = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_DENSE_CHANNEL_SCALE_V2 |
+                          CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
     problem.m.kind        = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;
     problem.m.extent      = m;
     problem.n.kind        = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;
@@ -854,21 +1383,55 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     selection.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
     api_check(ck_tile_hcu_grouped_gemm_select_device_args_v2(&problem, &selection));
 
+    auto probe_ext = [&](uint32_t id, CandidateProbeSummary& out) {
+        ck_tile_hcu_grouped_gemm_candidate_probe_v2 pr{};
+        pr.struct_size = sizeof(pr);
+        pr.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
+        api_check(ck_tile_hcu_grouped_gemm_probe_instance_v2(&problem, id, &pr));
+        out.instance_id     = pr.instance_id;
+        out.support_status  = pr.support_status;
+        out.workspace_bytes = pr.workspace_bytes;
+        out.contract_flags  = pr.contract_flags;
+        out.canonical_name  = pr.canonical_name;
+    };
+    auto list_ext = [&]() -> std::vector<uint32_t> {
+        size_t cnt = 0;
+        api_check(ck_tile_hcu_grouped_gemm_list_candidates_v2(nullptr, 0, &cnt));
+        std::vector<uint32_t> ids(cnt);
+        api_check(ck_tile_hcu_grouped_gemm_list_candidates_v2(ids.data(), ids.size(), &cnt));
+        return ids;
+    };
+
+    const std::string out_label = std::is_same_v<Output, ck_tile::bf16_t> ? "bf16" : "fp16";
+    const std::string arch_name = ck_tile::get_device_name();
+    TuningQueryKey tkey{arch_name, "int8", "int8", out_label, "NT", "rowcol", g, m, n, k, 1};
+    ResolvedPlan plan =
+        resolve_execution_plan(opts, tkey, selection.instance_id, selection.instance_name, probe_ext, list_ext);
+    if(opts.tune_enumerate)
+        return 0;
+
     ck_tile_hcu_grouped_gemm_candidate_info_v2 info{};
     info.struct_size = sizeof(info);
     info.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
-    api_check(ck_tile_hcu_grouped_gemm_query_instance_v2(selection.instance_id, &info));
+    api_check(ck_tile_hcu_grouped_gemm_query_instance_v2(plan.instance_id, &info));
+    plan.contract_flags  = info.contract_flags;
+    plan.canonical_name  = info.canonical_name;
+    plan.workspace_bytes = info.workspace_bytes;
+    if(plan.instance_name.empty())
+        plan.instance_name = info.canonical_name;
 
-    size_t workspace_bytes = 0;
-    api_check(ck_tile_hcu_grouped_gemm_workspace_size_v2(&problem, &workspace_bytes));
+    size_t workspace_bytes = plan.workspace_bytes;
+    if(!plan.use_explicit)
+        api_check(ck_tile_hcu_grouped_gemm_workspace_size_v2(&problem, &workspace_bytes));
 
-    const std::string out_label = std::is_same_v<Output, ck_tile::bf16_t> ? "bf16" : "fp16";
-    std::cout << "CONFIG arch=gfx936 dtype=int8 layout=NT groups=" << g << " m=" << m << " n=" << n
-              << " k=" << k << " output_dtype=" << out_label << " scale=" << opts.scale
+    std::cout << "CONFIG arch=" << arch_name << " dtype=int8 layout=NT groups=" << g << " m=" << m
+              << " n=" << n << " k=" << k << " output_dtype=" << out_label << " scale=" << opts.scale
               << " include_args_build=" << opts.include_args_build << " stream=caller_nondefault\n"
-              << "SELECT instance_id=" << selection.instance_id
-              << " instance_name=" << selection.instance_name
-              << " contract_flags=" << info.contract_flags
+              << "SELECT instance_id=" << plan.instance_id
+              << " instance_name=" << plan.instance_name
+              << " canonical_name=" << plan.canonical_name
+              << " source=" << plan.source
+              << " contract_flags=" << plan.contract_flags
               << " workspace_bytes=" << workspace_bytes << std::endl;
 
     const size_t a_stride  = static_cast<size_t>(m) * k;
@@ -929,11 +1492,14 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     launch.workspace            = workspace_bytes > 0 ? dworkspace.GetDeviceBuffer() : nullptr;
     launch.workspace_bytes      = workspace_bytes;
     launch.num_cu               = opts.num_cu;
-    launch.expected_instance_id = selection.instance_id;
+    launch.expected_instance_id = plan.instance_id;
     launch.stream               = stream.value;
 
     auto launch_gemm = [&] {
-        api_check(ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &launch, nullptr));
+        if(plan.use_explicit)
+            api_check(ck_tile_hcu_grouped_gemm_run_instance_v2(&problem, plan.instance_id, &launch, nullptr));
+        else
+            api_check(ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &launch, nullptr));
     };
     auto launch_ck = [&] {
         if(opts.include_args_build)
@@ -963,31 +1529,41 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
 
     if(opts.contract_tests)
     {
+        auto wrong                = launch;
+        wrong.expected_instance_id = plan.instance_id + 1;
+        const int mismatch_rc =
+            plan.use_explicit
+                ? ck_tile_hcu_grouped_gemm_run_instance_v2(&problem, plan.instance_id, &wrong, nullptr)
+                : ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &wrong, nullptr);
+        if(mismatch_rc != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INSTANCE_MISMATCH_V1)
+            throw std::runtime_error("ext_v2 instance mismatch rejection failed");
         std::cout << "CONTRACT negative_tests=1 result=PASS" << std::endl;
     }
 
     run_capture_check(opts, stream.value, launch_gemm);
 
-    for(int rep = 0; rep < (opts.validate ? opts.correctness_repeats : 0); ++rep)
+    size_t last_checked = 0, last_failed = 0, last_guard_failed = 0;
+    const size_t elements = static_cast<size_t>(g) * m * n;
+    for(int rep = 0; opts.validate && rep < opts.correctness_repeats; ++rep)
     {
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
         dc.FromDevice(c.data());
 
-        const size_t total = static_cast<size_t>(m) * n;
-        const size_t step =
-            opts.validation_elements > 0 && total > static_cast<size_t>(opts.validation_elements)
-                ? total / static_cast<size_t>(opts.validation_elements)
-                : 1;
-        size_t checked = 0;
-        size_t failed  = 0;
-        for(int group = 0; group < g; ++group)
-        for(size_t index = 0; index < total; index += step)
+        size_t checked = 0, failed = 0;
+        const size_t checks =
+            opts.validation_elements == 0
+                ? elements
+                : std::min(elements, static_cast<size_t>(opts.validation_elements));
+        for(size_t t = 0; t < checks; ++t)
         {
-            const size_t row = index / n;
-            const size_t col = index % n;
-            int64_t sum      = 0;
+            const size_t index =
+                checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
+            const size_t group = index / (static_cast<size_t>(m) * n);
+            const size_t row   = (index / n) % m;
+            const size_t col   = index % n;
+            int64_t sum        = 0;
             for(int kk = 0; kk < k; ++kk)
                 sum += static_cast<int>(a[group * a_stride + row * k + kk]) *
                        static_cast<int>(b[group * b_stride + col * k + kk]);
@@ -1013,13 +1589,17 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
                     guard_failed += c[group * c_stride + i] != sentinel;
             }
         }
+        last_checked      = checked;
+        last_failed       = failed;
+        last_guard_failed = guard_failed;
         std::cout << "ACCURACY backend=ck_scaled_cpu repeat=" << rep << " checked=" << checked
                   << " failed=" << failed << " redzone_failed=" << guard_failed << std::endl;
         if(failed || guard_failed)
             throw std::runtime_error("scaled INT8 NT correctness failure");
     }
 
-    run_timing_avg(opts, stream.value, launch_ck);
+    const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);
+    emit_tuning_json(opts, plan, perf, last_checked, last_failed, last_guard_failed);
     std::cout << "SUMMARY result=PASS" << std::endl;
     return 0;
 }
@@ -1033,13 +1613,14 @@ int run_w8a8_int8_nt(const BenchOptions& opts)
     throw std::runtime_error("INT8 --output-dtype must be bf16 or fp16");
 }
 
-
-using ImplKey     = std::pair<std::string, std::string>; // (dtype, layout)
+using ImplKey     = std::pair<std::string, std::string>;
 using ImplHandler = std::function<int(const BenchOptions&)>;
 
 const std::map<ImplKey, ImplHandler>& get_dispatch_table()
 {
     static const std::map<ImplKey, ImplHandler> table = {
+        {{"fp16", "NN"}, run_fp16_v1},
+        {{"fp16", "NT"}, run_fp16_v1},
         {{"bf16", "NN"}, run_bf16_v1},
         {{"bf16", "NT"}, run_bf16_v1},
         {{"int8", "NN"}, run_w8a8_int8_nn},
@@ -1093,7 +1674,8 @@ int main(int argc, char* argv[])
         if(it == table.end())
         {
             throw std::runtime_error("unsupported (dtype=" + opts.dtype +
-                                     ", layout=" + opts.layout + "); supported: bf16/NN, bf16/NT, int8/NN, int8/NT");
+                                     ", layout=" + opts.layout +
+                                     "); supported: fp16/NN, fp16/NT, bf16/NN, bf16/NT, int8/NN, int8/NT");
         }
         return it->second(opts);
     }

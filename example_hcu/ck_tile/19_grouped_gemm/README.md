@@ -342,3 +342,87 @@ K >= 2 * 64 = 128
 因此 README 中的 correctness smoke 只选用 `K>=128` 的 shape。当前 fast path
 会在 host 侧拒绝 `num_loop < 2` 的 group；后续如果要把 `K<128` 纳入支持范围，
 应先增加专门的小 K 路径。
+
+---
+
+## 统一 Benchmark / Device-Args 编译与测试指南
+
+本节说明如何编译统一的 `tile_example_grouped_gemm_benchmark` 与路由单元测试 `tile_example_grouped_gemm_device_args_query_test`，以及如何执行**单独测试**、**1191 全量四类型测试**与**离线 Tune**。
+
+### 1. 编译步骤
+
+在仓库根目录配置并进入 `build` 目录构建（以仅编译 `gfx936` 为例）：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx936
+
+cd build
+cmake --build . --target tile_example_grouped_gemm_device_args_query_test tile_example_grouped_gemm_benchmark -j 32
+```
+
+生成的可执行文件位于 `build/bin/`（下文 `./bin/...` 均以 `build` 目录为当前工作目录）：
+- `tile_example_grouped_gemm_device_args_query_test`：C ABI（`v1` / `v2`）路由选择与调优枚举单元测试。
+- `tile_example_grouped_gemm_benchmark`：支持 `bf16` / `fp16` / `int8` × `NN` / `NT` 的统一性能与正确性测试入口。
+
+### 2. 单独测试
+
+测试时请显式指定单卡（例如 `HIP_VISIBLE_DEVICES=5`）：
+
+1. **运行路由与 ABI 单元测试**：
+   ```bash
+   HIP_VISIBLE_DEVICES=5 ./bin/tile_example_grouped_gemm_device_args_query_test
+   ```
+
+2. **运行单个 shape 的正确性与性能测试**：
+   - **BF16 NN**：
+     ```bash
+     HIP_VISIBLE_DEVICES=5 ./bin/tile_example_grouped_gemm_benchmark \
+       --dtype=bf16 --layout=NN --groups=32 --m=32 --n=1024 --k=2048 --validate=1 --time=1
+     ```
+   - **BF16 NT**：
+     ```bash
+     HIP_VISIBLE_DEVICES=5 ./bin/tile_example_grouped_gemm_benchmark \
+       --dtype=bf16 --layout=NT --groups=8 --m=2048 --n=2048 --k=2048 --validate=1 --time=1
+     ```
+   - **INT8 NN / NT**（输出 `bf16`，`rowcol` 量化 scale）：
+     ```bash
+     HIP_VISIBLE_DEVICES=5 ./bin/tile_example_grouped_gemm_benchmark \
+       --dtype=int8 --output-dtype=bf16 --scale=rowcol --layout=NN \
+       --groups=4 --m=32 --n=1024 --k=2048 --validate=1 --time=1
+     ```
+   - **枚举可用候选与强制指定 kernel**：
+     - 添加 `--tune-enumerate=1` 可列出当前 shape 所有已编译候选及 `support_status`。
+     - 添加 `--instance-id=<id>` 可绕过默认 selector 强制运行指定实现。
+     - 性能精测时建议设 `--validate=0 --warmup=10 --repeat=20 --time=1`。
+
+### 3. 1191 Case 四类型批量脚本测试
+
+在仓库根目录使用 [tests/run_1191_all_modes.py](tests/run_1191_all_modes.py) 基于 [tuning/shapes_1191.csv](tuning/shapes_1191.csv) 批量测试全部 1191 个 shape 的四种类型（`bf16_nn`、`bf16_nt`、`int8_nn`、`int8_nt`）：
+
+```bash
+# 全量 1191 × 4 性能测试（默认 GPU 5，关闭逐条 CPU 校验以加快速度）
+python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py \
+  --gpu=5 --validate=0 --out-dir=/tmp/grouped_gemm_1191_run
+
+# 只测指定类型或指定 case 子集并开启正确性校验
+python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py \
+  --gpu=5 --modes=bf16_nn,int8_nn --case-ids=1-10,620 --validate=1 --out-dir=/tmp/grouped_gemm_check
+```
+
+脚本会在 `--out-dir` 下生成：
+- `run_<mode>.log`：每种类型的原始运行日志；
+- `summary_<mode>.csv`：每种类型 1191 条的 `status`、`instance_id`、`avg_ms`、`tflops`；
+- `summary_all.csv`：四种类型合并汇总表。
+
+### 4. 离线两阶段 Tune 与调优表回放
+
+在仓库根目录使用 [tuning/tune_ck_grouped_gemm.py](tuning/tune_ck_grouped_gemm.py) 对指定 shape 搜索最优 `instance_id`：
+
+```bash
+python3 example_hcu/ck_tile/19_grouped_gemm/tuning/tune_ck_grouped_gemm.py \
+  --dtype=bf16 --layout=NN --case-ids=1-20 \
+  --bench-bin=build/bin/tile_example_grouped_gemm_benchmark \
+  --out-dir=/tmp/tune_bf16_nn
+```
+
+生成的 `tuning_table.csv` 可直接传给 `./bin/tile_example_grouped_gemm_benchmark --tuning-table=/tmp/tune_bf16_nn/tuning_table.csv` 或 `run_1191_all_modes.py --tuning-table=...` 进行回放测试。

@@ -416,10 +416,19 @@ bool run_negative_cases()
     const int mismatch =
         ck_tile_hcu_grouped_gemm_run_device_args_v1(&problem, &launch, nullptr);
 
+    const int run_inst_ok =
+        ck_tile_hcu_grouped_gemm_run_instance_v1(&problem, selected.instance_id, &launch, nullptr);
+    const int forced_ok = [&] {
+        launch.expected_instance_id = selected.instance_id;
+        return ck_tile_hcu_grouped_gemm_run_instance_v1(
+            &problem, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V4_64_FULL_PADDING_V1, &launch, nullptr);
+    }();
     problem.n.kind = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_DEVICE_LENGTHS_WITH_CAPACITY_V1;
     const int unsupported =
         ck_tile_hcu_grouped_gemm_select_device_args_v1(&problem, &selected);
     const bool pass = mismatch == CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INSTANCE_MISMATCH_V1 &&
+                      run_inst_ok == CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INSTANCE_MISMATCH_V1 &&
+                      forced_ok == CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INSTANCE_MISMATCH_V1 &&
                       unsupported == CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
     std::cout << "DEVICE_ARGS_NEGATIVE mismatch=" << mismatch
               << " unsupported=" << unsupported << " result=" << (pass ? "PASS" : "FAIL")

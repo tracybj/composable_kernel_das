@@ -28,6 +28,24 @@ extern "C" int ck_tile_hcu_grouped_gemm_int8_nn_resolve_variant(int g, int m, in
     return static_cast<int>(status < 0 ? ck_tile::Int8NNInstanceId::fallback : args.resolved);
 }
 
+extern "C" int ck_tile_hcu_grouped_gemm_int8_nn_probe_variant(
+    int variant, int g, int m, int n, int k)
+{
+    const auto* inst = ck_tile::find_int8_nn_instance(static_cast<std::uint32_t>(variant));
+    if(inst == nullptr)
+        return 0;
+    ck_tile::Int8NNInspectLaunch args;
+    static_cast<ck_tile::Int8NNDeviceLaunch&>(args) = common_launch(g, m, n, k);
+    args.requested                                  = inst->id;
+    const float status = ck_tile::launch_int8_nn_instance<ck_tile::bf16_t>(
+        args.requested, args, ck_tile::stream_config{});
+    if(status < 0)
+        return 0;
+    if(args.requested == ck_tile::Int8NNInstanceId::fallback)
+        return (k >= 64) ? 1 : 0;
+    return args.resolved == args.requested ? 1 : 0;
+}
+
 extern "C" int ck_tile_hcu_grouped_gemm_int8_nn_run_device_args(
     int output_type,
     int variant,

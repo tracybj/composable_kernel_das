@@ -275,7 +275,13 @@ add_library(ck_tile_hcu_grouped_gemm STATIC EXCLUDE_FROM_ALL
     grouped_gemm.cpp
     grouped_gemm_device_args.cpp
     instances/common/grouped_gemm_fp16.cpp
+    instances/common/grouped_gemm_fp16_registry_nn.cpp
+    instances/common/grouped_gemm_fp16_registry_nt.cpp
+    instances/common/grouped_gemm_fp16_registry_tn.cpp
     instances/common/grouped_gemm_bf16.cpp
+    instances/common/grouped_gemm_bf16_registry_nn.cpp
+    instances/common/grouped_gemm_bf16_registry_nt.cpp
+    instances/common/grouped_gemm_bf16_registry_tn.cpp
     instances/common/grouped_gemm_gfx936_fp16.cpp
     instances/common/grouped_gemm_gfx936_bf16.cpp
     ${HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES}

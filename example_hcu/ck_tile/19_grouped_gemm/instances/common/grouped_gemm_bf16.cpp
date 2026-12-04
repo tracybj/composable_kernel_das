@@ -294,7 +294,15 @@ int grouped_gemm_example_run_bf16(std::string a_layout, std::string b_layout, in
 #endif
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY)
-#include "../grouped_gemm_device_args_provider.hpp"
+#include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
+#include "ck_tile/ops/gemm/grouped_gemm_selector.hpp"
+
+extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_nn_device_args(
+    std::uint32_t, void*, int, std::uint32_t, hipStream_t);
+extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_nt_device_args(
+    std::uint32_t, void*, int, std::uint32_t, hipStream_t);
+extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_tn_device_args(
+    std::uint32_t, void*, int, std::uint32_t, hipStream_t);
 
 extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_device_args(
     std::uint32_t instance_id,
@@ -304,12 +312,20 @@ extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_device_args(
     std::uint32_t num_cu,
     hipStream_t stream)
 {
-    return grouped_gemm_device_args_detail::launch_registry_candidate<ck_tile::bf16_t>(
-        static_cast<ck_tile::GroupedGemmInstanceId>(instance_id),
-        static_cast<ck_tile::GroupedGemmLayout>(layout),
-        device_args,
-        group_count,
-        num_cu,
-        stream);
+    switch(static_cast<ck_tile::GroupedGemmLayout>(layout))
+    {
+    case ck_tile::GroupedGemmLayout::nn:
+        return ck_tile_hcu_grouped_gemm_registry_bf16_nn_device_args(
+            instance_id, device_args, group_count, num_cu, stream);
+    case ck_tile::GroupedGemmLayout::nt:
+        return ck_tile_hcu_grouped_gemm_registry_bf16_nt_device_args(
+            instance_id, device_args, group_count, num_cu, stream);
+    case ck_tile::GroupedGemmLayout::tn:
+        return ck_tile_hcu_grouped_gemm_registry_bf16_tn_device_args(
+            instance_id, device_args, group_count, num_cu, stream);
+    case ck_tile::GroupedGemmLayout::unsupported:
+    default:
+        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
+    }
 }
 #endif
