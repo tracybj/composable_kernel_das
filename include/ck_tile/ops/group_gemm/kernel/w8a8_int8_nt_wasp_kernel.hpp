@@ -20,6 +20,17 @@ struct Int8NtHasSmemEpi<GroupedInt8NtPairedStoreEpilogue<P, BF, PB>> : std::true
 {
 };
 
+template <class P, class = void>
+struct Int8NtTransposedSnake : std::false_type
+{
+};
+
+template <class P>
+struct Int8NtTransposedSnake<P, std::void_t<decltype(P::TransposedSnake)>>
+    : std::bool_constant<P::TransposedSnake>
+{
+};
+
 template <class P, bool BFloat = false, class Epilogue = GroupedInt8NtScaledWaspEpilogue<P, BFloat>>
 struct GroupedInt8NtWaspKernel
 {
@@ -95,7 +106,8 @@ struct GroupedInt8NtWaspKernel
             local_m            = inner % rows;
             local_n            = inner / rows;
         }
-        if constexpr(!P::Transpose && P::Pipeline::MasksInactiveN)
+        if constexpr(P::Pipeline::MasksInactiveN &&
+                     (!P::Transpose || Int8NtTransposedSnake<P>::value))
         {
             if(cluster & 1)
                 local_n = nt - 1 - local_n;

@@ -226,6 +226,8 @@ int select_core(const Problem* p, Instance& instance)
     domain.dense_scalar_a       = dense;
     domain.dense_channel_scales = dense;
     domain.fp16_output          = is_fp16;
+    domain.contiguous_operands  = p->max_stride_a == k && p->max_stride_b == k &&
+                                  p->max_stride_c == n;
     const auto selection =
         ck_tile::int8_cached_select_plan(summary, m, ck_tile::get_num_cu(), domain);
     const auto key = selection.route == ck_tile::int8_routes::LegacyRaw

@@ -167,6 +167,8 @@ using ScaledRawM256N384MaskedM4 = GroupedInt8NtWaspRawMaskedPrefetchProblem<4, f
 using ScaledRawM256N384MaskedM4Lds = GroupedInt8NtWaspRawMaskedPrefetchProblem<4, false, false, true>;
 using ScaledRawM256N384MaskedM8 = GroupedInt8NtWaspRawMaskedPrefetchProblem<8, true, true>;
 using ScaledRawM256N384MaskedM16 = GroupedInt8NtWaspRawMaskedPrefetchProblem<8, false, false, true>;
+using RawTransM384N256 = GroupedInt8NtWaspTransWideProblem<8, true>;
+using RawTransM384N256Snake = GroupedInt8NtWaspTransWideProblem<8, true, true>;
 
 // -----------------------------------------------------------------------------
 // 2. Shared tile instance definitions

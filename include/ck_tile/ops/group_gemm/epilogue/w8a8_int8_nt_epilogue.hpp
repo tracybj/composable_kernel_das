@@ -327,6 +327,15 @@ CK_TILE_DEVICE void buffer_store_b128(const Output4& out, uint32_t voff, Rsrc4 r
                  : "v"(out), "v"(voff), "s"(rsrc), "s"(soff)
                  : "memory");
 }
+
+CK_TILE_DEVICE float buffer_load_f32(uint32_t voff, Rsrc4 rsrc, uint32_t soff)
+{
+    uint32_t bits;
+    asm volatile("buffer_load_dword %0, %1, %2, %3 offen"
+                 : "=v"(bits)
+                 : "v"(voff), "s"(rsrc), "s"(soff));
+    return bit_cast<float>(bits);
+}
 } // namespace int8_nt_paired_fast
 
 template <class P, bool BFloat>
@@ -490,85 +499,10 @@ template <class P, bool BFloat>
 struct GroupedInt8NtScaledWaspEpilogue
 {
     using Tile = typename P::Pipeline::AccTile;
-    // The native WASP domain has complete tiles (or complete 32-column consumer
-    // stripes for BN384). Its output bounds are proved once in the kernel.
-    // A scalar activation scale and channel/scalar weight scales are reused
-    // over the accumulator tile rather than loaded for each output value.
-    template <bool ChannelB>
-    CK_TILE_DEVICE void scalar_a(const UniversalGemmKernelArgs<>& original,
-                                 index_t mb,
-                                 index_t nb,
-                                 const Tile& tile,
-                                 Int8NtScaleArgs scale,
-                                 float sa,
-                                 float sb) const
-    {
-        const index_t lane = get_thread_id() % 64, wave = get_thread_id() / 64;
-        if(wave < P::ProducerWaves)
-            return;
-        const index_t consumer = wave - P::ProducerWaves, h = lane / 16;
-        if constexpr(P::BN == 384 || P::Pipeline::MasksInactiveN)
-            if(nb + consumer * 32 >= (P::Transpose ? original.M : original.N))
-                return;
-        if constexpr(P::Transpose)
-        {
-            float factor[P::BM / 16];
-            static_for<0, P::BM / 16, 1>{}([&](auto i) {
-                if constexpr(P::Pipeline::MasksInactiveN)
-                    if(mb + decltype(i)::value * 16 >= original.N)
-                        return;
-                const index_t col          = mb + decltype(i)::value * 16 + lane % 16;
-                factor[decltype(i)::value] = sa * (ChannelB ? scale.b[col] : sb);
-            });
-            static_for<0, P::BM / 16, 1>{}([&](auto i) {
-                if constexpr(P::Pipeline::MasksInactiveN)
-                    if(mb + decltype(i)::value * 16 >= original.N)
-                        return;
-                const index_t col = mb + decltype(i)::value * 16 + lane % 16;
-                static_for<0, 2, 1>{}([&](auto j) {
-                    const auto v       = tile.v[decltype(i)::value * 2 + decltype(j)::value];
-                    const index_t base = nb + consumer * 32 + decltype(j)::value * 16;
-                    static_for<0, 4, 1>{}([&](auto k) {
-                        const index_t row = base + h + decltype(k)::value * 4;
-                        static_cast<uint16_t*>(
-                            original.e_ptr)[static_cast<long long>(row) * original.stride_E + col] =
-                            Int8NtDequantConvert<BFloat>::run(v[decltype(k)::value],
-                                                              factor[decltype(i)::value]);
-                    });
-                });
-            });
-        }
-        else
-        {
-            float factor[2][4];
-            static_for<0, 2, 1>{}([&](auto j) {
-                static_for<0, 4, 1>{}([&](auto k) {
-                    const index_t col =
-                        nb + consumer * 32 + decltype(j)::value * 16 + h * 4 + decltype(k)::value;
-                    factor[decltype(j)::value][decltype(k)::value] =
-                        sa * (ChannelB ? scale.b[col] : sb);
-                });
-            });
-            static_for<0, P::BM / 16, 1>{}([&](auto i) {
-                const index_t row = mb + decltype(i)::value * 16 + lane % 16;
-                static_for<0, 2, 1>{}([&](auto j) {
-                    const auto v       = tile.v[decltype(i)::value * 2 + decltype(j)::value];
-                    const index_t base = nb + consumer * 32 + decltype(j)::value * 16;
-                    int32_t r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
-                    transpose_mmac_4x4(lane, h, r0, r1, r2, r3);
-                    using V       = uint16_t __attribute__((ext_vector_type(4)));
-                    const auto* f = factor[decltype(j)::value];
-                    const V out{Int8NtDequantConvert<BFloat>::run(r0, f[0]),
-                                Int8NtDequantConvert<BFloat>::run(r1, f[1]),
-                                Int8NtDequantConvert<BFloat>::run(r2, f[2]),
-                                Int8NtDequantConvert<BFloat>::run(r3, f[3])};
-                    *reinterpret_cast<V*>(static_cast<uint16_t*>(original.e_ptr) +
-                                          static_cast<long long>(row) * original.stride_E + base +
-                                          h * 4) = out;
-                });
-            });
-        }
-    }
+
+    // Unified fast/fallback epilogue: preloads A and B scales once in VGPRs,
+    // keeps one output store path so ELF code stays compact (< 32 KB I-cache),
+    // and emits coalesced row-major stores along each M/N row.
     CK_TILE_DEVICE void operator()(const UniversalGemmKernelArgs<>& original,
                                    index_t mb,
                                    index_t nb,
@@ -578,42 +512,256 @@ struct GroupedInt8NtScaledWaspEpilogue
         const index_t lane = get_thread_id() % 64, wave = get_thread_id() / 64;
         if(wave < P::ProducerWaves)
             return;
-        if(scale.a_stride == 0)
+        const index_t consumer = wave - P::ProducerWaves, h = lane / 16;
+        if constexpr(P::BN == 384 || P::Pipeline::MasksInactiveN)
+            if(nb + consumer * 32 >= (P::Transpose ? original.M : original.N))
+                return;
+
+        auto* const e_ptr = static_cast<uint16_t*>(original.e_ptr);
+        const bool has_a  = (scale.a != nullptr);
+        const bool has_b  = (scale.b != nullptr);
+        const float sa0   = has_a ? scale.a[0] : 1.0f;
+        const float sb0   = has_b ? scale.b[0] : 1.0f;
+
+        if constexpr(P::Transpose)
         {
-            const float sa = scale.a ? scale.a[0] : 1.0f;
-            if(scale.b && scale.b_stride == 1)
-                scalar_a<true>(original, mb, nb, tile, scale, sa, 1.0f);
+            const bool full_m    = (nb + consumer * 32 + 32 <= original.M);
+            const bool full_n    = (mb + P::BM <= original.N);
+            const bool use_vec_a = has_a && scale.a_stride == 1 && full_m;
+            const bool use_vec_b = has_b && scale.b_stride == 1 && full_n;
+
+            float a_s[2][4];
+            if(__builtin_expect(use_vec_a, 1))
+            {
+                const auto sa_rsrc = int8_nt_paired_fast::make_e_rsrc(
+                    scale.a + nb + consumer * 32, 32u * sizeof(float));
+                const uint32_t sa_voff = static_cast<uint32_t>(h) * sizeof(float);
+                static_for<0, 2, 1>{}([&](auto j) {
+                    static_for<0, 4, 1>{}([&](auto k) {
+                        constexpr uint32_t soff =
+                            static_cast<uint32_t>(decltype(j)::value * 16 + decltype(k)::value * 4) *
+                            sizeof(float);
+                        a_s[decltype(j)::value][decltype(k)::value] =
+                            int8_nt_paired_fast::buffer_load_f32(sa_voff, sa_rsrc, soff);
+                    });
+                });
+            }
+            else if(!has_a || scale.a_stride == 0)
+            {
+                static_for<0, 2, 1>{}([&](auto j) {
+                    static_for<0, 4, 1>{}([&](auto k) {
+                        a_s[decltype(j)::value][decltype(k)::value] = sa0;
+                    });
+                });
+            }
             else
             {
-                const float sb = scale.b ? scale.b[0] : 1.0f;
-                scalar_a<false>(original, mb, nb, tile, scale, sa, sb);
-            }
-            return;
-        }
-        const index_t consumer = wave - P::ProducerWaves, h = lane / 16;
-        const Int8NtDequantStore<BFloat> store{scale};
-        static_for<0, P::BM / 16, 1>{}([&](auto i) {
-            const index_t row = mb + decltype(i)::value * 16 + lane % 16;
-            static_for<0, 2, 1>{}([&](auto j) {
-                const auto v       = tile.v[decltype(i)::value * 2 + decltype(j)::value];
-                const index_t base = nb + consumer * 32 + decltype(j)::value * 16;
-                if constexpr(P::Transpose)
-                {
+                static_for<0, 2, 1>{}([&](auto j) {
+                    const index_t base = nb + consumer * 32 + decltype(j)::value * 16;
                     static_for<0, 4, 1>{}([&](auto k) {
-                        const index_t col = base + h + decltype(k)::value * 4;
-                        if(col < original.M && row < original.N)
-                            store.one(original, col, row, v[decltype(k)::value]);
+                        const index_t m_row = base + h + decltype(k)::value * 4;
+                        a_s[decltype(j)::value][decltype(k)::value] =
+                            (m_row < original.M) ? scale.a[static_cast<long long>(m_row) * scale.a_stride]
+                                                 : 1.0f;
                     });
-                }
-                else
-                {
-                    int32_t r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
-                    transpose_mmac_4x4(lane, h, r0, r1, r2, r3);
-                    if(row < original.M && base + h * 4 + 4 <= original.N)
-                        store.four(original, row, base + h * 4, r0, r1, r2, r3);
-                }
-            });
-        });
+                });
+            }
+
+            float b_s[P::BM / 16];
+            if(__builtin_expect(use_vec_b, 1))
+            {
+                const auto sb_rsrc = int8_nt_paired_fast::make_e_rsrc(
+                    scale.b + mb, static_cast<uint32_t>(P::BM * sizeof(float)));
+                const uint32_t sb_voff = static_cast<uint32_t>(lane % 16) * sizeof(float);
+                static_for<0, P::BM / 16, 1>{}([&](auto i) {
+                    constexpr uint32_t soff =
+                        static_cast<uint32_t>(decltype(i)::value * 16) * sizeof(float);
+                    b_s[decltype(i)::value] =
+                        int8_nt_paired_fast::buffer_load_f32(sb_voff, sb_rsrc, soff);
+                });
+            }
+            else if(!has_b || scale.b_stride == 0)
+            {
+                static_for<0, P::BM / 16, 1>{}([&](auto i) { b_s[decltype(i)::value] = sb0; });
+            }
+            else
+            {
+                static_for<0, P::BM / 16, 1>{}([&](auto i) {
+                    const index_t col = mb + decltype(i)::value * 16 + lane % 16;
+                    b_s[decltype(i)::value] =
+                        (col < original.N) ? scale.b[static_cast<long long>(col) * scale.b_stride]
+                                           : 1.0f;
+                });
+            }
+
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+
+            if(__builtin_expect(full_m && full_n, 1))
+            {
+                static_for<0, 2, 1>{}([&](auto j) {
+                    const index_t base = nb + consumer * 32 + decltype(j)::value * 16;
+                    static_for<0, 4, 1>{}([&](auto k) {
+                        const index_t m_row = base + h + decltype(k)::value * 4;
+                        uint16_t* const row_ptr =
+                            e_ptr + static_cast<long long>(m_row) * original.stride_E + mb +
+                            (lane % 16);
+                        const float a_val = a_s[decltype(j)::value][decltype(k)::value];
+                        static_for<0, P::BM / 16, 1>{}([&](auto i) {
+                            constexpr index_t ii = decltype(i)::value;
+                            const auto v         = tile.v[ii * 2 + decltype(j)::value];
+                            row_ptr[ii * 16]     = Int8NtDequantConvert<BFloat>::run(
+                                v[decltype(k)::value], a_val * b_s[ii]);
+                        });
+                    });
+                });
+            }
+            else
+            {
+                static_for<0, 2, 1>{}([&](auto j) {
+                    const index_t base = nb + consumer * 32 + decltype(j)::value * 16;
+                    static_for<0, 4, 1>{}([&](auto k) {
+                        const index_t m_row = base + h + decltype(k)::value * 4;
+                        if(m_row < original.M)
+                        {
+                            uint16_t* const row_ptr =
+                                e_ptr + static_cast<long long>(m_row) * original.stride_E + mb +
+                                (lane % 16);
+                            const float a_val = a_s[decltype(j)::value][decltype(k)::value];
+                            static_for<0, P::BM / 16, 1>{}([&](auto i) {
+                                constexpr index_t ii = decltype(i)::value;
+                                if(mb + ii * 16 + (lane % 16) < original.N)
+                                {
+                                    const auto v = tile.v[ii * 2 + decltype(j)::value];
+                                    row_ptr[ii * 16] = Int8NtDequantConvert<BFloat>::run(
+                                        v[decltype(k)::value], a_val * b_s[ii]);
+                                }
+                            });
+                        }
+                    });
+                });
+            }
+        }
+        else
+        {
+            const bool full_m    = (mb + P::BM <= original.M);
+            const bool full_n    = (nb + consumer * 32 + 32 <= original.N);
+            const bool use_vec_a = has_a && scale.a_stride == 1 && full_m;
+            const bool use_vec_b = has_b && scale.b_stride == 1 && full_n;
+
+            float sb_vals[2][4];
+            if(__builtin_expect(use_vec_b, 1))
+            {
+                const auto sb_rsrc = int8_nt_paired_fast::make_e_rsrc(
+                    scale.b + nb + consumer * 32, 32u * sizeof(float));
+                const uint32_t sb_voff = static_cast<uint32_t>(h * 4) * sizeof(float);
+                static_for<0, 2, 1>{}([&](auto j) {
+                    static_for<0, 4, 1>{}([&](auto k) {
+                        constexpr uint32_t soff =
+                            static_cast<uint32_t>(decltype(j)::value * 16 + decltype(k)::value) *
+                            sizeof(float);
+                        sb_vals[decltype(j)::value][decltype(k)::value] =
+                            int8_nt_paired_fast::buffer_load_f32(sb_voff, sb_rsrc, soff);
+                    });
+                });
+            }
+            else if(!has_b || scale.b_stride == 0)
+            {
+                static_for<0, 2, 1>{}([&](auto j) {
+                    static_for<0, 4, 1>{}([&](auto k) {
+                        sb_vals[decltype(j)::value][decltype(k)::value] = sb0;
+                    });
+                });
+            }
+            else
+            {
+                static_for<0, 2, 1>{}([&](auto j) {
+                    const index_t base = nb + consumer * 32 + decltype(j)::value * 16 + h * 4;
+                    static_for<0, 4, 1>{}([&](auto k) {
+                        const index_t col = base + decltype(k)::value;
+                        sb_vals[decltype(j)::value][decltype(k)::value] =
+                            (col < original.N) ? scale.b[static_cast<long long>(col) * scale.b_stride]
+                                               : 1.0f;
+                    });
+                });
+            }
+
+            float sa_vals[P::BM / 16];
+            if(__builtin_expect(use_vec_a, 1))
+            {
+                const auto sa_rsrc = int8_nt_paired_fast::make_e_rsrc(
+                    scale.a + mb, static_cast<uint32_t>(P::BM * sizeof(float)));
+                const uint32_t sa_voff = static_cast<uint32_t>(lane % 16) * sizeof(float);
+                static_for<0, P::BM / 16, 1>{}([&](auto i) {
+                    constexpr uint32_t soff =
+                        static_cast<uint32_t>(decltype(i)::value * 16) * sizeof(float);
+                    sa_vals[decltype(i)::value] =
+                        int8_nt_paired_fast::buffer_load_f32(sa_voff, sa_rsrc, soff);
+                });
+            }
+            else if(!has_a || scale.a_stride == 0)
+            {
+                static_for<0, P::BM / 16, 1>{}([&](auto i) { sa_vals[decltype(i)::value] = sa0; });
+            }
+            else
+            {
+                static_for<0, P::BM / 16, 1>{}([&](auto i) {
+                    const index_t row = mb + decltype(i)::value * 16 + lane % 16;
+                    sa_vals[decltype(i)::value] =
+                        (row < original.M) ? scale.a[static_cast<long long>(row) * scale.a_stride]
+                                           : 1.0f;
+                });
+            }
+
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+
+            using V = uint16_t __attribute__((ext_vector_type(4)));
+            if(__builtin_expect(full_m && full_n, 1))
+            {
+                static_for<0, P::BM / 16, 1>{}([&](auto i) {
+                    const index_t row = mb + decltype(i)::value * 16 + lane % 16;
+                    const float sa    = sa_vals[decltype(i)::value];
+                    uint16_t* dst_row = e_ptr + static_cast<long long>(row) * original.stride_E;
+                    static_for<0, 2, 1>{}([&](auto j) {
+                        const index_t base = nb + consumer * 32 + decltype(j)::value * 16 + h * 4;
+                        const auto v       = tile.v[decltype(i)::value * 2 + decltype(j)::value];
+                        int32_t r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
+                        transpose_mmac_4x4(lane, h, r0, r1, r2, r3);
+                        const auto* sb = sb_vals[decltype(j)::value];
+                        const V out{Int8NtDequantConvert<BFloat>::run(r0, sa * sb[0]),
+                                    Int8NtDequantConvert<BFloat>::run(r1, sa * sb[1]),
+                                    Int8NtDequantConvert<BFloat>::run(r2, sa * sb[2]),
+                                    Int8NtDequantConvert<BFloat>::run(r3, sa * sb[3])};
+                        *reinterpret_cast<V*>(dst_row + base) = out;
+                    });
+                });
+            }
+            else
+            {
+                static_for<0, P::BM / 16, 1>{}([&](auto i) {
+                    const index_t row = mb + decltype(i)::value * 16 + lane % 16;
+                    if(row < original.M)
+                    {
+                        const float sa    = sa_vals[decltype(i)::value];
+                        uint16_t* dst_row = e_ptr + static_cast<long long>(row) * original.stride_E;
+                        static_for<0, 2, 1>{}([&](auto j) {
+                            const index_t base = nb + consumer * 32 + decltype(j)::value * 16 + h * 4;
+                            if(base + 4 <= original.N)
+                            {
+                                const auto v = tile.v[decltype(i)::value * 2 + decltype(j)::value];
+                                int32_t r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
+                                transpose_mmac_4x4(lane, h, r0, r1, r2, r3);
+                                const auto* sb = sb_vals[decltype(j)::value];
+                                const V out{Int8NtDequantConvert<BFloat>::run(r0, sa * sb[0]),
+                                            Int8NtDequantConvert<BFloat>::run(r1, sa * sb[1]),
+                                            Int8NtDequantConvert<BFloat>::run(r2, sa * sb[2]),
+                                            Int8NtDequantConvert<BFloat>::run(r3, sa * sb[3])};
+                                *reinterpret_cast<V*>(dst_row + base) = out;
+                            }
+                        });
+                    }
+                });
+            }
+        }
     }
 };
 
@@ -744,6 +892,7 @@ struct Int8NtLdsEpiTrait<Problem, std::void_t<decltype(Problem::LdsEpi)>>
     static constexpr bool value = Problem::LdsEpi;
 };
 
+
 template <class Problem, bool BFloat, bool PairBlocks = Int8NtPairedBlocksDefault<Problem>::value>
 struct GroupedInt8NtPairedStoreEpilogue
 {
@@ -778,9 +927,11 @@ struct GroupedInt8NtPairedStoreEpilogue
         const long long span_bytes_ll =
             static_cast<long long>(Problem::BM - 1) * stride_bytes_ll + 64LL;
 
+        const bool tile_in_m = (mb + Problem::BM <= arg.M);
         // Single non-short-circuit predicate keeps LLVM from placing the cold fallback before fast_ok.
         const uint32_t bad_fast =
-            static_cast<uint32_t>(scale.a_stride != 0) |
+            static_cast<uint32_t>(scale.a != nullptr && scale.a_stride > 1) |
+            static_cast<uint32_t>(scale.a != nullptr && scale.a_stride == 1 && !tile_in_m) |
             static_cast<uint32_t>(scale.b != nullptr && scale.b_stride > 1) |
             static_cast<uint32_t>(arg.stride_E <= 0) |
             static_cast<uint32_t>((arg.stride_E & 7) != 0) |
@@ -789,9 +940,11 @@ struct GroupedInt8NtPairedStoreEpilogue
 
         if(__builtin_expect(bad_fast == 0u, 1))
         {
+            const bool active_consumer =
+                !Int8NtLdsEpiTrait<Problem>::value || (consumer >= 0 && stripe < arg.N);
             float left[4]  = {1.0f, 1.0f, 1.0f, 1.0f};
             float right[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-            if(scale.b && (!Int8NtLdsEpiTrait<Problem>::value || (consumer >= 0 && stripe < arg.N)))
+            if(scale.b && active_consumer)
             {
                 const float* sb     = scale.b + (stripe + (lane >> 4)) * scale.b_stride;
                 const index_t sstep = scale.b_stride;
@@ -801,18 +954,47 @@ struct GroupedInt8NtPairedStoreEpilogue
                     right[p]        = sb[(p * 8 + 4) * sstep];
                 });
             }
-            const float activation_scale = scale.a ? scale.a[0] : 1.0f;
-            FloatPair factors[4];
-            static_for<0, 4, 1>{}([&](auto pair) {
-                constexpr int p = decltype(pair)::value;
-                factors[p]      = multiply(FloatPair{activation_scale, activation_scale},
-                                      FloatPair{left[p], right[p]});
-                if constexpr(BFloat)
+            const bool per_token_a = (scale.a != nullptr && scale.a_stride == 1);
+            float a_tokens[Problem::BM / 16];
+            if(per_token_a)
+            {
+                if(active_consumer)
                 {
-                    factors[p] = FloatPair{canonicalize_factor(factors[p][0]),
-                                           canonicalize_factor(factors[p][1])};
+                    const auto sa_rsrc = int8_nt_paired_fast::make_e_rsrc(
+                        scale.a + mb, static_cast<uint32_t>(Problem::BM * sizeof(float)));
+                    const uint32_t sa_voff = static_cast<uint32_t>(lane & 15) * 4u;
+                    static_for<0, Problem::BM / 16, 1>{}([&](auto blk) {
+                        constexpr uint32_t soff =
+                            static_cast<uint32_t>(decltype(blk)::value * 16) * 4u;
+                        a_tokens[decltype(blk)::value] =
+                            int8_nt_paired_fast::buffer_load_f32(sa_voff, sa_rsrc, soff);
+                    });
                 }
-            });
+            }
+            else
+            {
+                const float sa0 = scale.a ? scale.a[0] : 1.0f;
+                static_for<0, Problem::BM / 16, 1>{}([&](auto blk) {
+                    a_tokens[decltype(blk)::value] = sa0;
+                });
+            }
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+
+            auto make_block_factors = [&](int blk_idx, FloatPair (&out_factors)[4])
+                __attribute__((always_inline)) {
+                const float tok = a_tokens[blk_idx];
+                static_for<0, 4, 1>{}([&](auto pair) {
+                    constexpr int p = decltype(pair)::value;
+                    auto factor     = multiply(FloatPair{tok, tok}, FloatPair{left[p], right[p]});
+                    if constexpr(BFloat)
+                    {
+                        factor = FloatPair{canonicalize_factor(factor[0]),
+                                           canonicalize_factor(factor[1])};
+                    }
+                    out_factors[p] = factor;
+                });
+            };
+
             const uint32_t stride_bytes = static_cast<uint32_t>(stride_bytes_ll);
             auto* const e_base          = static_cast<uint16_t*>(arg.e_ptr) +
                                  static_cast<long long>(mb) * arg.stride_E + stripe;
@@ -822,9 +1004,6 @@ struct GroupedInt8NtPairedStoreEpilogue
                                     static_cast<uint32_t>(lane >> 4) * 16u;
             if constexpr(Int8NtLdsEpiTrait<Problem>::value)
             {
-                // 8-pass double-buffered 32-row LDS transpose across all 16 waves:
-                // 784 B row stride avoids 8-lane LDS bank conflicts while fitting 2x32 rows in 64 KB.
-                // Align-shifted read/store lanes keep 4-lane and 16-lane global stores within 64B lines.
                 static_assert(Problem::BM == 256 && Problem::BN == 384 &&
                               Problem::ProducerWaves + Problem::Pipeline::kNumConsumerWaves == 16);
                 constexpr int kLdsRowBytes = 784;
@@ -853,11 +1032,14 @@ struct GroupedInt8NtPairedStoreEpilogue
                                                    static_cast<uint32_t>(slot * 16))
                                                 : 0x7fffffffu;
                 auto write_pair = [&](int blk_base, int lds_off) __attribute__((always_inline)) {
+                    FloatPair f0[4], f1[4];
+                    make_block_factors(blk_base, f0);
+                    make_block_factors(blk_base + 1, f1);
                     uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
                     int8_nt_paired_fast::scale_quad<BFloat>(
-                        tile.v[blk_base * 2], tile.v[blk_base * 2 + 1], factors, a0, a1, a2, a3);
+                        tile.v[blk_base * 2], tile.v[blk_base * 2 + 1], f0, a0, a1, a2, a3);
                     int8_nt_paired_fast::scale_quad<BFloat>(
-                        tile.v[(blk_base + 1) * 2], tile.v[(blk_base + 1) * 2 + 1], factors, b0, b1, b2, b3);
+                        tile.v[(blk_base + 1) * 2], tile.v[(blk_base + 1) * 2 + 1], f1, b0, b1, b2, b3);
                     int8_nt_paired_fast::Output4 outA, outB;
                     int8_nt_paired_fast::permute_two_quads_to_rows(
                         high16, addr16, high32, addr32, a0, a1, a2, a3, b0, b1, b2, b3, outA, outB);
@@ -893,16 +1075,19 @@ struct GroupedInt8NtPairedStoreEpilogue
                 });
                 return;
             }
-            if constexpr(PairBlocks && (Problem::BM / 16) % 2 == 0)
+            if constexpr((Problem::BM / 16) % 2 == 0)
             {
                 static_for<0, Problem::BM / 32, 1>{}([&](auto bp) {
                     constexpr int b0i = decltype(bp)::value * 2;
                     constexpr int b1i = b0i + 1;
+                    FloatPair f0[4], f1[4];
+                    make_block_factors(b0i, f0);
+                    make_block_factors(b1i, f1);
                     uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
                     int8_nt_paired_fast::scale_quad<BFloat>(
-                        tile.v[b0i * 2], tile.v[b0i * 2 + 1], factors, a0, a1, a2, a3);
+                        tile.v[b0i * 2], tile.v[b0i * 2 + 1], f0, a0, a1, a2, a3);
                     int8_nt_paired_fast::scale_quad<BFloat>(
-                        tile.v[b1i * 2], tile.v[b1i * 2 + 1], factors, b0, b1, b2, b3);
+                        tile.v[b1i * 2], tile.v[b1i * 2 + 1], f1, b0, b1, b2, b3);
                     int8_nt_paired_fast::Output4 outA, outB;
                     int8_nt_paired_fast::permute_two_quads_to_rows(
                         high16, addr16, high32, addr32, a0, a1, a2, a3, b0, b1, b2, b3, outA, outB);
@@ -918,9 +1103,11 @@ struct GroupedInt8NtPairedStoreEpilogue
             {
                 static_for<0, Problem::BM / 16, 1>{}([&](auto block) {
                     constexpr int i = decltype(block)::value;
+                    FloatPair f0[4];
+                    make_block_factors(i, f0);
                     uint32_t p0, p1, p2, p3;
                     int8_nt_paired_fast::scale_quad<BFloat>(
-                        tile.v[i * 2], tile.v[i * 2 + 1], factors, p0, p1, p2, p3);
+                        tile.v[i * 2], tile.v[i * 2 + 1], f0, p0, p1, p2, p3);
                     const auto out = int8_nt_paired_fast::permute_quad_to_row(
                         high16, addr16, high32, addr32, p0, p1, p2, p3);
                     const uint32_t soff =
@@ -950,26 +1137,21 @@ struct GroupedInt8NtPairedStoreEpilogue
         }
         const int col = stripe + (lane >> 4) * 8;
         static_for<0, Problem::BM / 16, 1>{}([&](auto block) {
-            constexpr int i   = decltype(block)::value;
-            const int row     = mb + i * 16 + (lane & 15);
-            const float act   = scale.a ? scale.a[scale.a_stride ? row * scale.a_stride : 0] : 1.0f;
-            FloatPair factors[4];
-            static_for<0, 4, 1>{}([&](auto pair) {
-                constexpr int p = decltype(pair)::value;
-                factors[p]      = multiply(FloatPair{act, act}, FloatPair{b_left[p], b_right[p]});
-                if constexpr(BFloat)
-                {
-                    factors[p] = FloatPair{canonicalize_factor(factors[p][0]),
-                                           canonicalize_factor(factors[p][1])};
-                }
-            });
-            uint32_t p0, p1, p2, p3;
-            int8_nt_paired_fast::scale_quad<BFloat>(
-                tile.v[i * 2], tile.v[i * 2 + 1], factors, p0, p1, p2, p3);
-            const auto out = int8_nt_paired_fast::permute_quad_to_row(
-                high16, addr16, high32, addr32, p0, p1, p2, p3);
+            constexpr int i = decltype(block)::value;
+            const int row   = mb + i * 16 + (lane & 15);
             if(row < arg.M)
             {
+                const float act = scale.a ? scale.a[scale.a_stride ? row * scale.a_stride : 0] : 1.0f;
+                FloatPair factors[4];
+                static_for<0, 4, 1>{}([&](auto pair) {
+                    constexpr int p = decltype(pair)::value;
+                    factors[p]      = multiply(FloatPair{act, act}, FloatPair{b_left[p], b_right[p]});
+                });
+                uint32_t p0, p1, p2, p3;
+                int8_nt_paired_fast::scale_quad<BFloat>(
+                    tile.v[i * 2], tile.v[i * 2 + 1], factors, p0, p1, p2, p3);
+                const auto out = int8_nt_paired_fast::permute_quad_to_row(
+                    high16, addr16, high32, addr32, p0, p1, p2, p3);
                 auto* dst = static_cast<uint16_t*>(arg.e_ptr) +
                             static_cast<long long>(row) * arg.stride_E + col;
                 static_for<0, 4, 1>{}([&](auto w) {

@@ -29,6 +29,7 @@ struct Int8CachedPlanRouteDomain
     bool dense_scalar_a;
     bool dense_channel_scales;
     bool fp16_output = false;
+    bool contiguous_operands = false;
 };
 
 struct Int8CachedPlanSelection
@@ -198,7 +199,7 @@ inline unsigned select_decode_route(int m,
 
     if(m <= 2 && n % 256 == 0 && k % 128 == 0)
     {
-        if(domain.dense_channel_scales && m == 1 && n >= 2048 && n <= 4608 && k >= 4096 &&
+        if((domain.dense_channel_scales || domain.contiguous_operands) && m == 1 && n >= 2048 && n <= 4608 && k >= 4096 &&
            k <= 6144)
             return KParallelDecode;
         if(n >= 4096 && n <= 6144 && k >= 7168 && k <= 8192 &&
@@ -211,7 +212,7 @@ inline unsigned select_decode_route(int m,
         if(vector_nt_domain && n % 64 == 0 && k % 256 == 0)
         {
             const bool short_k_coop =
-                domain.dense_channel_scales &&
+                (domain.dense_channel_scales || domain.contiguous_operands) &&
                 ((k == 512 && (groups <= 16 || n <= 256 || m <= 2)) || (k == 768 && groups >= 24) ||
                  (n == 4096 && k >= 1024 && k <= 2048 && groups <= 16));
             const bool long_k_g8 = n == 4096 && (k == 6144 || k == 7168) && groups == 8;
@@ -224,7 +225,7 @@ inline unsigned select_decode_route(int m,
     // M == 16: aligned 16x32x512 cooperative tile.
     if(m == 16 && n % 32 == 0 && k % 512 == 0)
     {
-        if(domain.dense_channel_scales &&
+        if((domain.dense_channel_scales || domain.contiguous_operands) &&
            ((k >= 1024 && k <= 1536) || (k == 2048 && groups >= 24) || (k == 4096 && groups <= 16)))
             return RawAlignedM16N32K512;
         if(n == 4096 && (k == 6144 || k == 7168) && groups == 8)
@@ -245,7 +246,7 @@ inline unsigned select_small_m_route(int m,
     using namespace int8_routes;
     const bool dense_80cu =
         compute_units == int8_tuning_config::GFX936_DEFAULT_NUM_CU && domain.uniform_nonempty &&
-        domain.dense_channel_scales;
+        (domain.dense_channel_scales || domain.contiguous_operands);
 
     if(m == 32)
     {
@@ -294,7 +295,7 @@ inline unsigned select_medium_m_route(int m,
 
     const bool dense_80cu =
         compute_units == int8_tuning_config::GFX936_DEFAULT_NUM_CU && domain.uniform_nonempty &&
-        domain.dense_channel_scales;
+        (domain.dense_channel_scales || domain.contiguous_operands);
 
     if(m == 128)
     {
@@ -302,17 +303,33 @@ inline unsigned select_medium_m_route(int m,
             return LegacyRaw;
         if(dense_80cu && domain.dense_scalar_a && n == 4096 && k == 4096 && groups == 8)
             return PairedM128N256;
+        if(dense_80cu && !domain.dense_scalar_a && n >= 4096 && k >= 4096 &&
+           groups >= 8 && groups <= 12)
+            return PairedM128N256;
+        if(dense_80cu && !domain.dense_scalar_a && n == 3072 && k >= 4096 && groups <= 4)
+            return PairedM128N256;
         return NativeM128N128;
     }
 
-    // M == 256
+    // M == 256. Prefer an original-orientation tile for short K when the
+    // activation is not declared scalar. Transposed output uses scalar stores
+    // with per-row scales.
     if(vector_nt_domain)
     {
+        if(dense_80cu && !domain.dense_scalar_a)
+        {
+            if(n == 2048 && (k == 512 || k == 768))
+                return NativeM128N256;
+            if(n <= 1536 && k == 2048 && !(n == 1536 && groups == 8))
+                return NativeM128N256;
+            if(n == 3072 && k >= 3072 && groups >= 24)
+                return PairedM256N384;
+        }
         if(n == 256 && k == 512)
             return NativeM64N256;
         if(dense_80cu && n == 3072 && k == 1536 && groups >= 8 && groups <= 64)
             return PairedM256N384MaskedM4;
-        if(dense_80cu && domain.dense_scalar_a)
+        if(dense_80cu && (domain.dense_scalar_a || domain.contiguous_operands))
         {
             if(n == 3072 && k == 4096 && (groups == 8 || groups == 16 || groups == 48))
                 return PairedM256N384;
@@ -329,6 +346,10 @@ inline unsigned select_medium_m_route(int m,
        !(n == 4096 && k >= 6144 && groups == 8))
         return PairedM128N256;
 
+    if(vector_nt_domain && dense_80cu && !domain.dense_scalar_a &&
+       n >= 1536 && k >= 1024 && !(n == 1536 && k == 2048 && groups == 8) &&
+       !(n == 3072 && k == 4096) && !(n == 4096 && k >= 6144 && groups == 8))
+        return PairedM128N256;
     if(!domain.raw_transposed)
         return LegacyRaw;
     return power_of_two_k ? LinearTransposedRaw : LinearTransposedRecord1024;
@@ -349,7 +370,7 @@ inline unsigned select_prefill_route(int m,
 
     const bool dense_80cu =
         compute_units == int8_tuning_config::GFX936_DEFAULT_NUM_CU && domain.uniform_nonempty &&
-        domain.dense_channel_scales;
+        (domain.dense_channel_scales || domain.contiguous_operands);
 
     unsigned route = LegacyRaw;
 
@@ -365,8 +386,10 @@ inline unsigned select_prefill_route(int m,
         else if(dense_80cu && domain.dense_scalar_a && groups == 4 && n == 1536 && k == 2048 &&
                 m >= 14336 && m <= 16384 && m % 2048 == 0)
             return m == 16384 ? PairedM256N384MaskedM4Lds : PairedM256N384MaskedM4;
-        else if(dense_80cu && domain.dense_scalar_a && m == 4096 && n == 1024 && k == 2048 &&
-                groups == 8)
+        else if(dense_80cu && n == 1024 && k == 2048 &&
+                ((domain.dense_scalar_a && m == 4096 && groups == 8) ||
+                 (!domain.dense_scalar_a && m >= 4096 && m <= 8192 &&
+                  groups >= 8 && groups <= 16)))
             return PairedM256N384MaskedM4;
         else if(dense_80cu && domain.dense_scalar_a && m == 8192 && n == 1536 && k == 2048 &&
                 groups == 4)
@@ -391,6 +414,24 @@ inline unsigned select_prefill_route(int m,
         else if(!vector_nt_domain)
         {
             return LegacyRaw;
+        }
+        else if(domain.raw_transposed && !domain.dense_scalar_a && dense_80cu &&
+                !domain.fp16_output && m >= 2048 && m % 32 == 0 && n % 256 == 0 &&
+                ((n == 1536 && k == 2048 && m >= 8192) ||
+                 (n == 3072 && (k == 1536 || k == 3072 || k == 4096) && m >= 8192) ||
+                 (n == 4096 && (k == 1536 || k == 7168) && m >= 16384) ||
+                 (n == 7168 && k == 2048 && m >= 16384 && groups == 8) ||
+                 (n == 6144 && k == 2048 && m >= 4096 && groups >= 8 && groups <= 16) ||
+                 (n == 5120 && k == 2304 && m >= 2048 && groups >= 12) ||
+                 (n == 2048 && k == 4096 && m == 4096 && groups == 16)))
+        {
+            if(m == 8192 && n == 3072 && k == 4096 && groups == 4)
+                return PairedM256N384MaskedM16;
+            // Alternate the order of effective M tiles for the long-K,
+            // 256-row-tail family. Keep the same tile and K-loop.
+            if(n == 4096 && k == 7168 && m % 384 == 256)
+                return TransM384N256Snake;
+            return TransM384N256;
         }
         else if(m >= 2048 && m % 256 == 0 && n >= 3072 && n % 384 == 0 && k >= 4096 &&
                 dense_80cu &&
@@ -429,7 +470,8 @@ inline unsigned select_prefill_route(int m,
     }
 
     return int8_cached_maybe_upgrade_paired_store(
-        route, m, n, k, groups, compute_units, domain.dense_scalar_a);
+        route, m, n, k, groups, compute_units,
+        domain.dense_scalar_a || domain.contiguous_operands);
 }
 
 } // namespace int8_selector_detail

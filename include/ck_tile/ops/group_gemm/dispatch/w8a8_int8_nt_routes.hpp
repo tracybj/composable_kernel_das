@@ -70,6 +70,8 @@ enum class RouteCode : unsigned
     PACKED_M256_N384_MASKED_M16      = 33,
     PAIRED_M256_N384_MASKED_M16      = 34,
     PAIRED_M256_N384_MASKED_M4_LDS   = 35,
+    TRANS_M384_N256                  = 36,
+    TRANS_M384_N256_SNAKE            = 37,
 };
 
 // Route 0 resolves its launch kind through the legacy instance table.

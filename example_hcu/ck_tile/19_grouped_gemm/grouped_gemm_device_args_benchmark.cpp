@@ -1343,24 +1343,35 @@ void print_timing(const char* backend,
 }
 
 // Row-constant inputs give an independent exact integer dot for every element.
-__host__ __device__ int8_t scaled_int8_a(std::size_t row) { return int8_t(row % 7 + 1); }
-__host__ __device__ int8_t scaled_int8_b(std::size_t col) { return int8_t(int(col % 9) - 4); }
-__host__ __device__ float scaled_int8_sa(int group) { return 0.031f + (group % 7) * 0.003f; }
+// K has to be a multiple of 16 for this API. Repeat a four-element pattern so
+// the checker has an exact, signed dot product without launching another GEMM.
+__host__ __device__ int8_t scaled_int8_a(std::size_t row, int k)
+{
+    return int8_t(int(row % 7) - 3 + k % 4);
+}
+__host__ __device__ int8_t scaled_int8_b(std::size_t col, int k)
+{
+    return int8_t(int(col % 9) - 4 + ((k % 4) ^ 1));
+}
+__host__ __device__ float scaled_int8_sa(std::size_t row)
+{
+    return 0.009f + (row % 13) * 0.0037f + (row / 13 % 7) * 0.0003f;
+}
 __host__ __device__ float scaled_int8_sb(std::size_t col) { return 0.013f + (col % 7) * 0.002f; }
 
 __global__ void initialize_scaled_int8(int8_t* a, int8_t* b, float* sa, float* sb,
-                                       std::size_t a_rows, std::size_t b_rows, int k, int groups)
+                                       std::size_t a_rows, std::size_t b_rows, int k)
 {
     const auto start = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto step  = std::size_t(gridDim.x) * blockDim.x;
     for(auto i = start; i < a_rows * k; i += step)
-        a[i] = scaled_int8_a(i / k);
+        a[i] = scaled_int8_a(i / k, i % k);
     for(auto i = start; i < b_rows * k; i += step)
-        b[i] = scaled_int8_b(i / k);
+        b[i] = scaled_int8_b(i / k, i % k);
     for(auto i = start; i < b_rows; i += step)
         sb[i] = scaled_int8_sb(i);
-    for(auto i = start; i < std::size_t(groups); i += step)
-        sa[i] = scaled_int8_sa(static_cast<int>(i));
+    for(auto i = start; i < a_rows; i += step)
+        sa[i] = scaled_int8_sa(i);
 }
 
 template <typename T>
@@ -1392,7 +1403,7 @@ __global__ void build_scaled_int8_args(ck_tile::GemmTransKernelArg* args,
     arg.stride_Bs[0]                                      = k;
     arg.stride_E                                          = n;
     arg.k_batch                                           = 1;
-    scales[group]                                         = {sa + group, sb + std::size_t(group) * n, 0, 1};
+    scales[group] = {sa + std::size_t(group) * m, sb + std::size_t(group) * n, 1, 1};
 }
 
 template <typename T>
@@ -1417,8 +1428,11 @@ __global__ void check_scaled_int8(const T* output,
         {
             const auto row = group * m + (local - 16) / n;
             const auto col = group * n + (local - 16) % n;
-            const auto dot = int(scaled_int8_a(row)) * int(scaled_int8_b(col)) * k;
-            expected       = ck_tile::type_convert<T>(float(dot) * (sa[group] * sb[col]));
+            int period_dot = 0;
+            for(int q = 0; q < 4; ++q)
+                period_dot += int(scaled_int8_a(row, q)) * int(scaled_int8_b(col, q));
+            const int dot = period_dot * (k / 4);
+            expected      = ck_tile::type_convert<T>(float(dot) * (sa[row] * sb[col]));
         }
         const auto actual_bits   = ck_tile::bit_cast<uint16_t>(output[i]);
         const auto expected_bits = ck_tile::bit_cast<uint16_t>(expected);
@@ -1471,8 +1485,9 @@ int run_scaled_int8(const Options& options)
     problem.group_count   = g;
     problem.k_batch       = 1;
     problem.problem_flags = p_flags;
-    problem.quant_flags   = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_DENSE_CHANNEL_SCALE_V2 |
-                          CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
+    // Per-token A scales use the row/column contract. The dense-channel flag
+    // would instead promise a scalar activation scale to the selector.
+    problem.quant_flags   = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
     problem.m            = {m_kind, 0, m_extent};
     problem.n            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, n};
     problem.k            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, k};
@@ -1505,7 +1520,7 @@ int run_scaled_int8(const Options& options)
     const auto a_rows = std::size_t(g) * m, b_rows = std::size_t(g) * n;
     const auto c_stride = std::size_t(m) * n + 32;
     ck_tile::DeviceMem a(a_rows * k), b(b_rows * k), c(c_stride * g * sizeof(T));
-    ck_tile::DeviceMem sa(std::size_t(g) * sizeof(float)), sb(b_rows * sizeof(float));
+    ck_tile::DeviceMem sa(a_rows * sizeof(float)), sb(b_rows * sizeof(float));
     ck_tile::DeviceMem device_args(std::size_t(g) * sizeof(ck_tile::GemmTransKernelArg));
     ck_tile::DeviceMem device_scales(std::size_t(g) * sizeof(ck_tile_hcu_grouped_gemm_int8_scale_v2));
     ck_tile::DeviceMem device_lengths(std::size_t(g) * sizeof(std::int64_t));
@@ -1534,7 +1549,7 @@ int run_scaled_int8(const Options& options)
     hip_check(hipMemcpyAsync(gpu_len, lengths.data(), lengths.size() * sizeof(std::int64_t),
                              hipMemcpyHostToDevice, stream),
               "copy group lengths");
-    initialize_scaled_int8<<<1024, 256, 0, stream>>>(ap, bp, sap, sbp, a_rows, b_rows, k, g);
+    initialize_scaled_int8<<<1024, 256, 0, stream>>>(ap, bp, sap, sbp, a_rows, b_rows, k);
     hip_check(hipGetLastError(), "initialize scaled INT8 inputs");
 
     auto build_args = [&] {
@@ -1569,7 +1584,8 @@ int run_scaled_int8(const Options& options)
 
     std::cout << "SELECT instance_id=" << selection.instance_id
               << " instance_name=" << selection.instance_name
-              << " contract_flags=" << candidate.contract_flags << '\n';
+              << " contract_flags=" << candidate.contract_flags
+              << " scale_a=per_token scale_b=per_channel scale_dtype=fp32\n";
 
     const auto launch = [&] {
         if(options.include_args_build)

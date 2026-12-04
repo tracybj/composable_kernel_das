@@ -266,4 +266,48 @@ struct GroupedInt8NtWaspRawMaskedPrefetchProblem : GroupedInt8NtWaspRawMaskedWid
     static_assert(Pipeline::BlockSize == Base::Threads && Pipeline::kWaspLdsBytes == 65536);
 };
 
+template <int MGroup_, bool OverlapA1_ = false, bool Snake_ = false>
+struct GroupedInt8NtWaspTransWideProblem
+    : GroupedInt8NtWaspCoreProblem<256,
+                                   true,
+                                   12,
+                                   MGroup_,
+                                   2,
+                                   true,
+                                   true,
+                                   0,
+                                   false,
+                                   int8_nt_b_address::ByteOffset,
+                                   12,
+                                   true>
+{
+    static constexpr bool TransposedSnake = Snake_;
+    using Base = GroupedInt8NtWaspCoreProblem<256,
+                                               true,
+                                               12,
+                                               MGroup_,
+                                               2,
+                                               true,
+                                               true,
+                                               0,
+                                               false,
+                                               int8_nt_b_address::ByteOffset,
+                                               12,
+                                               true>;
+    using Pipeline = GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
+                                               GemmPipelineAgBgCrCompV4DefaultPolicy,
+                                               12,
+                                               2,
+                                               true,
+                                               true,
+                                               0,
+                                               false,
+                                               int8_nt_b_address::ByteOffset,
+                                               true,
+                                               false,
+                                               true,
+                                               OverlapA1_>;
+    static_assert(Pipeline::BlockSize == Base::Threads && Pipeline::kWaspLdsBytes == 65536);
+};
+
 } // namespace ck_tile
