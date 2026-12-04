@@ -2098,7 +2098,6 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
         data_type_mask = id == ck_tile::GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate
                              ? DTypeBf16
                              : DTypeFp16;
-        architecture_mask = ArchGfx936;
         layout_mask       = LayoutTn;
         contract_flags =
             CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_FP32_TRANSPOSED_ACCUMULATE_V1;
