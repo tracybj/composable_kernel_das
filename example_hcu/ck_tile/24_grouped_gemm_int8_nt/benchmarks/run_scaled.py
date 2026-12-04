@@ -6,8 +6,11 @@ import argparse, csv, json, os, sys, time, datetime, hashlib, statistics, math, 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 E = Path(__file__).resolve().parents[1]
 B = Path(os.environ['CK_INT8_CACHED_BUILD'])
-sys.path.insert(0, str(E / 'cached_weights/tests'))
+sys.path.insert(0, str(E / 'tests'))
 import validate_all_1178 as original
+
+OUTPUTS = ('BF16', 'FP16')
+PATH_FIELDS = ('pipeline', 'route', 'legacy_instance', 'legacy_fallback_instance')
 
 FIELDS = [
     'ID',
@@ -27,9 +30,7 @@ FIELDS = [
     'FP16_ms',
     'FP16_TOPS',
     'FP16_status',
-    'pipeline',
-    'route',
-    'legacy_instance',
+    *(f'{kind}_{field}' for kind in OUTPUTS for field in PATH_FIELDS),
     'prepare_submit_host_ms',
     'prepare_ready_host_ms',
     'prepare_event_interval_ms',
@@ -71,7 +72,7 @@ def export(out, cases, records, sha):
             row.update(byid.get(case['ID'], {}))
             w.writerow(row)
     tmp.replace(out / 'results.csv')
-    for kind in ['BF16', 'FP16']:
+    for kind in OUTPUTS:
         fields = [
             'ID',
             'phase',
@@ -87,9 +88,7 @@ def export(out, cases, records, sha):
             'CK_ms',
             'CK_TOPS',
             'numeric_status',
-            'pipeline',
-            'route',
-            'legacy_instance',
+            *PATH_FIELDS,
             'warmup',
             'repeat',
             'samples',
@@ -113,6 +112,7 @@ def export(out, cases, records, sha):
                     CK_ms=rec.get(kind + '_ms', ''),
                     CK_TOPS=rec.get(kind + '_TOPS', ''),
                     numeric_status=rec.get(kind + '_status', 'PENDING'),
+                    **{field: rec.get(f'{kind}_{field}', '') for field in PATH_FIELDS},
                     library_sha256=sha,
                     BLAS_target_ms=case['target_ms'],
                     BLAS_target_TOPS=case['target_TOPS'],
@@ -127,6 +127,7 @@ def main():
     ap.add_argument('--output', type=Path, required=True)
     ap.add_argument('--resume', action='store_true')
     ap.add_argument('--limit', type=int)
+    ap.add_argument('--ids', type=str, help='Comma-separated list of IDs to run')
     args = ap.parse_args()
     source = list(
         csv.DictReader((E / 'benchmarks/data/targets_max_all_1191.csv').open())
@@ -161,13 +162,16 @@ def main():
             case['target_TOPS'],
             rel_tol=1e-10,
         )
-    if args.limit:
+    if args.ids:
+        wanted_ids = set(int(x.strip()) for x in args.ids.split(','))
+        cases = [c for c in cases if c['ID'] in wanted_ids]
+    elif args.limit:
         cases = cases[: args.limit]
     frozen = original.snapshot()
     assert not json.loads((B / 'exported_api_symbols.json').read_text())[
         'experimental_tuning'
     ]
-    version = os.environ.get('CK_INT8_TEST_VERSION', 'v136')
+    version = os.environ.get('CK_INT8_TEST_VERSION', 'v171')
     assert version.startswith('v') and version[1:].isdigit(), 'Invalid gate version'
     validation = json.loads(
         (E / f'results/max_all_{version}_gates/scaled_validation.json').read_text()
@@ -185,13 +189,17 @@ def main():
             check['status'] == 'PASS'
             and check['library_sha256'] == frozen['api_library']
         )
+    target_dev = os.environ.get('HIP_VISIBLE_DEVICES', '0')
     assert all(
-        os.environ.get(x) == '7'
+        os.environ.get(x) == target_dev
         for x in ['HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'DTK_VISIBLE_DEVICES']
     )
     import torch
     from bindings import C, Weight, init, lib, ok, weight_info, plan_info
-    from test_scaled_api import Group2
+    from bindings import Group2
+
+    lib.cached_i8_bench_pipeline.argtypes = [C.c_uint, C.c_uint]
+    lib.cached_i8_bench_pipeline.restype = C.c_char_p
 
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -202,7 +210,9 @@ def main():
     lib.hipDeviceGetPCIBusId.restype = C.c_int
     bus = C.create_string_buffer(64)
     assert lib.hipDeviceGetPCIBusId(bus, 64, 0) == 0
-    pci = Path('/sys/class/drm/renderD135/device').resolve().name.lower()
+    target_gpu_idx = int(target_dev)
+    render_dev = f'/sys/class/drm/renderD{128 + target_gpu_idx}/device'
+    pci = Path(render_dev).resolve().name.lower()
     assert bus.value.decode().lower() == pci
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -230,6 +240,7 @@ def main():
             assert rec['library_sha256'] == frozen['api_library']
             assert rec['BF16_status'] == rec['FP16_status'] == 'PASS'
             for kind in ['BF16', 'FP16']:
+                assert all(f'{kind}_{field}' in rec for field in PATH_FIELDS)
                 assert rec[kind + '_ms'] == statistics.median(rec[kind + '_samples_ms'])
         original.atomic(
             out / ('resume_' + str(time.time_ns()) + '.json'),
@@ -241,7 +252,7 @@ def main():
             source_revision=subprocess.check_output(
                 ['git', '-C', str(E.parents[2]), 'rev-parse', 'HEAD'], text=True
             ).strip(),
-            gpu=7,
+            gpu=target_gpu_idx,
             pci=pci,
             device=str(prop),
             total_shapes=len(cases),
@@ -275,14 +286,13 @@ def main():
             for case in cases[len(records) :]:
                 idx, g, m, n, k = [case[x] for x in ['ID', 'G', 'M', 'N', 'K']]
                 active(case, 'allocate')
-                packed = n % 256 == 0 and k % 128 == 0 and 512 <= k < 16384
                 span = m * n
                 capacity = (span + 7) // 8 * 8
                 estimate = (
                     g
                     * (
                         m * k
-                        + n * k * (1 + int(packed))
+                        + n * k
                         + 4 * (capacity + 32)
                         + 4 * (n + 1)
                     )
@@ -355,6 +365,7 @@ def main():
                     end.synchronize()
                     ready = (time.perf_counter() - start) * 1000
                     wi = weight_info(handle)
+                    assert wi.format == 0 and not wi.packed_device_data and wi.packed_bytes == 0
                     rec = dict(
                         **case,
                         dtype='INT8xINT8',
@@ -397,18 +408,19 @@ def main():
                         plans[kind] = plan
                         pi = plan_info(plan)
                         assert (pi.group_count, pi.max_m, pi.n, pi.k) == (g, m, n, k)
-                        rec.update(
-                            route=pi.route,
-                            legacy_instance=pi.legacy_instance,
-                            pipeline=(
-                                'cooperative' if pi.route in [0, 24, 25] else 'WASP'
-                            ),
-                        )
+                        pipeline = lib.cached_i8_bench_pipeline(pi.route, pi.legacy_instance)
+                        assert pipeline, (idx, kind, pi.route, pi.legacy_instance)
+                        rec.update({
+                            f'{kind}_route': pi.route,
+                            f'{kind}_pipeline': pipeline.decode('ascii'),
+                            f'{kind}_legacy_instance': pi.legacy_instance if pi.route == 0 else '',
+                            f'{kind}_legacy_fallback_instance': pi.legacy_instance if pi.route else '',
+                        })
                         benches[kind] = lib.cached_i8_bench_create(plan)
                         assert benches[kind], lib.cached_i8_bench_error().decode()
                     torch.cuda.synchronize()
                     for kind in (['BF16', 'FP16'] if idx % 2 else ['FP16', 'BF16']):
-                        active(case, 'timing', output_type=kind, route=rec['route'])
+                        active(case, 'timing', output_type=kind, route=rec[f'{kind}_route'])
                         ts = [
                             float(lib.cached_i8_bench_run(benches[kind], 10, 50, None))
                             for _ in range(3)
@@ -512,7 +524,8 @@ def main():
                                     'FP16_TOPS',
                                     'BF16_status',
                                     'FP16_status',
-                                    'route',
+                                    'BF16_route',
+                                    'FP16_route',
                                 ]
                             }
                         ),

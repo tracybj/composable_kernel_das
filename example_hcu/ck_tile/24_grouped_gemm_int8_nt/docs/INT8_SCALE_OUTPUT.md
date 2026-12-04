@@ -1,6 +1,6 @@
 # INT8 NT fused scale and output conversion
 
-The integer GEMM pipelines remain Cooperative and WASP. The scaled kernel
+The integer GEMM pipelines are Cooperative, WASP and CTA K-parallel. The scaled kernel
 wrappers reuse their INT32 accumulators and fuse scaling/conversion into the
 epilogue. No global INT32 intermediate or separate conversion kernel is used.
 The existing FP16/BF16-input providers are unchanged.
@@ -23,14 +23,12 @@ nonzero beta, activation functions or output requantization in this interface.
 
 | Setting | Output | Entry |
 |---|---|---|
-| Original no-scale interface | INT32 | Original `plan_create_v1` |
-| v2, no scale, output_type=0 | INT32 | `plan_create_v2` |
 | v2, output_type=1 | BF16 | FP32 scale in GEMM epilogue |
 | v2, output_type=2 | FP16 | FP32 scale in GEMM epilogue |
 
-All groups in one plan must use the same output type. INT32 rejects non-NULL
-scales and non-scalar scale modes. Explicit BF16/FP16 identity conversion is
-allowed with NULL scales. FP16 overflow produces infinity;it is not clamped.
+All groups in one plan must use the same BF16 or FP16 output type. NULL
+scales provide identity conversion. The legacy plan creation symbol and v2
+output_type=0 return unsupported. FP16 overflow produces infinity;it is not clamped.
 Conversion uses round-to-nearest, ties-to-even. BF16 NaNs are quieted and retain
 a NaN classification;payload equality is not required by numerical gates.
 
@@ -39,11 +37,24 @@ size, and zero reserved fields. Strides count elements of the corresponding
 tensor. Existing alignment/stride domains apply (16-byte A/D base alignment,
 A row stride a multiple of 16,output row stride a multiple of 4).
 
-Weights retain the existing create/destroy and INT8-only packing contract.
+Weights retain the existing create/destroy API and borrow original row-major [N,K] storage.
 Plans retain the existing run/query/destroy entry points. Scale tensors are
 borrowed and are neither packed nor cached by value. They must remain valid until all runs
 complete. Update their contents only with correct compute-stream ordering.
-Plan creation uploads descriptors. Run allocates no device memory.
+Weight creation records a readiness event on the caller stream.
+Plan creation owns and uploads its descriptor and scale-pointer arrays once.
+Caller-owned A, B, output and scale storage stays live until work completes,
+and the prepared weights handle outlives its plans. Reuse a plan for the same
+addresses and metadata. No additional caller workspace is required. Run uses
+the supplied stream and performs no device allocation, GPU descriptor readback
+or synchronization. The first submission on a stream waits on the preparation
+event. Preparation and plan destruction have their own lifetime rules.
+
+The [cached extension header](../../../../include/ck_tile/ops/gemm/grouped_gemm_int8_nt_cached.h)
+is separate from the device-args v1 ABI. The latter still accepts caller-owned
+`GemmTransKernelArg` arrays and the expected instance ID. Scale pointers and
+the prepared-weight handle are expressed in the cached extension. Use
+`weights_create_v1 → plan_create_v2 → plan_query_v1 → run_v1` for scaled INT8.
 
 Example initialization:
 
@@ -124,7 +135,7 @@ Use the existing DTK toolchain and physical GPU7:
 Follow the [build and validation steps](../README.md#build-and-reproduce).
 
 
-To enable native BLAS cross-checks, compile [blas_scale_reference.cpp](../cached_weights/tests/blas_scale_reference.cpp)
+To enable native BLAS cross-checks, compile [blas_scale_reference.cpp](../tests/blas_scale_reference.cpp)
 as a shared test bridge against the explicit installed BLASLt library, then
 pass `--blas-reference /path/to/blas_scale_reference.so`. Set
 `CK_INT8_BLAS_LIBRARY` to the expected library path to enforce its identity.
@@ -132,5 +143,5 @@ The bridge is a test oracle only and never participates in CK dispatch.
 
 The boundary gate covers the historical route and legacy-instance fixtures,
 the 13 added low-N shapes, and padded, ragged, and empty groups. It also checks
-NaN, infinity, rounding ties, and the original INT32 output. The
+NaN, infinity and rounding ties. The
 [release report](CURRENT_INT8_NT_STATUS_AND_FLOW.md) covers the full run.

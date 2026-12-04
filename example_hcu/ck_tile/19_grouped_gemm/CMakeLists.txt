@@ -273,6 +273,7 @@ endif()
 add_library(ck_tile_hcu_grouped_gemm STATIC EXCLUDE_FROM_ALL
     grouped_gemm.cpp
     grouped_gemm_device_args.cpp
+    grouped_gemm_w8a8_int8_nt_device_args.cpp
     instances/grouped_gemm_fp16.cpp
     instances/grouped_gemm_bf16.cpp
     instances/grouped_gemm_gfx936_fp16.cpp
@@ -438,6 +439,37 @@ if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
 endif()
 
+# W8A8 INT8 NT quantized device-args v2 provider (channelwise row/col FP32 scales -> BF16/FP16).
+if(GPU_TARGETS MATCHES "gfx936")
+    set(HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_MANIFEST
+        ${CMAKE_CURRENT_LIST_DIR}/grouped_gemm_w8a8_int8_nt_device_args_provider_sources.txt)
+    file(STRINGS ${HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_MANIFEST}
+        HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_SOURCES REGEX "^[^#].+")
+    set_source_files_properties(${HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_SOURCES}
+        PROPERTIES LANGUAGE CXX)
+    add_library(ck_tile_hcu_grouped_gemm_w8a8_int8_nt STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_SOURCES})
+    target_include_directories(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
+        PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
+        PRIVATE CK_ENABLE_INT8 CK_EXPERIMENTAL_BIT_INT_EXTENSION)
+    target_compile_options(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
+        PRIVATE
+            -Wno-global-constructors
+            -Wno-switch-enum
+            -Wno-undefined-reinterpret-cast
+            -Wno-sign-compare
+            -Wno-unused-parameter
+            "SHELL: -mllvm -support-768-vgprs=true")
+    ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_w8a8_int8_nt)
+    set_target_properties(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(ck_tile_hcu_grouped_gemm
+        PUBLIC ck_tile_hcu_grouped_gemm_w8a8_int8_nt)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT=1)
+endif()
+
 # Minimal consumer-independent library used by the public C ABI matrix. It
 # deliberately excludes all default-off Phase316/317 candidate TUs so generic
 # NT/NN/TN fallback coverage cannot accidentally resolve an experiment symbol.
@@ -551,6 +583,13 @@ add_test(NAME tile_example_grouped_gemm_selector_test
     COMMAND $<TARGET_FILE:tile_example_grouped_gemm_selector_test>)
 set_tests_properties(tile_example_grouped_gemm_selector_test
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;selector")
+
+add_executable(tile_example_grouped_gemm_w8a8_int8_nt_selector_test EXCLUDE_FROM_ALL
+    grouped_gemm_w8a8_int8_nt_selector_test.cpp)
+add_test(NAME tile_example_grouped_gemm_w8a8_int8_nt_selector_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_w8a8_int8_nt_selector_test>)
+set_tests_properties(tile_example_grouped_gemm_w8a8_int8_nt_selector_test
+    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;w8a8_int8_nt;selector")
 
 # Host-only quant contract/selector test. It covers the reported gfx938
 # group-count-sensitive cases without linking or launching a device provider.
@@ -668,6 +707,34 @@ add_test(NAME tile_example_grouped_gemm_device_args_benchmark_ragged_k_smoke
             --time=0 --correctness-repeats=1)
 set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_ragged_k_smoke
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;ragged;example;smoke")
+
+if(GPU_TARGETS MATCHES "gfx936")
+    add_test(NAME tile_example_grouped_gemm_device_args_benchmark_w8a8_int8_nt_bf16_smoke
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_device_args_benchmark>
+                --m=128 --n=256 --k=512 --groups=2
+                --dtype=int8_bf16 --layout=NT --backend=ck
+                --time=0 --correctness-repeats=1)
+    set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_w8a8_int8_nt_bf16_smoke
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;w8a8_int8_nt;smoke")
+
+    add_test(NAME tile_example_grouped_gemm_device_args_benchmark_w8a8_int8_nt_fp16_smoke
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_device_args_benchmark>
+                --m=128 --n=256 --k=512 --groups=2
+                --dtype=int8_fp16 --layout=NT --backend=ck
+                --time=0 --correctness-repeats=1)
+    set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_w8a8_int8_nt_fp16_smoke
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;w8a8_int8_nt;smoke")
+
+    add_test(NAME tile_example_grouped_gemm_device_args_benchmark_w8a8_int8_nt_ragged_smoke
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_device_args_benchmark>
+                --m=256 --n=260 --k=528
+                --group-lengths=33,0,257 --variable-capacity=512
+                --allow-empty-groups=1
+                --dtype=int8_bf16 --layout=NT --backend=ck
+                --time=0 --correctness-repeats=1)
+    set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_w8a8_int8_nt_ragged_smoke
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;w8a8_int8_nt;ragged;smoke")
+endif()
 
 set(GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS
     -group_count=2

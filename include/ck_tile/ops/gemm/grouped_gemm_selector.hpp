@@ -23,7 +23,6 @@ enum class GroupedGemmDataType
     unsupported,
     fp16,
     bf16,
-    int8_int32,
 };
 
 enum class GroupedGemmLayout
@@ -145,39 +144,6 @@ enum class GroupedGemmInstanceId
     // instances).
     v7_bf16_nn                                     = 5000,
     v8_bf16_tn                                     = 5001,
-    int8_nt_direct_m16 = 6004,
-    int8_nt_m32 = 6005,
-    int8_nt_m64 = 6006,
-    int8_nt_m128 = 6007,
-    int8_nt_m128_n256 = 6008,
-    int8_nt_m128_aligned = 6035,
-    int8_nt_m256_n256_aligned = 6041,
-    int8_nt_m128_n256_aligned = 6042,
-    int8_nt_m256_n256_padded = 6043,
-    int8_nt_m128_padded = 6044,
-    int8_nt_m256_n256_ngroup = 6048,
-    int8_nt_m128_mgroup8 = 6049,
-    int8_nt_m128_padded_mgroup8 = 6050,
-    int8_nt_m16_n256_aligned = 6061,
-    int8_nt_small_m_n64_k128 = 6401,
-    int8_nt_small_m_n64_k256 = 6403,
-    int8_nt_small_m_n128_k256 = 6404,
-    int8_nt_small_g_n32_k512 = 6505,
-    int8_nt_m32_n64_k128 = 7501,
-    int8_nt_m32_n64_k256 = 7502,
-    int8_nt_m32_n128_k256 = 7504,
-    int8_nt_m64_n128_k128 = 7603,
-    int8_nt_m64_n128_k256 = 7604,
-    int8_nt_small_m_n32_k512_direct = 8734,
-    int8_nt_wasp_a4_transposed = 19001,
-    int8_nt_wasp_a8_transposed = 19002,
-    int8_nt_wasp_a4 = 19003,
-    int8_nt_wasp_record1024_a4 = 19004,
-    int8_nt_wasp_record1024_a4_transposed = 19005,
-
-
-
-
 };
 
 enum class GroupedGemmCandidateFamily
@@ -187,7 +153,6 @@ enum class GroupedGemmCandidateFamily
     gfx938_mls,
     v4,
     v7,
-    int8_nt,
 };
 
 struct GroupedGemmCandidateIdentity
@@ -197,7 +162,7 @@ struct GroupedGemmCandidateIdentity
     GroupedGemmCandidateFamily family;
 };
 
-inline constexpr std::array<GroupedGemmCandidateIdentity, 49>
+inline constexpr std::array<GroupedGemmCandidateIdentity, 20>
     grouped_gemm_candidate_registry{{
         {GroupedGemmInstanceId::bw_family_selected,
          "bw_family.selected",
@@ -264,35 +229,33 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 49>
         {GroupedGemmInstanceId::v8_bf16_tn,
          "v8.tn_ab.uniform_d2l.256x256x16",
          GroupedGemmCandidateFamily::v7},
-        {GroupedGemmInstanceId::int8_nt_direct_m16, "int8_nt_direct_m16", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m32, "int8_nt_m32", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m64, "int8_nt_m64", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m128, "int8_nt_m128", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m128_n256, "int8_nt_m128_n256", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m128_aligned, "int8_nt_m128_aligned", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m256_n256_aligned, "int8_nt_m256_n256_aligned", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m128_n256_aligned, "int8_nt_m128_n256_aligned", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m256_n256_padded, "int8_nt_m256_n256_padded", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m128_padded, "int8_nt_m128_padded", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m256_n256_ngroup, "int8_nt_m256_n256_ngroup", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m128_mgroup8, "int8_nt_m128_mgroup8", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m128_padded_mgroup8, "int8_nt_m128_padded_mgroup8", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m16_n256_aligned, "int8_nt_m16_n256_aligned", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_small_m_n64_k128, "int8_nt_small_m_n64_k128", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_small_m_n64_k256, "int8_nt_small_m_n64_k256", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_small_m_n128_k256, "int8_nt_small_m_n128_k256", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_small_g_n32_k512, "int8_nt_small_g_n32_k512", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m32_n64_k128, "int8_nt_m32_n64_k128", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m32_n64_k256, "int8_nt_m32_n64_k256", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m32_n128_k256, "int8_nt_m32_n128_k256", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m64_n128_k128, "int8_nt_m64_n128_k128", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_m64_n128_k256, "int8_nt_m64_n128_k256", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_small_m_n32_k512_direct, "int8_nt_small_m_n32_k512_direct", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_wasp_a4_transposed, "int8_nt_wasp_a4_transposed", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_wasp_a8_transposed, "int8_nt_wasp_a8_transposed", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_wasp_a4, "int8_nt_wasp_a4", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_wasp_record1024_a4, "int8_nt_wasp_record1024_a4", GroupedGemmCandidateFamily::int8_nt},
-        {GroupedGemmInstanceId::int8_nt_wasp_record1024_a4_transposed, "int8_nt_wasp_record1024_a4_transposed", GroupedGemmCandidateFamily::int8_nt},
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -330,7 +293,6 @@ enum class GroupedGemmSelectionReason
     v8_bf16_tn,
     v4_n_aligned,
     v4_fallback,
-    int8_nt = 20,
 };
 
 struct GroupedGemmSelection
@@ -346,8 +308,7 @@ constexpr bool is_valid_grouped_gemm_problem(const GroupedGemmProblem& problem)
     if((problem.arch != GroupedGemmArch::gfx936 && problem.arch != GroupedGemmArch::gfx938 &&
         problem.arch != GroupedGemmArch::gfx946) ||
        (problem.data_type != GroupedGemmDataType::fp16 &&
-        problem.data_type != GroupedGemmDataType::bf16 &&
-        problem.data_type != GroupedGemmDataType::int8_int32) ||
+        problem.data_type != GroupedGemmDataType::bf16) ||
        (problem.layout != GroupedGemmLayout::nt && problem.layout != GroupedGemmLayout::nn &&
         problem.layout != GroupedGemmLayout::tn) ||
        problem.group_count <= 0 || problem.m.extent <= 0 || problem.n.extent <= 0 ||
@@ -383,90 +344,6 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
     if(!is_valid_grouped_gemm_problem(problem))
     {
         return {};
-    }
-
-    // This bounded INT8 ABI explicitly means INT32 output without scale.
-    // M may be a device-length capacity. Never read device lengths in select.
-    if(problem.data_type == GroupedGemmDataType::int8_int32)
-    {
-        if(problem.arch != GroupedGemmArch::gfx936 || problem.layout != GroupedGemmLayout::nt ||
-           problem.group_count > 65535 || problem.k.kind != GroupedGemmDimensionKind::common ||
-           problem.k.extent < 256 || problem.k.extent > 131056 || problem.k.extent % 16 != 0 || problem.n.extent % 4 != 0 ||
-           problem.m.extent > 1048560 || problem.n.extent > 1048576)
-            return {};
-        const auto m = grouped_gemm_selector_m_extent(problem);
-        auto id = m <= 16 ? GroupedGemmInstanceId::int8_nt_direct_m16
-                : m <= 32 ? GroupedGemmInstanceId::int8_nt_m32
-                : m <= 64 ? GroupedGemmInstanceId::int8_nt_m64
-                          : GroupedGemmInstanceId::int8_nt_m128;
-        const bool uniform = problem.m.kind == GroupedGemmDimensionKind::common &&
-                             problem.n.kind == GroupedGemmDimensionKind::common &&
-                             !problem.may_have_empty_groups && !problem.group_lengths_are_ragged;
-        const bool aligned = uniform && problem.k.extent % 64 == 0 &&
-                             m % 128 == 0 && problem.n.extent % 128 == 0;
-        if(aligned)
-        {
-            if(m >= 4096 && (problem.k.extent <= 2048 ||
-                (m % 256 == 0 && problem.n.extent % 256 == 0)))
-                id = problem.k.extent <= 2048 ? GroupedGemmInstanceId::int8_nt_m128_mgroup8
-                                             : GroupedGemmInstanceId::int8_nt_m256_n256_ngroup;
-            else if(problem.k.extent < 2048)
-                id = GroupedGemmInstanceId::int8_nt_m128_aligned;
-            else if(m % 256 == 0 && problem.n.extent % 256 == 0)
-                id = GroupedGemmInstanceId::int8_nt_m256_n256_aligned;
-            else if(problem.n.extent % 256 == 0)
-                id = GroupedGemmInstanceId::int8_nt_m128_n256_aligned;
-        }
-        else if(m > 64 && uniform)
-            id = m >= 4096 && problem.k.extent < 2048 ? GroupedGemmInstanceId::int8_nt_m128_padded_mgroup8
-               : problem.k.extent < 2048 ? GroupedGemmInstanceId::int8_nt_m128_padded
-                                        : GroupedGemmInstanceId::int8_nt_m256_n256_padded;
-        if(uniform && m == 16 && problem.k.extent >= 4096 &&
-           problem.k.extent % 64 == 0 && problem.n.extent % 256 == 0)
-            id = GroupedGemmInstanceId::int8_nt_m16_n256_aligned;
-        // Small-M packed path: K128 for short reductions; K256 otherwise.
-        // G controls the BN64/BN128 resource tradeoff. No test-case identifiers.
-        if(uniform && m <= 16)
-            id = problem.k.extent < 1024
-                     ? GroupedGemmInstanceId::int8_nt_small_m_n64_k128
-                     : problem.group_count <= 16
-                           ? GroupedGemmInstanceId::int8_nt_small_m_n64_k256
-                           : GroupedGemmInstanceId::int8_nt_small_m_n128_k256;
-        // Long reductions use narrow-N K512 plus barrier-free vector output.
-        // This resource rule applies to every G, independent of benchmark labels.
-        if(uniform && m <= 16 && problem.k.extent >= 4096)
-            id = GroupedGemmInstanceId::int8_nt_small_m_n32_k512_direct;
-        // Medium-M deep-K tiles reuse operands across more output rows.
-        // Small G favors more BN64 output CTAs; short K favors lighter tiles.
-        if(uniform && m > 16 && m <= 32)
-            id = problem.k.extent < 1024 || problem.group_count <= 4
-                     ? GroupedGemmInstanceId::int8_nt_m32_n64_k128
-                     : problem.group_count <= 32
-                           ? GroupedGemmInstanceId::int8_nt_m32_n64_k256
-                           : GroupedGemmInstanceId::int8_nt_m32_n128_k256;
-        if(uniform && m > 32 && m <= 64)
-            id = problem.k.extent < 2048 || problem.group_count <= 4
-                     ? GroupedGemmInstanceId::int8_nt_m64_n128_k128
-                     : GroupedGemmInstanceId::int8_nt_m64_n128_k256;
-        // Uniform large-M WASP: the host rule uses dimensions only. The kernel
-        // retains a packed-load fallback for unsupported per-group strides.
-        if(uniform && m >= 256 && m % 256 == 0 && problem.n.extent % 256 == 0 &&
-           problem.k.extent % 128 == 0 && problem.k.extent < 16384)
-        {
-            // Non-power-of-two K benefits from separating the
-            // structured-buffer record stride from row pitch. The kernel keeps
-            // physical per-group strides and its existing native/fallback guards.
-            const auto k = problem.k.extent;
-            if((k & (k - 1)) != 0)
-                id = (m <= 256 || k < 1024)
-                         ? GroupedGemmInstanceId::int8_nt_wasp_record1024_a4_transposed
-                         : GroupedGemmInstanceId::int8_nt_wasp_record1024_a4;
-            else
-                id = m <= 2048 ? GroupedGemmInstanceId::int8_nt_wasp_a4_transposed
-                     : k <= 768 ? GroupedGemmInstanceId::int8_nt_wasp_a8_transposed
-                                : GroupedGemmInstanceId::int8_nt_wasp_a4;
-        }
-        return {id, GroupedGemmSelectionReason::int8_nt};
     }
 
     const auto effective_m = grouped_gemm_selector_m_extent(problem);
@@ -710,7 +587,6 @@ constexpr std::string_view grouped_gemm_data_type_name(GroupedGemmDataType data_
 {
     return data_type == GroupedGemmDataType::fp16 ? "fp16"
            : data_type == GroupedGemmDataType::bf16 ? "bf16"
-           : data_type == GroupedGemmDataType::int8_int32 ? "int8_int32"
                                                      : "unsupported";
 }
 

@@ -219,9 +219,6 @@
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 #include "grouped_gemm.hpp"
 
-#if defined(CK_TILE_GROUPED_GEMM_HAS_INT8_BENCHMARK)
-int grouped_gemm_int8_nt_benchmark_main(int,char**);
-#endif
 
 namespace {
 
@@ -234,6 +231,7 @@ struct Options
     int warmup              = 10;
     int samples             = 30;
     int correctness_repeats = 3;
+    int gemm_repeat         = 50;
     std::uint32_t num_cu    = 0;
     std::string dtype       = "fp16";
     std::string layout      = "NT";
@@ -257,6 +255,8 @@ struct Options
        << "  --m=<int> --n=<int> --k=<int> --groups=<int>\n"
        << "  --group-lengths=2102,2120,... --variable-capacity=65536\n"
        << "  --dtype=fp16|bf16 --layout=NT|NN|TN\n"
+       << "  --dtype=int8_bf16|int8_fp16 --layout=NT --backend=ck "
+          "--include-args-build=0|1 --gemm-repeat=50\n"
        << "  --backend=ck|blas|both\n"
        << "  --blas-root=/path/to/hipblaslt-install\n"
        << "  --blas-lib=/path/to/libhipblaslt.so|libhipblas.so\n"
@@ -343,6 +343,8 @@ Options parse_options(int argc, char* argv[])
             options.warmup = parse_positive_or_zero(name, value);
         else if(name == "samples" || name == "repeat")
             options.samples = parse_positive_or_zero(name, value);
+        else if(name == "gemm-repeat")
+            options.gemm_repeat = parse_positive_or_zero(name, value);
         else if(name == "time")
             options.time = parse_positive_or_zero(name, value) != 0;
         else if(name == "correctness-repeats")
@@ -411,8 +413,9 @@ Options parse_options(int argc, char* argv[])
         throw std::runtime_error("M/N/K/group count 必须为正数");
     if((options.time && options.samples <= 0) || options.correctness_repeats <= 0)
         throw std::runtime_error("计时开启时 samples、所有模式下 correctness-repeats 必须为正数");
-    if(options.dtype != "fp16" && options.dtype != "bf16")
-        throw std::runtime_error("dtype 只支持 fp16 或 bf16");
+    if(options.dtype != "fp16" && options.dtype != "bf16" &&
+       options.dtype != "int8_bf16" && options.dtype != "int8_fp16")
+        throw std::runtime_error("Unsupported dtype. See --help for built benchmark modes.");
     if(options.layout != "NT" && options.layout != "NN" && options.layout != "TN")
         throw std::runtime_error("layout 只支持 NT、NN 或 TN");
     if(options.backend != "ck" && options.backend != "blas" && options.backend != "both")
@@ -1339,6 +1342,311 @@ void print_timing(const char* backend,
               << " tflops=" << tflops << std::endl;
 }
 
+// Row-constant inputs give an independent exact integer dot for every element.
+// K has to be a multiple of 16 for this API. Repeat a four-element pattern so
+// the checker has an exact, signed dot product without launching another GEMM.
+__host__ __device__ int8_t scaled_int8_a(std::size_t row, int k)
+{
+    return int8_t(int(row % 7) - 3 + k % 4);
+}
+__host__ __device__ int8_t scaled_int8_b(std::size_t col, int k)
+{
+    return int8_t(int(col % 9) - 4 + ((k % 4) ^ 1));
+}
+__host__ __device__ float scaled_int8_sa(std::size_t row)
+{
+    return 0.009f + (row % 13) * 0.0037f + (row / 13 % 7) * 0.0003f;
+}
+__host__ __device__ float scaled_int8_sb(std::size_t col) { return 0.013f + (col % 7) * 0.002f; }
+
+__global__ void initialize_scaled_int8(int8_t* a, int8_t* b, float* sa, float* sb,
+                                       std::size_t a_rows, std::size_t b_rows, int k)
+{
+    const auto start = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto step  = std::size_t(gridDim.x) * blockDim.x;
+    for(auto i = start; i < a_rows * k; i += step)
+        a[i] = scaled_int8_a(i / k, i % k);
+    for(auto i = start; i < b_rows * k; i += step)
+        b[i] = scaled_int8_b(i / k, i % k);
+    for(auto i = start; i < b_rows; i += step)
+        sb[i] = scaled_int8_sb(i);
+    for(auto i = start; i < a_rows; i += step)
+        sa[i] = scaled_int8_sa(i);
+}
+
+template <typename T>
+__global__ void build_scaled_int8_args(ck_tile::GemmTransKernelArg* args,
+                                       ck_tile_hcu_grouped_gemm_int8_scale_v2* scales,
+                                       const int8_t* a,
+                                       const int8_t* b,
+                                       T* c,
+                                       const float* sa,
+                                       const float* sb,
+                                       const std::int64_t* lengths,
+                                       int groups,
+                                       int m,
+                                       int n,
+                                       int k)
+{
+    const int group = blockIdx.x * blockDim.x + threadIdx.x;
+    if(group >= groups)
+        return;
+    auto& arg                                             = args[group].group_karg;
+    const auto c_stride                                   = std::size_t(m) * n + 32;
+    const_cast<std::array<const void*, 1>&>(arg.as_ptr)[0] = a + std::size_t(group) * m * k;
+    const_cast<std::array<const void*, 1>&>(arg.bs_ptr)[0] = b + std::size_t(group) * n * k;
+    arg.e_ptr                                             = c + group * c_stride + 16;
+    arg.M                                                 = static_cast<int>(lengths[group]);
+    arg.N                                                 = n;
+    arg.K                                                 = k;
+    arg.stride_As[0]                                      = k;
+    arg.stride_Bs[0]                                      = k;
+    arg.stride_E                                          = n;
+    arg.k_batch                                           = 1;
+    scales[group] = {sa + std::size_t(group) * m, sb + std::size_t(group) * n, 1, 1};
+}
+
+template <typename T>
+__global__ void check_scaled_int8(const T* output,
+                                  const float* sa,
+                                  const float* sb,
+                                  unsigned* mismatch,
+                                  const std::int64_t* lengths,
+                                  int m,
+                                  int n,
+                                  int k,
+                                  int groups)
+{
+    const auto stride = std::size_t(m) * n + 32;
+    for(auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < stride * groups;
+        i += std::size_t(gridDim.x) * blockDim.x)
+    {
+        const auto group = i / stride;
+        const auto local = i % stride;
+        T expected       = ck_tile::type_convert<T>(0.0f);
+        if(local >= 16 && local < 16 + std::size_t(lengths[group]) * n)
+        {
+            const auto row = group * m + (local - 16) / n;
+            const auto col = group * n + (local - 16) % n;
+            int period_dot = 0;
+            for(int q = 0; q < 4; ++q)
+                period_dot += int(scaled_int8_a(row, q)) * int(scaled_int8_b(col, q));
+            const int dot = period_dot * (k / 4);
+            expected      = ck_tile::type_convert<T>(float(dot) * (sa[row] * sb[col]));
+        }
+        const auto actual_bits   = ck_tile::bit_cast<uint16_t>(output[i]);
+        const auto expected_bits = ck_tile::bit_cast<uint16_t>(expected);
+        if(actual_bits != expected_bits && ((actual_bits | expected_bits) & 0x7fff) != 0)
+            atomicExch(mismatch, 1u);
+    }
+}
+
+template <typename T>
+int run_scaled_int8(const Options& options)
+{
+    const int n = options.n, k = options.k, g = options.group_count;
+    if(options.layout != "NT" || options.backend != "ck" || options.num_cu != 0)
+        throw std::runtime_error("W8A8 INT8 NT benchmark currently requires --layout=NT --backend=ck --num-cu=0");
+
+    const bool variable_m = !options.group_lengths.empty();
+    const auto lengths    = variable_m ? options.group_lengths : std::vector<std::int64_t>(g, options.m);
+    const std::int64_t total_m = std::accumulate(lengths.begin(), lengths.end(), std::int64_t{0});
+    const int m = std::max(1, static_cast<int>(*std::max_element(lengths.begin(), lengths.end())));
+    const bool ragged =
+        variable_m &&
+        std::any_of(lengths.begin(), lengths.end(), [m](std::int64_t len) { return len != m; });
+    const bool empty    = std::find(lengths.begin(), lengths.end(), 0) != lengths.end();
+    const auto capacity = options.variable_capacity == 0 ? std::max<std::int64_t>(total_m, 1)
+                                                         : options.variable_capacity;
+    if(capacity < total_m || (empty && !options.allow_empty_groups))
+        throw std::runtime_error("Invalid group capacity or missing --allow-empty-groups=1");
+
+    constexpr auto c_ext_dtype = std::is_same_v<T, ck_tile::bf16_t>
+                                     ? CK_TILE_HCU_GROUPED_GEMM_EXT_DATA_TYPE_BF16_V2
+                                     : CK_TILE_HCU_GROUPED_GEMM_EXT_DATA_TYPE_FP16_V2;
+    const uint32_t m_kind  = variable_m ? CK_TILE_HCU_GROUPED_GEMM_DIMENSION_DEVICE_LENGTHS_WITH_CAPACITY_V1
+                                        : CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;
+    const int64_t m_extent = variable_m ? capacity : m;
+    uint32_t p_flags       = 0;
+    if(ragged)
+        p_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+    if(empty)
+        p_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1;
+
+    ck_tile_hcu_grouped_gemm_problem_v2 problem{};
+    problem.struct_size   = sizeof(problem);
+    problem.abi_version   = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_V2_ABI_VERSION;
+    problem.a_data_type   = CK_TILE_HCU_GROUPED_GEMM_EXT_DATA_TYPE_INT8_V2;
+    problem.b_data_type   = CK_TILE_HCU_GROUPED_GEMM_EXT_DATA_TYPE_INT8_V2;
+    problem.c_data_type   = c_ext_dtype;
+    problem.layout        = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1;
+    problem.quant_mode    = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2;
+    problem.group_size    = 0;
+    problem.group_count   = g;
+    problem.k_batch       = 1;
+    problem.problem_flags = p_flags;
+    // Per-token A scales use the row/column contract. The dense-channel flag
+    // would instead promise a scalar activation scale to the selector.
+    problem.quant_flags   = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
+    problem.m            = {m_kind, 0, m_extent};
+    problem.n            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, n};
+    problem.k            = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, k};
+    problem.max_m        = m;
+    problem.max_stride_a = k;
+    problem.max_stride_b = k;
+    problem.max_stride_c = n;
+
+    ck_tile_hcu_grouped_gemm_selection_v1 selection{};
+    selection.struct_size = sizeof(selection);
+    selection.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+    int status            = ck_tile_hcu_grouped_gemm_select_device_args_v2(&problem, &selection);
+    if(status != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1)
+        throw std::runtime_error("CK v2 selector failed, status=" + std::to_string(status));
+    if(ck_tile_hcu_grouped_gemm_device_args_size_v2() != sizeof(ck_tile::GemmTransKernelArg))
+        throw std::runtime_error("Unexpected v2 device_args element size");
+
+    ck_tile_hcu_grouped_gemm_candidate_info_v2 candidate{};
+    candidate.struct_size = sizeof(candidate);
+    candidate.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_V2_ABI_VERSION;
+    status = ck_tile_hcu_grouped_gemm_query_instance_v2(selection.instance_id, &candidate);
+    if(status != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1)
+        throw std::runtime_error("CK v2 query failed, status=" + std::to_string(status));
+
+    std::size_t required_workspace = 0;
+    status = ck_tile_hcu_grouped_gemm_workspace_size_v2(&problem, &required_workspace);
+    if(status != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1)
+        throw std::runtime_error("CK v2 workspace_size failed, status=" + std::to_string(status));
+
+    const auto a_rows = std::size_t(g) * m, b_rows = std::size_t(g) * n;
+    const auto c_stride = std::size_t(m) * n + 32;
+    ck_tile::DeviceMem a(a_rows * k), b(b_rows * k), c(c_stride * g * sizeof(T));
+    ck_tile::DeviceMem sa(a_rows * sizeof(float)), sb(b_rows * sizeof(float));
+    ck_tile::DeviceMem device_args(std::size_t(g) * sizeof(ck_tile::GemmTransKernelArg));
+    ck_tile::DeviceMem device_scales(std::size_t(g) * sizeof(ck_tile_hcu_grouped_gemm_int8_scale_v2));
+    ck_tile::DeviceMem device_lengths(std::size_t(g) * sizeof(std::int64_t));
+    ck_tile::DeviceMem workspace(std::max<std::size_t>(required_workspace, 1));
+    ck_tile::DeviceMem error(sizeof(unsigned));
+
+    struct StreamGuard
+    {
+        hipStream_t stream = nullptr;
+        ~StreamGuard()
+        {
+            if(stream != nullptr)
+                static_cast<void>(hipStreamDestroy(stream));
+        }
+    } guard;
+    hip_check(hipStreamCreateWithFlags(&guard.stream, hipStreamNonBlocking), "create stream");
+    const auto stream = guard.stream;
+
+    auto* ap       = static_cast<int8_t*>(a.GetDeviceBuffer());
+    auto* bp       = static_cast<int8_t*>(b.GetDeviceBuffer());
+    auto* cp       = static_cast<T*>(c.GetDeviceBuffer());
+    auto* sap      = static_cast<float*>(sa.GetDeviceBuffer());
+    auto* sbp      = static_cast<float*>(sb.GetDeviceBuffer());
+    auto* mismatch = static_cast<unsigned*>(error.GetDeviceBuffer());
+    auto* gpu_len  = static_cast<std::int64_t*>(device_lengths.GetDeviceBuffer());
+    hip_check(hipMemcpyAsync(gpu_len, lengths.data(), lengths.size() * sizeof(std::int64_t),
+                             hipMemcpyHostToDevice, stream),
+              "copy group lengths");
+    initialize_scaled_int8<<<1024, 256, 0, stream>>>(ap, bp, sap, sbp, a_rows, b_rows, k);
+    hip_check(hipGetLastError(), "initialize scaled INT8 inputs");
+
+    auto build_args = [&] {
+        constexpr int threads = 256;
+        const int grids       = (g + threads - 1) / threads;
+        build_scaled_int8_args<T><<<grids, threads, 0, stream>>>(
+            static_cast<ck_tile::GemmTransKernelArg*>(device_args.GetDeviceBuffer()),
+            static_cast<ck_tile_hcu_grouped_gemm_int8_scale_v2*>(device_scales.GetDeviceBuffer()),
+            ap,
+            bp,
+            cp,
+            sap,
+            sbp,
+            gpu_len,
+            g,
+            m,
+            n,
+            k);
+        hip_check(hipGetLastError(), "build_scaled_int8_args launch");
+    };
+    build_args();
+
+    ck_tile_hcu_grouped_gemm_launch_v2 launch_args{};
+    launch_args.struct_size          = sizeof(launch_args);
+    launch_args.abi_version          = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_V2_ABI_VERSION;
+    launch_args.device_args          = device_args.GetDeviceBuffer();
+    launch_args.device_scales        = device_scales.GetDeviceBuffer();
+    launch_args.workspace            = required_workspace ? workspace.GetDeviceBuffer() : nullptr;
+    launch_args.workspace_bytes      = required_workspace;
+    launch_args.expected_instance_id = selection.instance_id;
+    launch_args.stream               = stream;
+
+    std::cout << "SELECT instance_id=" << selection.instance_id
+              << " instance_name=" << selection.instance_name
+              << " contract_flags=" << candidate.contract_flags
+              << " scale_a=per_token scale_b=per_channel scale_dtype=fp32\n";
+
+    const auto launch = [&] {
+        if(options.include_args_build)
+            build_args();
+        const int rc = ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &launch_args, nullptr);
+        if(rc != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1)
+            throw std::runtime_error("CK v2 run failed, status=" + std::to_string(rc));
+    };
+
+    if(options.validate)
+    {
+        for(int sample = 0; sample < options.correctness_repeats; ++sample)
+        {
+            for(int i = 0; i < g; ++i)
+            {
+                hip_check(hipMemsetAsync(cp + i * c_stride, 0, c_stride * sizeof(T), stream),
+                          "zero guards");
+                if(lengths[i] > 0)
+                    hip_check(hipMemsetAsync(cp + i * c_stride + 16, 0xff,
+                                             std::size_t(lengths[i]) * n * sizeof(T), stream),
+                              "poison output");
+            }
+            hip_check(hipMemsetAsync(mismatch, 0, sizeof(unsigned), stream), "reset validation");
+            launch();
+            check_scaled_int8<<<1024, 256, 0, stream>>>(cp, sap, sbp, mismatch, gpu_len, m, n, k, g);
+            hip_check(hipGetLastError(), "validate scaled INT8 output");
+            unsigned invalid = 0;
+            hip_check(hipMemcpyAsync(&invalid, mismatch, sizeof(invalid), hipMemcpyDeviceToHost,
+                                     stream), "read validation result");
+            hip_check(hipStreamSynchronize(stream), "synchronize validation");
+            if(invalid)
+                throw std::runtime_error("Scaled INT8 full output or guard mismatch");
+        }
+    }
+    if(options.time)
+    {
+        EventTimer timer;
+        std::vector<float> samples;
+        for(int sample = 0; sample < options.samples; ++sample)
+        {
+            for(int warm = 0; warm < options.warmup; ++warm)
+                launch();
+            samples.push_back(timer.measure(stream, [&] {
+                for(int repeat = 0; repeat < options.gemm_repeat; ++repeat)
+                    launch();
+            }) / options.gemm_repeat);
+        }
+        const auto timing = summarize(samples);
+        if(timing.min <= 0 || !std::isfinite(timing.mean))
+            throw std::runtime_error("Invalid scaled INT8 timing");
+        std::cout << std::setprecision(10) << "PERF backend=ck_device_args median_ms=" << timing.median
+                  << " mean_ms=" << timing.mean << " min_ms=" << timing.min
+                  << " max_ms=" << timing.max << " cv=" << timing.cv
+                  << " tops=" << 2.0 * total_m * n * k / timing.median / 1e9
+                  << " throughput_unit=TOPS\n";
+    }
+    hip_check(hipStreamSynchronize(stream), "finish scaled INT8 benchmark");
+    std::cout << "SUMMARY result=PASS full_output=" << (options.validate ? "PASS" : "SKIP") << '\n';
+    return 0;
+}
+
 template <typename T>
 int run(const Options& options)
 {
@@ -1668,13 +1976,11 @@ int main(int argc, char* argv[])
 {
     try
     {
-#if defined(CK_TILE_GROUPED_GEMM_HAS_INT8_BENCHMARK)
-        for(int i=1;i<argc;++i)
-            if(std::string(argv[i]) == "--dtype=int8" ||
-               (std::string(argv[i]) == "--dtype" && i+1<argc && std::string(argv[i+1]) == "int8"))
-                return grouped_gemm_int8_nt_benchmark_main(argc,argv);
-#endif
         const Options options = parse_options(argc, argv);
+        if(options.dtype == "int8_bf16")
+            return run_scaled_int8<ck_tile::bf16_t>(options);
+        if(options.dtype == "int8_fp16")
+            return run_scaled_int8<ck_tile::half_t>(options);
         if(options.dtype == "fp16")
             return run<ck_tile::half_t>(options);
         return run<ck_tile::bf16_t>(options);

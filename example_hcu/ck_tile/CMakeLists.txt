@@ -35,4 +35,7 @@ add_subdirectory(22_sla)
 
 add_subdirectory(23_unified_attention)
 
-add_subdirectory(24_grouped_gemm_int8_nt)
+option(CK_ENABLE_LEGACY_24_GROUPED_GEMM_INT8_NT "Build standalone legacy 24_grouped_gemm_int8_nt example" OFF)
+if(CK_ENABLE_LEGACY_24_GROUPED_GEMM_INT8_NT)
+  add_subdirectory(24_grouped_gemm_int8_nt)
+endif()

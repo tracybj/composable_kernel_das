@@ -62,10 +62,6 @@ extern "C" int ck_tile_hcu_grouped_gemm_v8_bf16_tn_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t);
 #endif
 
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NT)
-extern "C" int ck_tile_grouped_int8_nt_launch(unsigned, const void*, int, int, int, void*);
-#endif
-
 namespace {
 
 constexpr std::uint32_t ArchGfx936 =
@@ -250,16 +246,8 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
         problem.data_type = ck_tile::GroupedGemmDataType::fp16;
     else if(source->data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1)
         problem.data_type = ck_tile::GroupedGemmDataType::bf16;
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NT)
-    else if(source->data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_INT32_V1)
-        problem.data_type = ck_tile::GroupedGemmDataType::int8_int32;
-#endif
     else
         return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
-#if defined(CK_TILE_GROUPED_GEMM_INT8_NT_ONLY)
-    if(problem.data_type != ck_tile::GroupedGemmDataType::int8_int32)
-        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
-#endif
 
     if(source->layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1)
         problem.layout = ck_tile::GroupedGemmLayout::nt;
@@ -399,19 +387,8 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     const auto dtype  = problem.data_type;
     const auto layout = problem.layout;
 
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NT)
-    if(dtype == ck_tile::GroupedGemmDataType::int8_int32)
-    {
-        // The first release has a complete unbounded-grid contract; a requested
-        // persistent-CU limit is rejected before launch, never silently ignored.
-        if(launch.num_cu != 0)
-            return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
-        return ck_tile_grouped_int8_nt_launch(static_cast<unsigned>(instance_id),
-            device_args, groups, static_cast<int>(problem.m.extent),
-            static_cast<int>(problem.n.extent), launch.stream);
-    }
-#endif
-#if !defined(CK_TILE_GROUPED_GEMM_INT8_NT_ONLY)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch-enum"
     switch(instance_id)
     {
     case ck_tile::GroupedGemmInstanceId::none: break;
@@ -521,8 +498,9 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
                 launch.num_cu,
                 stream);
         break;
+    default: break;
     }
-#endif
+#pragma clang diagnostic pop
     return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
 }
 
@@ -538,42 +516,6 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
     contract_flags     = 0;
     switch(id)
     {
-    case ck_tile::GroupedGemmInstanceId::int8_nt_direct_m16:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m32:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m64:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m128:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m128_n256:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m128_aligned:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m256_n256_aligned:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m128_n256_aligned:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m256_n256_padded:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m128_padded:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m256_n256_ngroup:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m128_mgroup8:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m128_padded_mgroup8:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m16_n256_aligned:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_small_m_n64_k128:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_small_m_n64_k256:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_small_m_n128_k256:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_small_g_n32_k512:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m32_n64_k128:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m32_n64_k256:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m32_n128_k256:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m64_n128_k128:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_m64_n128_k256:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_small_m_n32_k512_direct:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_wasp_a4_transposed:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_wasp_a8_transposed:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_wasp_a4:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_wasp_record1024_a4:
-    case ck_tile::GroupedGemmInstanceId::int8_nt_wasp_record1024_a4_transposed:
-
-
-
-        architecture_mask = ArchGfx936;
-        data_type_mask = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_INT32_V1;
-        layout_mask = LayoutNt;
-        break;
     case ck_tile::GroupedGemmInstanceId::none: break;
     case ck_tile::GroupedGemmInstanceId::bw_family_selected:
         architecture_mask = ArchGfx936;
