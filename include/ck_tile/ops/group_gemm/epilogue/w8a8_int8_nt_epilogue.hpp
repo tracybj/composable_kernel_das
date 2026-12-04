@@ -783,20 +783,6 @@ CK_TILE_DEVICE FloatPair multiply(FloatPair values, FloatPair factors)
     return result;
 }
 
-CK_TILE_DEVICE float canonicalize_factor(float f)
-{
-    const uint32_t bits = bit_cast<uint32_t>(f);
-    const uint32_t nan =
-        (bits & int8_nt_bf16_bits::Fp32HighHalfMask) | int8_nt_bf16_bits::Fp32QuietNanBit;
-    uint32_t out;
-    asm volatile("v_cmp_u_f32 vcc, %1, %1\n\t"
-                 "v_cndmask_b32 %0, %1, %2, vcc"
-                 : "=v"(out)
-                 : "v"(f), "v"(nan)
-                 : "vcc");
-    return bit_cast<float>(out);
-}
-
 CK_TILE_DEVICE uint32_t round_bf16_bits(float result)
 {
     const uint32_t bits = bit_cast<uint32_t>(result);
@@ -985,13 +971,8 @@ struct GroupedInt8NtPairedStoreEpilogue
                 const float tok = a_tokens[blk_idx];
                 static_for<0, 4, 1>{}([&](auto pair) {
                     constexpr int p = decltype(pair)::value;
-                    auto factor     = multiply(FloatPair{tok, tok}, FloatPair{left[p], right[p]});
-                    if constexpr(BFloat)
-                    {
-                        factor = FloatPair{canonicalize_factor(factor[0]),
-                                           canonicalize_factor(factor[1])};
-                    }
-                    out_factors[p] = factor;
+                    out_factors[p] =
+                        multiply(FloatPair{tok, tok}, FloatPair{left[p], right[p]});
                 });
             };
 

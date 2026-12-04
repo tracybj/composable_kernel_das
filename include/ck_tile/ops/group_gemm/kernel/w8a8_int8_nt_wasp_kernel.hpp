@@ -31,6 +31,17 @@ struct Int8NtTransposedSnake<P, std::void_t<decltype(P::TransposedSnake)>>
 {
 };
 
+template <class P, class = void>
+struct Int8NtDisableSnake : std::false_type
+{
+};
+
+template <class P>
+struct Int8NtDisableSnake<P, std::void_t<decltype(P::DisableSnake)>>
+    : std::bool_constant<P::DisableSnake>
+{
+};
+
 template <class P, bool BFloat = false, class Epilogue = GroupedInt8NtScaledWaspEpilogue<P, BFloat>>
 struct GroupedInt8NtWaspKernel
 {
@@ -106,7 +117,7 @@ struct GroupedInt8NtWaspKernel
             local_m            = inner % rows;
             local_n            = inner / rows;
         }
-        if constexpr(P::Pipeline::MasksInactiveN &&
+        if constexpr(P::Pipeline::MasksInactiveN && !Int8NtDisableSnake<P>::value &&
                      (!P::Transpose || Int8NtTransposedSnake<P>::value))
         {
             if(cluster & 1)

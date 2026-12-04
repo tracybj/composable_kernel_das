@@ -426,7 +426,7 @@ inline unsigned select_prefill_route(int m,
                  (n == 2048 && k == 4096 && m == 4096 && groups == 16)))
         {
             if(m == 8192 && n == 3072 && k == 4096 && groups == 4)
-                return PairedM256N384MaskedM16;
+                return PairedM256N384MaskedM4NoSnake;
             // Alternate the order of effective M tiles for the long-K,
             // 256-row-tail family. Keep the same tile and K-loop.
             if(n == 4096 && k == 7168 && m % 384 == 256)

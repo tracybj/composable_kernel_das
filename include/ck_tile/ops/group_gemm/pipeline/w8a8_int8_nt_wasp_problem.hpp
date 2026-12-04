@@ -244,11 +244,16 @@ using GroupedInt8NtWaspRawMaskedWideProblem = GroupedInt8NtWaspCoreProblem<256,
                                                                            12,
                                                                            true>;
 
-template <int MGroup_, bool PairEpi_ = false, bool OverlapA1_ = false, bool LdsEpi_ = false>
+template <int MGroup_,
+          bool PairEpi_      = false,
+          bool OverlapA1_    = false,
+          bool LdsEpi_       = false,
+          bool DisableSnake_ = false>
 struct GroupedInt8NtWaspRawMaskedPrefetchProblem : GroupedInt8NtWaspRawMaskedWideProblem<MGroup_>
 {
-    static constexpr bool PairEpi = PairEpi_;
-    static constexpr bool LdsEpi  = LdsEpi_;
+    static constexpr bool PairEpi      = PairEpi_;
+    static constexpr bool LdsEpi       = LdsEpi_;
+    static constexpr bool DisableSnake = DisableSnake_;
     using Base                    = GroupedInt8NtWaspRawMaskedWideProblem<MGroup_>;
     using Pipeline                = GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
                                                GemmPipelineAgBgCrCompV4DefaultPolicy,
