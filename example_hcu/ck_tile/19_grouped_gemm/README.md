@@ -420,9 +420,9 @@ python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py \
 
 ```bash
 python3 example_hcu/ck_tile/19_grouped_gemm/tuning/tune_ck_grouped_gemm.py \
-  --dtype=bf16 --layout=NN --case-ids=1-20 \
+  --dtype=bf16 --layout=NN --case-ids=1-20 --gpu=5 \
   --bench-bin=build/bin/tile_example_grouped_gemm_benchmark \
-  --out-dir=/tmp/tune_bf16_nn
+  --out=/tmp/tune_bf16_nn
 ```
 
 生成的 `tuning_table.csv` 可直接传给 `./bin/tile_example_grouped_gemm_benchmark --tuning-table=/tmp/tune_bf16_nn/tuning_table.csv` 或 `run_1191_all_modes.py --tuning-table=...` 进行回放测试。
