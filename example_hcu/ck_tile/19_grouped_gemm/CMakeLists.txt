@@ -1,3 +1,4 @@
+include_directories(${CMAKE_CURRENT_LIST_DIR})
 # Copyright (c) 2026 Hygon Info Technologies Ltd.
 # SPDX-License-Identifier: MIT
 
@@ -7,17 +8,17 @@ message("adding ${TILE_EXAMPLE_GROUPED_GEMM}")
 # Keep the development executable deterministic. Shared implementation bodies
 # and archived tuning probes must not be discovered as standalone TUs.
 set(INSTANCE_SRCS
-    instances/grouped_gemm_bf16.cpp
-    instances/grouped_gemm_bf8.cpp
-    instances/grouped_gemm_fp16.cpp
-    instances/grouped_gemm_fp8.cpp
-    instances/grouped_gemm_int4.cpp
-    instances/grouped_gemm_int8.cpp
+    instances/common/grouped_gemm_bf16.cpp
+    instances/common/grouped_gemm_bf8.cpp
+    instances/common/grouped_gemm_fp16.cpp
+    instances/common/grouped_gemm_fp8.cpp
+    instances/common/grouped_gemm_int4.cpp
+    instances/common/grouped_gemm_int8.cpp
     # The generic FP16/BF16 dispatchers contain runtime-gated references to
     # these providers on every architecture, so both TUs are link providers
     # even when the compiled target is not gfx936.
-    instances/grouped_gemm_gfx936_bf16.cpp
-    instances/grouped_gemm_gfx936_fp16.cpp)
+    instances/common/grouped_gemm_gfx936_bf16.cpp
+    instances/common/grouped_gemm_gfx936_fp16.cpp)
 
 
 ck_add_arch_vgpr_compile_options()
@@ -87,15 +88,15 @@ function(add_grouped_gemm_fast_target target_name fast_prec_define instance_src)
     endif()
 endfunction()
 
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_fast CK_TILE_GROUPED_GEMM_FAST_FP16 grouped_gemm_fp16.cpp)
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_fast CK_TILE_GROUPED_GEMM_FAST_BF16 grouped_gemm_bf16.cpp)
+add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_fast CK_TILE_GROUPED_GEMM_FAST_FP16 common/grouped_gemm_fp16.cpp)
+add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_fast CK_TILE_GROUPED_GEMM_FAST_BF16 common/grouped_gemm_bf16.cpp)
 set(HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES)
 set(HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES)
 # Keep only the two promoted gfx936 BF16-NN instances in normal and production targets.
 if(GPU_TARGETS MATCHES "gfx936" AND NOT GPU_TARGETS MATCHES "gfx938|gfx946")
     list(APPEND HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES
-        instances/grouped_gemm_gfx936_bf16_nn_fixed_srd_lds8_boundary_lds0_vmem0.cpp
-        instances/grouped_gemm_gfx936_bf16_nn_rr_fast_vmem3_early_final_barrier.cpp)
+        instances/w16a16_nn/grouped_gemm_gfx936_bf16_nn_fixed_srd_lds8_boundary_lds0_vmem0.cpp
+        instances/w16a16_nn/grouped_gemm_gfx936_bf16_nn_rr_fast_vmem3_early_final_barrier.cpp)
 endif()
 
 # The BF16 TN device-argument family is validated on both gfx936 and gfx938.
@@ -103,8 +104,8 @@ endif()
 # host-descriptor default only references the promoted logical-tail entry on gfx936.
 if(GPU_TARGETS MATCHES "gfx936|gfx938")
     list(APPEND HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES
-        instances/grouped_gemm_gfx936_bf16_tn_blas_transposed.cpp
-        instances/grouped_gemm_gfx936_bf16_tn_blas_transposed_logical_k_tail.cpp)
+        instances/w16a16_nt/grouped_gemm_gfx936_bf16_tn_blas_transposed.cpp
+        instances/w16a16_nt/grouped_gemm_gfx936_bf16_tn_blas_transposed_logical_k_tail.cpp)
 endif()
 
 if(HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES)
@@ -116,14 +117,14 @@ if(HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES)
         PRIVATE CK_TILE_GROUPED_GEMM_ENABLE_GFX936_SELECTED)
     target_sources(tile_example_grouped_gemm_bf16_fast
         PRIVATE
-            instances/grouped_gemm_gfx936_bf16.cpp
+            instances/common/grouped_gemm_gfx936_bf16.cpp
             ${HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES}
             ${HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES})
     target_compile_definitions(tile_example_grouped_gemm_bf16_fast
         PRIVATE CK_TILE_GROUPED_GEMM_ENABLE_GFX936_SELECTED)
 endif()
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_baseline CK_TILE_GROUPED_GEMM_FAST_FP16 grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_FORCE_BASELINE)
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_baseline CK_TILE_GROUPED_GEMM_FAST_BF16 grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_FORCE_BASELINE)
+add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_baseline CK_TILE_GROUPED_GEMM_FAST_FP16 common/grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_FORCE_BASELINE)
+add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_baseline CK_TILE_GROUPED_GEMM_FAST_BF16 common/grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_FORCE_BASELINE)
 # BW-family large aligned RC: retain only the selected V3
 # 256x256x64/W16/GroupNum=8 reproduction targets. Groups 1/2/3/5/8 are
 # correct; groups 1/3/4/5/8 performance scales with the same selected config.
@@ -134,8 +135,8 @@ add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_baseline CK_TILE_GRO
 # FP16 latency from 5.1980 to 5.1634 ms without changing V3/V4 implementations.
 # The normal targets exercise the bounded default while V4 remains the fallback
 # for other shapes, layouts and targets. Group-count tests cover 1/2/3/5/8.
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_v3_regprefetch_256_w16_group8 CK_TILE_GROUPED_GEMM_FAST_FP16 grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_TUNE_V3_REGPREFETCH_256_W16_GROUP8)
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_v3_regprefetch_256_w16_group8 CK_TILE_GROUPED_GEMM_FAST_BF16 grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_TUNE_V3_REGPREFETCH_256_W16_GROUP8)
+add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_v3_regprefetch_256_w16_group8 CK_TILE_GROUPED_GEMM_FAST_FP16 common/grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_TUNE_V3_REGPREFETCH_256_W16_GROUP8)
+add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_v3_regprefetch_256_w16_group8 CK_TILE_GROUPED_GEMM_FAST_BF16 common/grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_TUNE_V3_REGPREFETCH_256_W16_GROUP8)
 # Historical tuning targets are intentionally absent from the production
 # build graph. The normal targets above exercise the selected gfx936 defaults;
 # the two explicit targets below reproduce the accepted gfx938 MLS policy.
@@ -151,19 +152,19 @@ add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_v3_regprefetch_256_w
 # fwd/grad-A/grad-B correctness. The normal fp16/bf16 targets also exercise
 # this accepted configuration through the bounded default dispatch.
 if(GPU_TARGETS STREQUAL "gfx938" OR GPU_TARGETS STREQUAL "gfx946")
-    add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_mls_256_k32_single_stage CK_TILE_GROUPED_GEMM_FAST_FP16 grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_TUNE_MLS_256 CK_TILE_GROUPED_GEMM_MLS_SINGLE_STAGE CK_TILE_GROUPED_GEMM_MLS_OVERLAP_GLOBAL_LOAD CK_TILE_GROUPED_GEMM_MLS_SKIP_POST_MMAC_SYNC)
+    add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_mls_256_k32_single_stage CK_TILE_GROUPED_GEMM_FAST_FP16 common/grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_TUNE_MLS_256 CK_TILE_GROUPED_GEMM_MLS_SINGLE_STAGE CK_TILE_GROUPED_GEMM_MLS_OVERLAP_GLOBAL_LOAD CK_TILE_GROUPED_GEMM_MLS_SKIP_POST_MMAC_SYNC)
 endif()
 if(GPU_TARGETS STREQUAL "gfx938" OR GPU_TARGETS STREQUAL "gfx946")
-    add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_mls_256_k32_single_stage CK_TILE_GROUPED_GEMM_FAST_BF16 grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_TUNE_MLS_256 CK_TILE_GROUPED_GEMM_MLS_SINGLE_STAGE CK_TILE_GROUPED_GEMM_MLS_OVERLAP_GLOBAL_LOAD CK_TILE_GROUPED_GEMM_MLS_SKIP_POST_MMAC_SYNC)
+    add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_mls_256_k32_single_stage CK_TILE_GROUPED_GEMM_FAST_BF16 common/grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_TUNE_MLS_256 CK_TILE_GROUPED_GEMM_MLS_SINGLE_STAGE CK_TILE_GROUPED_GEMM_MLS_OVERLAP_GLOBAL_LOAD CK_TILE_GROUPED_GEMM_MLS_SKIP_POST_MMAC_SYNC)
 endif()
 if(GPU_TARGETS STREQUAL "gfx938" OR GPU_TARGETS STREQUAL "gfx946")
-    add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp8_fast CK_TILE_GROUPED_GEMM_FAST_FP8 grouped_gemm_fp8.cpp)
+    add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp8_fast CK_TILE_GROUPED_GEMM_FAST_FP8 common/grouped_gemm_fp8.cpp)
 endif()
 if(GPU_TARGETS STREQUAL "gfx938" OR GPU_TARGETS STREQUAL "gfx946")
-    add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf8_fast CK_TILE_GROUPED_GEMM_FAST_BF8 grouped_gemm_bf8.cpp)
+    add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf8_fast CK_TILE_GROUPED_GEMM_FAST_BF8 common/grouped_gemm_bf8.cpp)
 endif()
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_int8_fast CK_TILE_GROUPED_GEMM_FAST_INT8 grouped_gemm_int8.cpp)
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_int4_fast CK_TILE_GROUPED_GEMM_FAST_INT4 grouped_gemm_int4.cpp)
+add_grouped_gemm_fast_target(tile_example_grouped_gemm_int8_fast CK_TILE_GROUPED_GEMM_FAST_INT8 common/grouped_gemm_int8.cpp)
+add_grouped_gemm_fast_target(tile_example_grouped_gemm_int4_fast CK_TILE_GROUPED_GEMM_FAST_INT4 common/grouped_gemm_int4.cpp)
 
 if(GPU_TARGETS MATCHES "gfx938|gfx946")
     set(HCU_QUANT_GROUPED_GEMM_ARCH_DEFINITIONS)
@@ -215,7 +216,7 @@ endif()
 # existing non-quant provider archive.
 if(GPU_TARGETS MATCHES "gfx938|gfx946")
     set(HCU_QUANT_GROUPED_GEMM_DEVICE_ARGS_PROVIDER_MANIFEST
-        ${CMAKE_CURRENT_LIST_DIR}/grouped_gemm_quant_device_args_provider_sources.txt)
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_quant_device_args_provider_sources.txt)
     file(STRINGS ${HCU_QUANT_GROUPED_GEMM_DEVICE_ARGS_PROVIDER_MANIFEST}
         HCU_QUANT_GROUPED_GEMM_DEVICE_ARGS_PROVIDER_SOURCES
         REGEX "^[^#].+")
@@ -259,7 +260,7 @@ if(GPU_TARGETS MATCHES "gfx938|gfx946")
         PUBLIC ck_tile_hcu_quant_grouped_gemm_device_args_providers)
 
     add_executable(tile_example_grouped_gemm_quant_device_args_smoke EXCLUDE_FROM_ALL
-        grouped_gemm_quant_device_args_smoke.cpp)
+        tests/grouped_gemm_quant_device_args_smoke.cpp)
     target_compile_definitions(tile_example_grouped_gemm_quant_device_args_smoke
         PRIVATE ${HCU_QUANT_GROUPED_GEMM_ARCH_DEFINITIONS})
     target_link_libraries(tile_example_grouped_gemm_quant_device_args_smoke
@@ -273,10 +274,10 @@ endif()
 add_library(ck_tile_hcu_grouped_gemm STATIC EXCLUDE_FROM_ALL
     grouped_gemm.cpp
     grouped_gemm_device_args.cpp
-    instances/grouped_gemm_fp16.cpp
-    instances/grouped_gemm_bf16.cpp
-    instances/grouped_gemm_gfx936_fp16.cpp
-    instances/grouped_gemm_gfx936_bf16.cpp
+    instances/common/grouped_gemm_fp16.cpp
+    instances/common/grouped_gemm_bf16.cpp
+    instances/common/grouped_gemm_gfx936_fp16.cpp
+    instances/common/grouped_gemm_gfx936_bf16.cpp
     ${HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES}
     ${HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES}
 )
@@ -307,7 +308,7 @@ endfunction()
 # REGISTRY_ONLY wrappers keep the new device-args closure independent from the
 # retained host-descriptor ABI translation units below.
 set(HCU_GROUPED_GEMM_DEVICE_ARGS_PROVIDER_MANIFEST
-    ${CMAKE_CURRENT_LIST_DIR}/grouped_gemm_device_args_provider_sources.txt)
+    ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_device_args_provider_sources.txt)
 file(STRINGS ${HCU_GROUPED_GEMM_DEVICE_ARGS_PROVIDER_MANIFEST}
     HCU_GROUPED_GEMM_DEVICE_ARGS_PROVIDER_SOURCES
     REGEX "^[^#].+")
@@ -346,7 +347,7 @@ set_source_files_properties(
 # whole kernel body lives in ck_tile headers (gemm_pipeline_v7_uniform.hpp +
 # grouped_gemm_v7_uniform_epilogue.hpp, instantiated through GroupedGemmKernel by
 # grouped_gemm_v7_uniform_launch.hpp). They are NOT part of
-# grouped_gemm_device_args_provider_sources.txt on purpose: the v7 pipelines
+# manifests/grouped_gemm_device_args_provider_sources.txt on purpose: the v7 pipelines
 # were tuned under an explicit codegen contract -- the flags below (in
 # particular the VGPR budget that a wrapping tile loop or a generic-pointer
 # kargs read would break) -- and a consumer that compiles the manifest itself
@@ -354,9 +355,13 @@ set_source_files_properties(
 # any consumer of the manifest that wants these instances must extend its own
 # compile options to match.
 if(GPU_TARGETS MATCHES "gfx936")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_v7_v8_device_args_provider_sources.txt)
+    file(STRINGS
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_v7_v8_device_args_provider_sources.txt
+        HCU_GROUPED_GEMM_V7_V8_DEVICE_ARGS_SOURCES REGEX "^[^#].+")
     add_library(ck_tile_hcu_grouped_gemm_v7_v8_bf16 STATIC EXCLUDE_FROM_ALL
-        instances/grouped_gemm_v7_bf16_nn_device_args.cpp
-        instances/grouped_gemm_v8_bf16_tn_device_args.cpp)
+        ${HCU_GROUPED_GEMM_V7_V8_DEVICE_ARGS_SOURCES})
     target_include_directories(ck_tile_hcu_grouped_gemm_v7_v8_bf16
         PRIVATE ${CMAKE_CURRENT_LIST_DIR})
     # No -D__gfx936__ here: the device pass defines the arch macro itself for
@@ -383,6 +388,40 @@ if(GPU_TARGETS MATCHES "gfx936")
     # threads while these kernels launch 512.
     set_target_properties(ck_tile_hcu_grouped_gemm_v7_v8_bf16
         PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+    include(manifests/grouped_gemm_gfx936_bf16_nt_providers.cmake)
+    add_library(ck_tile_hcu_grouped_gemm_small_m_bf16 STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_SMALL_M_SOURCES})
+    target_include_directories(ck_tile_hcu_grouped_gemm_small_m_bf16
+        PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+    set_target_properties(ck_tile_hcu_grouped_gemm_small_m_bf16
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(ck_tile_hcu_grouped_gemm_small_m_bf16 PRIVATE
+        ${HCU_GROUPED_GEMM_BF16_NT_CODEGEN})
+
+    add_library(ck_tile_hcu_grouped_gemm_prefill_wasp STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_PREFILL_SOURCES})
+    target_include_directories(ck_tile_hcu_grouped_gemm_prefill_wasp
+        PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+    set_target_properties(ck_tile_hcu_grouped_gemm_prefill_wasp
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(ck_tile_hcu_grouped_gemm_prefill_wasp PRIVATE
+        ${HCU_GROUPED_GEMM_BF16_NT_CODEGEN})
+
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_decode_device_args_provider_sources.txt)
+    file(STRINGS ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_decode_device_args_provider_sources.txt
+        HCU_GROUPED_GEMM_DECODE_SOURCES REGEX "^[^#].+")
+    add_library(ck_tile_hcu_grouped_gemm_decode_bf16 STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_DECODE_SOURCES})
+    set_target_properties(ck_tile_hcu_grouped_gemm_decode_bf16
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(ck_tile_hcu_grouped_gemm_decode_bf16 PRIVATE
+        "SHELL: -mllvm -support-768-vgprs=true" "-Rpass-analysis=kernel-resource-usage")
+    ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_decode_bf16)
+    target_link_libraries(ck_tile_hcu_grouped_gemm PUBLIC ck_tile_hcu_grouped_gemm_decode_bf16)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm PRIVATE
+        CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
 endif()
 
 target_include_directories(ck_tile_hcu_grouped_gemm PRIVATE ${CMAKE_CURRENT_LIST_DIR})
@@ -438,15 +477,78 @@ if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
 endif()
 
+# Unified INT8 NN/NT row/column scale device-args v2 integration.
+target_sources(ck_tile_hcu_grouped_gemm PRIVATE grouped_gemm_w8a8_int8_device_args.cpp)
+if(GPU_TARGETS MATCHES "gfx936")
+    set(HCU_GROUPED_GEMM_W8A8_INT8_NN_PROVIDER_MANIFEST
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_w8a8_int8_nn_device_args_provider_sources.txt)
+    file(STRINGS ${HCU_GROUPED_GEMM_W8A8_INT8_NN_PROVIDER_MANIFEST}
+        HCU_GROUPED_GEMM_W8A8_INT8_NN_PROVIDER_SOURCES REGEX "^[^#].+")
+    add_library(ck_tile_hcu_grouped_gemm_w8a8_int8_nn STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_W8A8_INT8_NN_PROVIDER_SOURCES})
+    set_target_properties(ck_tile_hcu_grouped_gemm_w8a8_int8_nn
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(NOT HCU_GROUPED_GEMM_RDC_BUILD)
+        target_compile_options(ck_tile_hcu_grouped_gemm_w8a8_int8_nn PRIVATE "-fno-gpu-rdc")
+    endif()
+    target_link_libraries(ck_tile_hcu_grouped_gemm
+        PUBLIC ck_tile_hcu_grouped_gemm_w8a8_int8_nn)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN=1)
+endif()
+
+if(GPU_TARGETS MATCHES "gfx936")
+    set(HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_MANIFEST
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_w8a8_int8_nt_device_args_provider_sources.txt)
+    file(STRINGS ${HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_MANIFEST}
+        HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_SOURCES REGEX "^[^#].+")
+    set_source_files_properties(${HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_SOURCES}
+        PROPERTIES LANGUAGE CXX)
+    add_library(ck_tile_hcu_grouped_gemm_w8a8_int8_nt STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_SOURCES})
+    target_include_directories(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
+        PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
+        PRIVATE CK_ENABLE_INT8 CK_EXPERIMENTAL_BIT_INT_EXTENSION)
+    target_compile_options(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
+        PRIVATE
+            -Wno-global-constructors
+            -Wno-switch-enum
+            -Wno-undefined-reinterpret-cast
+            -Wno-sign-compare
+            -Wno-unused-parameter
+            "SHELL: -mllvm -support-768-vgprs=true")
+    ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_w8a8_int8_nt)
+    set_target_properties(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(ck_tile_hcu_grouped_gemm
+        PUBLIC ck_tile_hcu_grouped_gemm_w8a8_int8_nt)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT=1)
+endif()
+
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
+    target_link_libraries(ck_tile_hcu_grouped_gemm
+        PUBLIC ck_tile_hcu_grouped_gemm_small_m_bf16)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm
+        PRIVATE ${HCU_GROUPED_GEMM_SMALL_M_DEFINITION})
+endif()
+if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_link_libraries(ck_tile_hcu_grouped_gemm
+        PUBLIC ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm
+        PRIVATE ${HCU_GROUPED_GEMM_PREFILL_DEFINITION})
+endif()
+
 # Minimal consumer-independent library used by the public C ABI matrix. It
 # deliberately excludes all default-off Phase316/317 candidate TUs so generic
 # NT/NN/TN fallback coverage cannot accidentally resolve an experiment symbol.
 add_library(ck_tile_hcu_grouped_gemm_generic STATIC EXCLUDE_FROM_ALL
     grouped_gemm.cpp
-    instances/grouped_gemm_fp16.cpp
-    instances/grouped_gemm_bf16.cpp
-    instances/grouped_gemm_gfx936_fp16.cpp
-    instances/grouped_gemm_gfx936_bf16.cpp
+    instances/common/grouped_gemm_fp16.cpp
+    instances/common/grouped_gemm_bf16.cpp
+    instances/common/grouped_gemm_gfx936_fp16.cpp
+    instances/common/grouped_gemm_gfx936_bf16.cpp
 )
 target_include_directories(ck_tile_hcu_grouped_gemm_generic PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 target_compile_definitions(ck_tile_hcu_grouped_gemm_generic
@@ -461,7 +563,7 @@ set_target_properties(ck_tile_hcu_grouped_gemm_generic
 ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_generic)
 
 add_executable(tile_example_grouped_gemm_c_api_smoke EXCLUDE_FROM_ALL
-    grouped_gemm_c_api_smoke.cpp
+    tests/grouped_gemm_c_api_smoke.cpp
 )
 target_link_libraries(tile_example_grouped_gemm_c_api_smoke
     PRIVATE ck_tile_hcu_grouped_gemm_generic)
@@ -471,7 +573,7 @@ target_link_libraries(tile_example_grouped_gemm_c_api_smoke
 # source list is empty and the architecture-specific generic portfolio stays
 # unchanged.
 add_executable(tile_example_grouped_gemm_c_api_selected_smoke EXCLUDE_FROM_ALL
-    grouped_gemm_c_api_smoke.cpp
+    tests/grouped_gemm_c_api_smoke.cpp
 )
 target_link_libraries(tile_example_grouped_gemm_c_api_selected_smoke
     PRIVATE ck_tile_hcu_grouped_gemm)
@@ -480,7 +582,7 @@ target_link_libraries(tile_example_grouped_gemm_c_api_selected_smoke
 # same-ELF rollback. Other architectures have no selected path to exercise.
 if(GPU_TARGETS MATCHES "gfx936")
     add_executable(tile_example_grouped_gemm_c_api_tn_logical_k_tail_smoke EXCLUDE_FROM_ALL
-        grouped_gemm_c_api_tn_logical_k_tail_smoke.cpp
+        tests/grouped_gemm_c_api_tn_logical_k_tail_smoke.cpp
     )
     target_link_libraries(tile_example_grouped_gemm_c_api_tn_logical_k_tail_smoke
         PRIVATE ck_tile_hcu_grouped_gemm)
@@ -491,7 +593,7 @@ endif()
 # family: NN -> v7, TN -> v8, NT -> WASP.
 if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
     add_executable(tile_example_grouped_gemm_fused_test EXCLUDE_FROM_ALL
-        grouped_gemm_fused_test.cpp)
+        tests/grouped_gemm_fused_test.cpp)
     target_include_directories(tile_example_grouped_gemm_fused_test
         PRIVATE ${CMAKE_CURRENT_LIST_DIR})
     target_compile_definitions(tile_example_grouped_gemm_fused_test
@@ -545,7 +647,7 @@ endif()
 # Host-only Phase-1 selector/contract test. This target deliberately does not
 # link a grouped-GEMM provider, so adding it cannot alter a device launch.
 add_executable(tile_example_grouped_gemm_selector_test EXCLUDE_FROM_ALL
-    grouped_gemm_selector_test.cpp
+    tests/grouped_gemm_selector_test.cpp
 )
 add_test(NAME tile_example_grouped_gemm_selector_test
     COMMAND $<TARGET_FILE:tile_example_grouped_gemm_selector_test>)
@@ -555,7 +657,7 @@ set_tests_properties(tile_example_grouped_gemm_selector_test
 # Host-only quant contract/selector test. It covers the reported gfx938
 # group-count-sensitive cases without linking or launching a device provider.
 add_executable(tile_example_grouped_gemm_quant_selector_test EXCLUDE_FROM_ALL
-    grouped_gemm_quant_selector_test.cpp)
+    tests/grouped_gemm_quant_selector_test.cpp)
 add_test(NAME tile_example_grouped_gemm_quant_selector_test
     COMMAND $<TARGET_FILE:tile_example_grouped_gemm_quant_selector_test>)
 set_tests_properties(tile_example_grouped_gemm_quant_selector_test
@@ -569,7 +671,7 @@ add_custom_target(tile_example_grouped_gemm_quant_device_args_c_header_smoke
             -Werror
             -I${PROJECT_SOURCE_DIR}/include
             -c
-            ${CMAKE_CURRENT_LIST_DIR}/grouped_gemm_quant_device_args_c_header_smoke.c
+            ${CMAKE_CURRENT_LIST_DIR}/tests/grouped_gemm_quant_device_args_c_header_smoke.c
             -o
             ${CMAKE_CURRENT_BINARY_DIR}/grouped_gemm_quant_device_args_c_header_smoke.o
     COMMENT "Compiling quant grouped-GEMM device-args public header as C11"
@@ -585,12 +687,12 @@ add_custom_target(tile_example_grouped_gemm_device_args_c_header_smoke
             -Werror
             -I${PROJECT_SOURCE_DIR}/include
             -fsyntax-only
-            ${CMAKE_CURRENT_LIST_DIR}/grouped_gemm_device_args_c_header_smoke.c
+            ${CMAKE_CURRENT_LIST_DIR}/tests/grouped_gemm_device_args_c_header_smoke.c
     COMMENT "Compiling grouped-GEMM device-args v1 header as pure C11"
     VERBATIM)
 
 add_executable(tile_example_grouped_gemm_device_args_query_test EXCLUDE_FROM_ALL
-    grouped_gemm_device_args_query_test.cpp)
+    tests/grouped_gemm_device_args_query_test.cpp)
 ck_tile_hcu_grouped_gemm_apply_default_route_disables(
     tile_example_grouped_gemm_device_args_query_test)
 target_link_libraries(tile_example_grouped_gemm_device_args_query_test
@@ -605,7 +707,7 @@ set_tests_properties(tile_example_grouped_gemm_device_args_query_test
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;selector")
 
 add_executable(tile_example_grouped_gemm_device_args_smoke EXCLUDE_FROM_ALL
-    grouped_gemm_device_args_smoke.cpp)
+    tests/grouped_gemm_device_args_smoke.cpp)
 target_link_libraries(tile_example_grouped_gemm_device_args_smoke
     PRIVATE ck_tile_hcu_grouped_gemm)
 if(HCU_GROUPED_GEMM_RDC_BUILD)
@@ -618,7 +720,7 @@ set_tests_properties(tile_example_grouped_gemm_device_args_smoke
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;correctness;smoke")
 
 add_executable(tile_example_grouped_gemm_fp32_accumulate_test EXCLUDE_FROM_ALL
-    grouped_gemm_fp32_accumulate_test.cpp)
+    tests/grouped_gemm_fp32_accumulate_test.cpp)
 target_link_libraries(tile_example_grouped_gemm_fp32_accumulate_test
     PRIVATE ck_tile_hcu_grouped_gemm)
 add_test(NAME tile_example_grouped_gemm_fp32_accumulate_test
@@ -630,7 +732,7 @@ set_tests_properties(tile_example_grouped_gemm_fp32_accumulate_test
 # 运行时只选择 CK 已经预编译的 stable InstanceId。BLAS 通过 dlopen 加载，
 # 可指定 hipBLASLt 安装根目录或单个 ELF，不把某个 BLAS 安装路径写死进 CK。
 add_executable(tile_example_grouped_gemm_device_args_benchmark EXCLUDE_FROM_ALL
-    grouped_gemm_device_args_benchmark.cpp)
+    benchmarks/grouped_gemm_device_args_benchmark.cpp)
 target_link_libraries(tile_example_grouped_gemm_device_args_benchmark
     PRIVATE ck_tile_hcu_grouped_gemm ${CMAKE_DL_LIBS})
 
@@ -644,6 +746,46 @@ endif()
 if(CK_GROUPED_GEMM_HIPBLASLT_ROOT)
     target_include_directories(tile_example_grouped_gemm_device_args_benchmark SYSTEM
         PRIVATE "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/include")
+endif()
+
+add_executable(tile_example_grouped_gemm_w8a8_int8_nt_selector_test EXCLUDE_FROM_ALL
+    tests/grouped_gemm_w8a8_int8_nt_selector_test.cpp)
+add_test(NAME tile_example_grouped_gemm_w8a8_int8_nt_selector_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_w8a8_int8_nt_selector_test>)
+set_tests_properties(tile_example_grouped_gemm_w8a8_int8_nt_selector_test
+    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;w8a8_int8_nt;selector")
+
+add_executable(tile_example_grouped_gemm_benchmark EXCLUDE_FROM_ALL
+    benchmarks/grouped_gemm_benchmark.cpp)
+target_link_libraries(tile_example_grouped_gemm_benchmark
+    PRIVATE ck_tile_hcu_grouped_gemm ${CMAKE_DL_LIBS})
+if(CK_GROUPED_GEMM_HIPBLASLT_ROOT)
+    target_include_directories(tile_example_grouped_gemm_benchmark SYSTEM
+        PRIVATE "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/include")
+endif()
+
+add_executable(tile_example_grouped_gemm_wasp_traversal_test EXCLUDE_FROM_ALL
+    tests/grouped_gemm_wasp_traversal_test.cpp)
+add_test(NAME tile_example_grouped_gemm_wasp_traversal_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_wasp_traversal_test>)
+set_tests_properties(tile_example_grouped_gemm_wasp_traversal_test
+    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;wasp")
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
+    add_executable(tile_example_grouped_gemm_small_m_test EXCLUDE_FROM_ALL
+        tests/grouped_gemm_small_m_test.cpp)
+    target_compile_options(tile_example_grouped_gemm_small_m_test PRIVATE ${HCU_GROUPED_GEMM_BF16_NT_CODEGEN})
+    add_test(NAME tile_example_grouped_gemm_small_m_test
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_small_m_test>)
+    set_tests_properties(tile_example_grouped_gemm_small_m_test
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;small_m;correctness")
+    add_executable(tile_example_grouped_gemm_small_m_capi_test EXCLUDE_FROM_ALL
+        tests/grouped_gemm_small_m_capi_test.cpp)
+    target_link_libraries(tile_example_grouped_gemm_small_m_capi_test
+        PRIVATE ck_tile_hcu_grouped_gemm)
+    add_test(NAME tile_example_grouped_gemm_small_m_capi_test
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_small_m_capi_test>)
+    set_tests_properties(tile_example_grouped_gemm_small_m_capi_test
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;small_m;device_args;correctness")
 endif()
 
 # CTest 仅覆盖 CK device-args 小 shape；系统 BLAS 路径和性能矩阵由用户显式运行，

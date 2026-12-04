@@ -165,7 +165,69 @@ int launch_registry_candidate(ck_tile::GroupedGemmInstanceId instance_id,
     // entries (see dispatch_registry_candidate), so reaching this switch with
     // one of them is a caller error and falls through to unsupported.
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn:
-    case ck_tile::GroupedGemmInstanceId::v8_bf16_tn: break;
+    case ck_tile::GroupedGemmInstanceId::v8_bf16_tn:
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256:
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp:
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_small_m:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_m01_8:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m128:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m64:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_a_noslc:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_a_noslc_m01_8:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_drain:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k32:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_square128:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k32n64:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_cache_m01_5:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_cache_noslc_m01_5:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail128:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k32_steady:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k16_steady:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail256:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_noslc:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_swizzle:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_swizzle_noslc:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wasp_k64:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wasp_k64_slc:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_packed_tail:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wave_aligned:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_128x64_k32:
+    case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_128x128_k32:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_depth8:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_direct_main_xor:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_direct_main_early:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_direct_main_both:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_direct_short_xor:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_direct_short_early:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_direct_short_both:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k16_d4:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k16_d8:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k32_d4:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k32_d5:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k32_a2_b3:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k32_d4_w8:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k32_a2_b3_phase:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k32_d4_w8_phase:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k64_d2:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_k64_d2_w8:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_n256_k32_d2_w8:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_n256_k32_d3_w8:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_n256_b_reuse_d2:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_coop_n256_b_reuse_d3:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_low_lds_n128_d2:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_low_lds_n128_d2_w4:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_shared_k16_d4:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_shared_k16_d8:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_shared_k32_d4:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_short_shared:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_mainline_d4:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_mainline_d8:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_mainline_serial:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_short_n64:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_short_n32:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_wave:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_bvector2:
+    case ck_tile::GroupedGemmInstanceId::bf16_nn_decode_bvector4: break;
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY_GFX936)
     case ck_tile::GroupedGemmInstanceId::gfx936_v3_256_m_only_padding:
         if(layout == ck_tile::GroupedGemmLayout::nt)
