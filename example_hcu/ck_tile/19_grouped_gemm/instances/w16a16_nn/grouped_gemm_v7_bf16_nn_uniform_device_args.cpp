@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_uniform_launch.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_tile_pipeline.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_swizzle_policy.hpp"
 
 // --- grouped_gemm_v7_bf16_nn_device_args.cpp ---
 namespace v7_tu_0 {
@@ -611,5 +612,75 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_packed_tail_device_args(
         total_256_blocks);
     ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
     return 0;
+}
+namespace {
+
+template<int MTiles, int NTiles, int K>
+struct DensePackedKernel : GroupedGemmV7PackedTailKernel
+{
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        constexpr int tiles_per_group = MTiles * NTiles;
+        const int block = ck_tile::get_block_1d_id();
+        const int group = block / tiles_per_group;
+        int tile = block % tiles_per_group;
+        int row = 0;
+        int col = tile;
+        if constexpr(MTiles > 1)
+        {
+            constexpr int strip_rows  = 5;
+            constexpr int strip_tiles = strip_rows * NTiles;
+            // Continue the strip phase across groups. Reverse alternate strips so that the
+            // last B columns of one strip are consumed first in the next strip.
+            tile = (tile + (group * tiles_per_group) % strip_tiles) % tiles_per_group;
+            const auto mapped = v7_swizzle_launch::map_tile_2d_swizzle(
+                tile, MTiles, NTiles, strip_rows, NTiles, 1);
+            row = mapped.m;
+            col = (row / strip_rows) % 2 == 0 ? mapped.n : NTiles - 1 - mapped.n;
+        }
+        const auto* descs = reinterpret_cast<const TransKernelArg*>(
+            ck_tile::cast_pointer_to_generic_address_space(args));
+        const auto& d = descs[group].group_karg;
+        ck_tile::V7UniformTileParams p{};
+        p.a_ptr = d.as_ptr[0];
+        p.b_ptr = d.bs_ptr[0];
+        p.d_ptr = d.e_ptr;
+        p.m = MTiles * 256;
+        p.n = NTiles * 256;
+        p.k = K;
+        p.a_stride = d.stride_As[0];
+        p.b_stride = d.stride_Bs[0];
+        p.d_stride = d.stride_E;
+        p.m_start = row * 256;
+        p.n_start = col * 256;
+        using Pipeline = ck_tile::GemmPipelineV7CacheNoSlc<Problem256, ck_tile::V7UniformKind::NN>;
+        typename Pipeline::AccTile acc;
+        Pipeline{}.run_tile(p, acc, nullptr);
+        PackedBf16Store<typename Pipeline::G, typename Pipeline::AccTile>::store_tile(p, acc);
+    }
+};
+
+template<int MTiles, int NTiles, int K>
+int launch_dense_packed(void* args, int groups, hipStream_t stream)
+{
+    using Kernel = DensePackedKernel<MTiles, NTiles, K>;
+    const auto kernel = ck_tile::make_kernel<512, 1>(
+        Kernel{}, dim3(groups * MTiles * NTiles), Kernel::BlockSize(), Kernel::GetSmemSize(),
+        ck_tile::cast_pointer_to_constant_address_space(args));
+    ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
+    return 0;
+}
+} // namespace
+
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_packed_device_args(
+    void* args, int groups, hipStream_t stream)
+{
+    return launch_dense_packed<1, 16, 1536>(args, groups, stream);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_packed_device_args(
+    void* args, int groups, hipStream_t stream)
+{
+    return launch_dense_packed<64, 16, 7168>(args, groups, stream);
 }
 } // namespace v7_tu_6

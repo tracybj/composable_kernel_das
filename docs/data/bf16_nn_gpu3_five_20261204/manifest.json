@@ -1,0 +1,65 @@
+{
+  "build_type": "Release",
+  "arch": "gfx936",
+  "physical_gpu": 3,
+  "pci": "0000:77:00.0",
+  "timing_stream": "HIP default",
+  "warmup": 10,
+  "samples": 3,
+  "launches_per_sample": 20,
+  "include_args_build": 0,
+  "begin": "2026-12-04T20:41:27+08:00",
+  "baseline_revision": "fe672e5f90dcf686c919795747c50aa2eb1a9bad",
+  "baseline_binary_sha256": "30d5d1df2e371ed538ff515afe8f085b087f81c218374090dd29db3123efd32f",
+  "binaries": {
+    "prove_release5": "de28c7b2f48acc488a6a8f292490da09edbefcb19e8f907a4f4da2d3aa677309",
+    "prove_release6": "4f014a9644d559d5278e9b85a1d2114f825d91eab593e187a71723920cdc7e8d"
+  },
+  "blas_csv_sha256": {
+    "Matmul": "fb85a9b4f8cbd0f1afb757150ff841c2e34752b566d6ac631baf8935477f4e1b",
+    "GroupGEMM": "2e6d081dd8e2d300fd61ab31cf323430f006c36ddb404881681800743cd73070"
+  },
+  "blas_ref_sha256": "05524e5b1032409d3b4ba3926e26a4e989f2cccb4b867e0f1a2cfaa1e63ed5a5",
+  "batches": {
+    "prove_release5": [
+      "2026-12-04T21:23:45.095001+08:00",
+      "2026-12-04T21:30:47.705509+08:00"
+    ],
+    "prove_release6": [
+      "2026-12-04T21:38:13.422751+08:00",
+      "2026-12-04T21:45:29.291118+08:00"
+    ],
+    "bounds_release6": [
+      "2026-12-04T21:34:24.471407+08:00",
+      "2026-12-04T21:47:46.873000+08:00"
+    ],
+    "graph_probe": [
+      "2026-12-04T21:45:40.831425+08:00",
+      "2026-12-04T21:46:40.469145+08:00"
+    ],
+    "reduction_accuracy": [
+      "2026-12-04T21:45:29.597780+08:00",
+      "2026-12-04T21:45:31.429030+08:00"
+    ]
+  },
+  "results_sha256": "4a62e6a861b7bc7f7d64fa8fc26383ef6db97eccafe3a83f2ae961b016ab1843",
+  "rounds_sha256": "d6ed6e1912074c4d04d3b35ed2dad9e4ec515b9722de080dcf7db5fda86e79b0",
+  "source_files_sha256": {
+    "example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args.cpp": "c500656413bfa4fd9f131d1c179269c42c511896740c7a59b3d7f51272aa5f60",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_v7_bf16_nn_uniform_device_args.cpp": "72e823cc7cbdaa122bb2d52de7124c33bc901ec8704a058ebb5cd073661cddcf",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_v7_bf16_nn_small_m_k16_device_args.cpp": "f04a60dd6a75adb49d9b10d63d9ebf94d04b3e6222fdf7e8857fa5fcfdf85bc3",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_v7_bf16_nn_small_m_k32_device_args.cpp": "302025b6d513691ce1e6e90b9e71fe86e41a6b303634f462b25783ef46e910f8",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_bf16_nn_decode_cooperative_device_args.cpp": "77962108f16c75b77e69d4bf528d259fee0cb22d04b53d4adb82ddc3e65ea0a4",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_bf16_nn_tuned_schedules.hpp": "9351db537cca44f5f87215690f0395a4956be4a9202c56c8cee22a93c5df393d",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_bf16_nn_tuned_entries.inc": "eec6e8bc7caf307a847939e895d7dd064a343c41b1270a7de7e5242c1967df5c"
+  },
+  "baseline_source_files_sha256": {
+    "example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args.cpp": "b6e1e84124b2ff3fe5ca0fc2ad40aa839f432639bab914e959efde8db19fd129",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_v7_bf16_nn_uniform_device_args.cpp": "d90bfe379ff8564054c085d51a1f07f506a69a9fe370e157b3a13a9780f50070",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_v7_bf16_nn_small_m_k16_device_args.cpp": "46594c16915b0d0521e00b1f738ea5975b42f19bf94805cac759c11e1a696398",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_v7_bf16_nn_small_m_k32_device_args.cpp": "65aee3d2e12666dc97fe3993a2fde03ff15db286cdd9dadb05e1f41e6454d927",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_bf16_nn_decode_cooperative_device_args.cpp": "f2c73ec263c8082fd0b8f237230fbd91313e42bac87226d8585384503f794bac"
+  },
+  "last_gpu_gate": "2026-12-04T21:47:46.873000+08:00",
+  "physical_blas_baseline_gpu": 0
+}

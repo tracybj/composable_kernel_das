@@ -463,3 +463,64 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_device
         device_args, group_count, tile_slots, tiles_per_group, stream);
 }
 } // namespace v7_tu_4
+
+namespace {
+// CK_TILE_CONSTANT_ADDRESS_SPACE expands to these CK Tile names.
+using ck_tile::address_space_enum;
+using ck_tile::safe_underlying_type_t;
+
+struct HalfMPackedKernel
+{
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    using Bf16 = ck_tile::bf16_t;
+    using Problem = typename ck_tile_v7_launch_detail::V7ProblemOf<
+        GemmConfigV7SmallExperiment<5>, Row, Row, Row, Bf16, Bf16, float, Bf16>::Problem;
+
+    template<bool Compact>
+    CK_TILE_DEVICE static void compute(ck_tile::V7UniformTileParams p)
+    {
+        using Pipeline = ck_tile::GemmPipelineV7M128K32<
+            Problem, 128, false, Compact ? 4096 : 0, Compact ? 2048 : 0, 128>;
+        typename Pipeline::AccTile acc;
+        Pipeline{}.run_tile(p, acc, nullptr);
+        // All four waves must release the shared input ring before the two output waves reuse LDS.
+        ck_tile::v7u::wait_all_buffer_data_arrived<true>(0);
+        if(threadIdx.x < 2 * Pipeline::G::kWaveSize)
+            ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<typename Pipeline::G,
+                typename Pipeline::AccTile>::store_tile(p, acc, nullptr);
+    }
+
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        const int block = ck_tile::get_block_1d_id();
+        const auto* descs = reinterpret_cast<const ck_tile::GemmTransKernelArgImpl<0>*>(
+            ck_tile::cast_pointer_to_generic_address_space(args));
+        const auto& d = descs[block / 16].group_karg;
+        ck_tile::V7UniformTileParams p{};
+        p.a_ptr = d.as_ptr[0];
+        p.b_ptr = d.bs_ptr[0];
+        p.d_ptr = d.e_ptr;
+        p.m = 64;
+        p.n = 2048;
+        p.k = 4096;
+        p.a_stride = d.stride_As[0];
+        p.b_stride = d.stride_Bs[0];
+        p.d_stride = d.stride_E;
+        p.n_start = (block % 16) * 128;
+        if(p.a_stride == 4096 && p.b_stride == 2048)
+            compute<true>(p);
+        else
+            compute<false>(p);
+    }
+};
+} // namespace
+
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_half_m_packed_device_args(
+    void* args, int groups, hipStream_t stream)
+{
+    const auto kernel = ck_tile::make_kernel<256, 1>(
+        HalfMPackedKernel{}, dim3(groups * 16), dim3(256), 65536,
+        ck_tile::cast_pointer_to_constant_address_space(args));
+    ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
+    return 0;
+}
