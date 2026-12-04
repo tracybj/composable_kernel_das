@@ -616,10 +616,37 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_packed_tail_device_args(
 }
 namespace {
 
+// 64 x 16 tiles form twelve full 5-row strips and one 4-row strip.
+CK_TILE_HOST_DEVICE constexpr v7_swizzle_launch::V7NnTileCoord map_serpentine_64x16(unsigned tile)
+{
+    // On [0, 1023] and [0, 79], these bounded reciprocals give exact /80 and /5.
+    const unsigned strip = (tile * 205u) >> 14;
+    const unsigned local = tile - strip * 80u;
+    const unsigned full_col = (local * 205u) >> 10;
+    const unsigned tail_col = local >> 2;
+    const unsigned full_row = local - 5u * full_col;
+    const int row = static_cast<int>(strip * 5u + (strip == 12u ? (local & 3u) : full_row));
+    const unsigned col = strip == 12u ? tail_col : full_col;
+    return {row, static_cast<int>(col ^ ((strip & 1u) * 15u))};
+}
+
+static_assert([] {
+    for(int tile = 0; tile < 64 * 16; ++tile)
+    {
+        const auto coord = map_serpentine_64x16(tile);
+        const auto ref = v7_swizzle_launch::map_tile_2d_swizzle(tile, 64, 16, 5, 16, 1);
+        if(coord.m != ref.m || coord.n != ((ref.m / 5) % 2 ? 15 - ref.n : ref.n))
+            return false;
+    }
+    return true;
+}());
+
 template<int MTiles, int NTiles, int K>
 struct DensePackedKernel : GroupedGemmV7PackedTailKernel
 {
-    template<bool DirectStore>
+    static constexpr int kTilesPerGroup = MTiles * NTiles;
+
+    template<bool DirectStore, bool FourStageDrain = false>
     CK_TILE_DEVICE static void compute(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args)
     {
         constexpr int tiles_per_group = MTiles * NTiles;
@@ -628,7 +655,16 @@ struct DensePackedKernel : GroupedGemmV7PackedTailKernel
         int tile = block % tiles_per_group;
         int row = 0;
         int col = tile;
-        if constexpr(MTiles > 1)
+        if constexpr(FourStageDrain)
+        {
+            static_assert(MTiles == 64 && NTiles == 16 && !DirectStore);
+            constexpr int strip_tiles = 5 * NTiles;
+            const unsigned t = static_cast<unsigned>(tile + (group * tiles_per_group) % strip_tiles);
+            const auto mapped = map_serpentine_64x16(t & (tiles_per_group - 1));
+            row = mapped.m;
+            col = mapped.n;
+        }
+        else if constexpr(MTiles > 1)
         {
             constexpr int strip_rows  = 5;
             constexpr int strip_tiles = strip_rows * NTiles;
@@ -658,7 +694,10 @@ struct DensePackedKernel : GroupedGemmV7PackedTailKernel
         using Pipeline =
             ck_tile::GemmPipelineV7CacheNoSlc<Problem256, ck_tile::V7UniformKind::NN, DirectStore>;
         typename Pipeline::AccTile acc;
-        Pipeline{}.run_tile(p, acc, nullptr);
+        if constexpr(FourStageDrain)
+            Pipeline::template run_fixed_k_tile<K>(p, acc, nullptr);
+        else
+            Pipeline{}.run_tile(p, acc, nullptr);
         if constexpr(DirectStore)
         {
             // Reversed MMAC operands place adjacent output columns in adjacent lanes.
@@ -685,13 +724,20 @@ struct DenseDirectStoreKernel : DensePackedKernel<MTiles, NTiles, K>
     }
 };
 
-template<int MTiles, int NTiles, int K, bool DirectStore = false>
+template<int MTiles, int NTiles, int K>
+struct DenseFourStageDrainKernel : DensePackedKernel<MTiles, NTiles, K>
+{
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        DensePackedKernel<MTiles, NTiles, K>::template compute<false, true>(args);
+    }
+};
+
+template <typename Kernel>
 int launch_dense_packed(void* args, int groups, hipStream_t stream)
 {
-    using Kernel = std::conditional_t<DirectStore, DenseDirectStoreKernel<MTiles, NTiles, K>,
-                                      DensePackedKernel<MTiles, NTiles, K>>;
     const auto kernel = ck_tile::make_kernel<512, 1>(
-        Kernel{}, dim3(groups * MTiles * NTiles), Kernel::BlockSize(), Kernel::GetSmemSize(),
+        Kernel{}, dim3(groups * Kernel::kTilesPerGroup), Kernel::BlockSize(), Kernel::GetSmemSize(),
         ck_tile::cast_pointer_to_constant_address_space(args));
     ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
     return 0;
@@ -701,18 +747,24 @@ int launch_dense_packed(void* args, int groups, hipStream_t stream)
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_packed_device_args(
     void* args, int groups, hipStream_t stream)
 {
-    return launch_dense_packed<1, 16, 1536>(args, groups, stream);
+    return launch_dense_packed<DensePackedKernel<1, 16, 1536>>(args, groups, stream);
 }
 
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_direct_device_args(
     void* args, int groups, hipStream_t stream)
 {
-    return launch_dense_packed<1, 16, 1536, true>(args, groups, stream);
+    return launch_dense_packed<DenseDirectStoreKernel<1, 16, 1536>>(args, groups, stream);
 }
 
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_packed_device_args(
     void* args, int groups, hipStream_t stream)
 {
-    return launch_dense_packed<64, 16, 7168>(args, groups, stream);
+    return launch_dense_packed<DensePackedKernel<64, 16, 7168>>(args, groups, stream);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_four_stage_device_args(
+    void* args, int groups, hipStream_t stream)
+{
+    return launch_dense_packed<DenseFourStageDrainKernel<64, 16, 7168>>(args, groups, stream);
 }
 } // namespace v7_tu_6

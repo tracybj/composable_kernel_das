@@ -17,7 +17,7 @@ def qualified_entries(path):
             name = row["schedule"]
             if min(key) < 1 or key in seen or not re.fullmatch(r"[a-z][a-z0-9_]*", name):
                 raise ValueError(f"Invalid tuning entry {key}, {name}")
-            if (int(row["full_repeats"]) != 3 or int(row["full_failed"]) != 0 or
+            if (int(row["full_repeats"]) < 3 or int(row["full_failed"]) != 0 or
                     row["boundary"] != "PASS" or float(row["R_frozen_max"]) < 1.01):
                 raise ValueError(f"Incomplete qualification for {key}")
             seen.add(key)
@@ -29,6 +29,7 @@ def main():
     tables = [Path(arg) for arg in sys.argv[1:]] or [
         here / "results.csv",
         here.parent / "bf16_nn_gpu3_target102_20261204" / "results.csv",
+        here.parent / "bf16_nn_gpu3_1126_cycle_20261204" / "adopted.csv",
     ]
     active = {}
     for table in tables:

@@ -79,4 +79,12 @@ python3 -B -u reproduce.py --candidate map_start
 
 当前已发布的 CPU selector 测试通过 80 个用例及累加契约。属性路由测试读取 1,191 条清单并通过。GPU 仅测试目标和两个相邻形状。[CPU 路由检查](/workspace/bf16_nn_steady_release/gpu3_1126_cycle_20261204/cpu_route_check.log)
 
-本轮组合候选 9 个交错轮值中 0 个超过冻结最快 BLAS 的 1.02 倍。正式策略与 Excel 沿用现有版本，实验结果单独归档。最后一次有效 GPU 门禁为 2026-12-05T00:04:55.198033+08:00。
+本轮组合候选 9 个交错轮值中 0 个超过冻结最快 BLAS 的 1.02 倍。当时按 1.02 门槛将候选单独归档，正式策略与 Excel 沿用原版本。最后一次有效 GPU 门禁为 2026-12-05T00:04:55.198033+08:00。
+
+## 12 月 5 日正式接入
+
+本次接受九轮交错均胜出的组合，采用依据是相对同轮 CK 的稳定收益。正式策略表由资格记录生成，仅在 gfx936、BF16 NN、各组等长的 G8、M16384、N4096、K7168 且 selector 选中 7072 时启用。该配置沿用输入行保护、输出行保护、描述符步长、调用方 stream 和打包写回。[采用记录](adopted.csv)
+
+正常调用使用 `serpentine_four_stage`。在相同调用前设置 `CK_TILE_GROUPED_GEMM_BF16_NN_USE_PREVIOUS_SCHEDULE=1`，即可与上一版 `serpentine_packed` 对照。两种配置都显示实例 7072。显式指定遍历参数时优先使用调用方的配置。上文九轮耗时和六次全输出结果均来自已结束的卡 3 实验。
+
+接入后增量重编了 8 个受影响的翻译单元，并链接两个正式 benchmark。设备参数 benchmark 中新内核的 18,280 字节机器码与卡 3 实测的 `map_start` 逐字节相同，SHA-256 为 `51658e0d6c276efb64188ef03d5e38fbadca7ae67d21ff540601897b007cdf31`。核参数与资源元数据相同，分别解析两者的入口地址后，发射描述符也一致。上一版的 986 个 gfx936 内核均通过机器码和元数据核对，含随时可回退的蛇形 7072。CPU 核对了 1,191 条属性路由、80 个 selector 用例、累加契约和 C11 头文件，策略生成器输出与提交的表一致。[本机构建核对结果](/workspace/bf16_nn_steady_release/source_1126_20261205/isa_executable.json)

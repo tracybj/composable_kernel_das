@@ -157,6 +157,7 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_k32_d4_slcb_device_a
     void*, int, hipStream_t, std::uint64_t, int, int, int, int);
 #endif
 
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_four_stage_device_args(void*, int, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_packed_device_args(void*, int, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_packed_device_args(void*, int, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_direct_device_args(void*, int, hipStream_t);
@@ -1565,8 +1566,16 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
         {
             // Preserve a caller's explicit swizzle selection for this provider.
             const char* override_value = std::getenv("CK_TILE_GROUPED_GEMM_BF16_V7_NN_SWIZZLE_SPEC");
-            if(tuned_schedule() == Schedule::serpentine_packed && (!override_value || !*override_value))
-                return ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_packed_device_args(device_args, groups, stream);
+            if(!override_value || !*override_value)
+            {
+                const auto schedule = tuned_schedule();
+                if(schedule == Schedule::serpentine_four_stage)
+                    return ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_four_stage_device_args(
+                        device_args, groups, stream);
+                if(schedule == Schedule::serpentine_packed)
+                    return ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_packed_device_args(
+                        device_args, groups, stream);
+            }
             auto spec = v7_swizzle_launch::select_v7_nn_swizzle_spec(
                 problem.m.extent, problem.n.extent, problem.k.extent, launch.num_cu);
             v7_swizzle_launch::V7NnSwizzleSpec override_spec{};
