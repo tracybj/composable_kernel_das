@@ -159,7 +159,9 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_k32_d4_slcb_device_a
 
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_packed_device_args(void*, int, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_packed_device_args(void*, int, hipStream_t);
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_direct_device_args(void*, int, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_half_m_packed_device_args(void*, int, hipStream_t);
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_half_m_direct_device_args(void*, int, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_last_n_split_k_device_args(void*, int, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_device_args(
     void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
@@ -1635,8 +1637,12 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
 #endif
         break;
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_a_noslc_m01_8:
+    {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        if(tuned_schedule() == Schedule::single_m_packed)
+        const auto schedule = tuned_schedule();
+        if(schedule == Schedule::single_m_direct)
+            return ck_tile_hcu_grouped_gemm_bf16_nn_single_m_direct_device_args(device_args, groups, stream);
+        if(schedule == Schedule::single_m_packed)
             return ck_tile_hcu_grouped_gemm_bf16_nn_single_m_packed_device_args(device_args, groups, stream);
         if(dtype == ck_tile::GroupedGemmDataType::bf16 && layout == ck_tile::GroupedGemmLayout::nn)
             return ck_tile_hcu_grouped_gemm_v7_bf16_nn_a_noslc_m01_8_device_args(
@@ -1645,6 +1651,7 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
                 v7_uniform_launch::tiles_per_group(problem));
 #endif
         break;
+    }
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_cache_m01_5:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
         if(dtype == ck_tile::GroupedGemmDataType::bf16 && layout == ck_tile::GroupedGemmLayout::nn)
@@ -1983,8 +1990,12 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
 #endif
         break;
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_128x128_k32:
+    {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        if(tuned_schedule() == Schedule::half_m_packed)
+        const auto schedule = tuned_schedule();
+        if(schedule == Schedule::half_m_direct)
+            return ck_tile_hcu_grouped_gemm_bf16_nn_half_m_direct_device_args(device_args, groups, stream);
+        if(schedule == Schedule::half_m_packed)
             return ck_tile_hcu_grouped_gemm_bf16_nn_half_m_packed_device_args(device_args, groups, stream);
         if(dtype == ck_tile::GroupedGemmDataType::bf16 && layout == ck_tile::GroupedGemmLayout::nn)
         {
@@ -2025,6 +2036,7 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
         }
 #endif
         break;
+    }
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k32n64:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
         if(dtype == ck_tile::GroupedGemmDataType::bf16 && layout == ck_tile::GroupedGemmLayout::nn)

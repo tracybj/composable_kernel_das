@@ -218,6 +218,16 @@ CK_TILE_DEVICE vec4_fp32 mmac_bf16(const vec4_bf16& a, const vec4_bf16& b, const
     return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
 }
 
+// Reversing the instruction operands transposes the accumulator fragment across lanes.
+template<bool TransposeMmac>
+CK_TILE_DEVICE vec4_fp32 mmac_bf16(const vec4_bf16& a, const vec4_bf16& b, const vec4_fp32& c)
+{
+    if constexpr(TransposeMmac)
+        return mmac_bf16(b, a, c);
+    else
+        return mmac_bf16(a, b, c);
+}
+
 using buffer_rsrc_t = int32_t __attribute__((ext_vector_type(4)));
 
 // Buffer resource descriptor. STRIDE is the CACHE_SWIZZLE rotation period (bit

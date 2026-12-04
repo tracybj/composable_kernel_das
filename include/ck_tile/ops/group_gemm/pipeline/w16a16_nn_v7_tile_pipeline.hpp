@@ -11,7 +11,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wold-style-cast"
 namespace ck_tile {
-template <typename Problem, V7UniformKind kKind>
+template <typename Problem, V7UniformKind kKind, bool TransposeMmac = false>
 struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7UniformGeometry, V7UniformAccTile>
 {
     using G       = V7UniformGeometry;
@@ -53,14 +53,14 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
     {
         // The pragma-unrolled loop body is written out for bank 0 so the MMAC
         // burst starts with a `s_setprio 3` as in the reference kernel.
-        acc.v[0] = v7u::mmac_bf16(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
+        acc.v[0] = v7u::mmac_bf16<TransposeMmac>(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
         v7u::set_prio<3>();
 #pragma unroll
         for(index_t i = 1; i < G::kMmacPerStage; ++i)
         {
             const index_t m = i / G::kNTilesPerWave;
             const index_t n = i % G::kNTilesPerWave;
-            acc.v[i]       = v7u::mmac_bf16(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
+            acc.v[i]       = v7u::mmac_bf16<TransposeMmac>(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
         }
         v7u::set_prio<1>();
     }
@@ -154,8 +154,8 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
 // instruction order, the waits and the ring arithmetic are the reference
 // kernels' (see the header note for what each one is worth).
 // ---------------------------------------------------------------------------
-template <typename Problem, V7UniformKind kKind>
-CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
+template <typename Problem, V7UniformKind kKind, bool TransposeMmac>
+CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind, TransposeMmac>::run_tile(
     const V7UniformTileParams& p, AccTile& acc, void* smem)
 {
     using namespace v7u_detail;
@@ -427,8 +427,9 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
 }
 
 // Compatibility names select policies; they are not independent pipelines.
-template <typename Problem, V7UniformKind kKind>
-using GemmPipelineV7CacheNoSlc = Bf16NNMatrixPipeline<Bf16NNScheduleV7CacheNoSlc<Problem, kKind>>;
+template <typename Problem, V7UniformKind kKind, bool TransposeMmac = false>
+using GemmPipelineV7CacheNoSlc =
+    Bf16NNMatrixPipeline<Bf16NNScheduleV7CacheNoSlc<Problem, kKind, TransposeMmac>>;
 
 } // namespace ck_tile
 #pragma clang diagnostic pop

@@ -476,21 +476,28 @@ struct HalfMPackedKernel
     using Problem = typename ck_tile_v7_launch_detail::V7ProblemOf<
         GemmConfigV7SmallExperiment<5>, Row, Row, Row, Bf16, Bf16, float, Bf16>::Problem;
 
-    template<bool Compact>
+    template<bool Compact, bool DirectStore>
     CK_TILE_DEVICE static void compute(ck_tile::V7UniformTileParams p)
     {
         using Pipeline = ck_tile::GemmPipelineV7M128K32<
-            Problem, 128, false, Compact ? 4096 : 0, Compact ? 2048 : 0, 128>;
+            Problem, 128, false, Compact ? 4096 : 0, Compact ? 2048 : 0, 128, DirectStore>;
         typename Pipeline::AccTile acc;
         Pipeline{}.run_tile(p, acc, nullptr);
-        // All four waves must release the shared input ring before the two output waves reuse LDS.
+        // All four waves finish the input ring. The first two own the 64 valid output rows.
         ck_tile::v7u::wait_all_buffer_data_arrived<true>(0);
         if(threadIdx.x < 2 * Pipeline::G::kWaveSize)
-            ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<typename Pipeline::G,
-                typename Pipeline::AccTile>::store_tile(p, acc, nullptr);
+        {
+            using Geometry = typename Pipeline::G;
+            using AccTile = typename Pipeline::AccTile;
+            using Epilogue = std::conditional_t<DirectStore,
+                ck_tile::GroupedGemmV7TransposedBf16Epilogue<Geometry, AccTile>,
+                ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<Geometry, AccTile>>;
+            Epilogue::store_tile(p, acc, nullptr);
+        }
     }
 
-    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    template<bool DirectStore>
+    CK_TILE_DEVICE static void run(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args)
     {
         const int block = ck_tile::get_block_1d_id();
         const auto* descs = reinterpret_cast<const ck_tile::GemmTransKernelArgImpl<0>*>(
@@ -508,19 +515,45 @@ struct HalfMPackedKernel
         p.d_stride = d.stride_E;
         p.n_start = (block % 16) * 128;
         if(p.a_stride == 4096 && p.b_stride == 2048)
-            compute<true>(p);
+            compute<true, DirectStore>(p);
         else
-            compute<false>(p);
+            compute<false, DirectStore>(p);
+    }
+
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        run<false>(args);
     }
 };
+
+struct HalfMDirectStoreKernel : HalfMPackedKernel
+{
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        run<true>(args);
+    }
+};
+
+template<typename Kernel>
+int launch_half_m(
+    void* args, int groups, hipStream_t stream)
+{
+    const auto kernel = ck_tile::make_kernel<256, 1>(
+        Kernel{}, dim3(groups * 16), dim3(256), 65536,
+        ck_tile::cast_pointer_to_constant_address_space(args));
+    ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
+    return 0;
+}
 } // namespace
 
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_half_m_packed_device_args(
     void* args, int groups, hipStream_t stream)
 {
-    const auto kernel = ck_tile::make_kernel<256, 1>(
-        HalfMPackedKernel{}, dim3(groups * 16), dim3(256), 65536,
-        ck_tile::cast_pointer_to_constant_address_space(args));
-    ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
-    return 0;
+    return launch_half_m<HalfMPackedKernel>(args, groups, stream);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_half_m_direct_device_args(
+    void* args, int groups, hipStream_t stream)
+{
+    return launch_half_m<HalfMDirectStoreKernel>(args, groups, stream);
 }

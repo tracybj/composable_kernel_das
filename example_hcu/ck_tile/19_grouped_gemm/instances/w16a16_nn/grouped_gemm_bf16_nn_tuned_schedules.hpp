@@ -11,8 +11,10 @@ enum class Schedule
 {
     original,
     single_m_packed,
+    single_m_direct,
     last_n_split_k,
     half_m_packed,
+    half_m_direct,
     serpentine_packed,
     single_row_batches
 };
@@ -44,7 +46,16 @@ inline Schedule lookup(const ck_tile::GroupedGemmProblem& p, ck_tile::GroupedGem
            p.n.extent == entry.n && p.k.extent == entry.k)
         {
             const char* disable = std::getenv("CK_TILE_GROUPED_GEMM_DISABLE_BF16_NN_TUNED_SCHEDULES");
-            return disable && disable[0] == '1' ? Schedule::original : entry.schedule;
+            if(disable && disable[0] == '1')
+                return Schedule::original;
+            if(entry.schedule == Schedule::single_m_direct || entry.schedule == Schedule::half_m_direct)
+            {
+                const char* packed = std::getenv("CK_TILE_GROUPED_GEMM_BF16_NN_USE_PREVIOUS_SCHEDULE");
+                if(packed && packed[0] == '1')
+                    return entry.schedule == Schedule::single_m_direct ? Schedule::single_m_packed
+                                                                       : Schedule::half_m_packed;
+            }
+            return entry.schedule;
         }
     }
     return Schedule::original;

@@ -3,6 +3,7 @@
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_uniform_launch.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_tile_pipeline.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_swizzle_policy.hpp"
+#include "ck_tile/ops/group_gemm/epilogue/w16a16_nn_decode_packed_epilogue.hpp"
 
 // --- grouped_gemm_v7_bf16_nn_device_args.cpp ---
 namespace v7_tu_0 {
@@ -618,7 +619,8 @@ namespace {
 template<int MTiles, int NTiles, int K>
 struct DensePackedKernel : GroupedGemmV7PackedTailKernel
 {
-    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    template<bool DirectStore>
+    CK_TILE_DEVICE static void compute(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args)
     {
         constexpr int tiles_per_group = MTiles * NTiles;
         const int block = ck_tile::get_block_1d_id();
@@ -653,17 +655,41 @@ struct DensePackedKernel : GroupedGemmV7PackedTailKernel
         p.d_stride = d.stride_E;
         p.m_start = row * 256;
         p.n_start = col * 256;
-        using Pipeline = ck_tile::GemmPipelineV7CacheNoSlc<Problem256, ck_tile::V7UniformKind::NN>;
+        using Pipeline =
+            ck_tile::GemmPipelineV7CacheNoSlc<Problem256, ck_tile::V7UniformKind::NN, DirectStore>;
         typename Pipeline::AccTile acc;
         Pipeline{}.run_tile(p, acc, nullptr);
-        PackedBf16Store<typename Pipeline::G, typename Pipeline::AccTile>::store_tile(p, acc);
+        if constexpr(DirectStore)
+        {
+            // Reversed MMAC operands place adjacent output columns in adjacent lanes.
+            ck_tile::v7u::wait_all_buffer_data_arrived<true>(0);
+            ck_tile::GroupedGemmV7TransposedBf16Epilogue<typename Pipeline::G,
+                typename Pipeline::AccTile>::store_tile(p, acc, nullptr);
+        }
+        else
+            PackedBf16Store<typename Pipeline::G, typename Pipeline::AccTile>::store_tile(p, acc);
+    }
+
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        compute<false>(args);
     }
 };
 
 template<int MTiles, int NTiles, int K>
+struct DenseDirectStoreKernel : DensePackedKernel<MTiles, NTiles, K>
+{
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        DensePackedKernel<MTiles, NTiles, K>::template compute<true>(args);
+    }
+};
+
+template<int MTiles, int NTiles, int K, bool DirectStore = false>
 int launch_dense_packed(void* args, int groups, hipStream_t stream)
 {
-    using Kernel = DensePackedKernel<MTiles, NTiles, K>;
+    using Kernel = std::conditional_t<DirectStore, DenseDirectStoreKernel<MTiles, NTiles, K>,
+                                      DensePackedKernel<MTiles, NTiles, K>>;
     const auto kernel = ck_tile::make_kernel<512, 1>(
         Kernel{}, dim3(groups * MTiles * NTiles), Kernel::BlockSize(), Kernel::GetSmemSize(),
         ck_tile::cast_pointer_to_constant_address_space(args));
@@ -676,6 +702,12 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_packed_device_args(
     void* args, int groups, hipStream_t stream)
 {
     return launch_dense_packed<1, 16, 1536>(args, groups, stream);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_single_m_direct_device_args(
+    void* args, int groups, hipStream_t stream)
+{
+    return launch_dense_packed<1, 16, 1536, true>(args, groups, stream);
 }
 
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_serpentine_packed_device_args(

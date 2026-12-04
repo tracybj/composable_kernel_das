@@ -1,0 +1,297 @@
+{
+  "gpu": 3,
+  "pci": "0000:77:00.0",
+  "arch": "gfx936",
+  "base_revision": "f1bab84a003658398556e54886b7c871b3d18d6d",
+  "base_binary_sha256": "4f014a9644d559d5278e9b85a1d2114f825d91eab593e187a71723920cdc7e8d",
+  "new_binary_sha256": "cc1759b6fd9507d4496d30569a4d871df6dd2da7e613f5bd6306373449fb2f1f",
+  "source_sha256": {
+    "example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args.cpp": "0d044c35cf51fcfff179e5efb9bc733057b451cb1c0e9d9a63e31aa0211d5b2d",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_bf16_nn_tuned_entries.inc": "76a1697aeeb276b39c813f9ddbd9e657335c35e4879f82eb6c666e2ea44ece86",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_bf16_nn_tuned_schedules.hpp": "1613b05b556c0a4f4353a78997f2dd545e4c09111e7b58c831236d830bf03de3",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_v7_bf16_nn_small_m_k16_device_args.cpp": "ed05ee90d57d3af2e0e309a1253a5ebd8f201fced59fab7b90fb1c44ac02e2d7",
+    "example_hcu/ck_tile/19_grouped_gemm/instances/w16a16_nn/grouped_gemm_v7_bf16_nn_uniform_device_args.cpp": "57708c0da74c009408171470c2785b3d7bbcfa356df8d96f16d2e928e15e6a2f",
+    "include/ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_uniform.hpp": "8607c39a847f994bb9b97fb5c8d5a828116625388d4a1e42822e1e1ef8486523",
+    "include/ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_small_m_k32_decode.hpp": "44c4d0416a9646d2afb21966b3b63dad7b426af6a1305abb01bc3cf878d4725d",
+    "include/ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_tile_pipeline.hpp": "366b2a403b5d83d6c2b470e462fd3c9c984dfbf489173fe53eab21062e14abe9"
+  },
+  "campaign_begin": "2026-12-04T20:41:27+08:00",
+  "continuation_begin": "2026-12-04T22:06:28+08:00",
+  "last_new_scheme": "2026-12-04T22:35:34+08:00",
+  "last_gpu_gate": "2026-12-04T22:41:57.986749+08:00",
+  "campaign_gpu_cutoff": "2026-12-04T23:11:27+08:00",
+  "campaign_deadline": "2026-12-04T23:41:27+08:00",
+  "timing": {
+    "warmup": 10,
+    "samples": 3,
+    "launches_per_sample": 20,
+    "include_args_build": 0,
+    "order": "ABBA/BAAB/ABBA",
+    "reference_gpu": 0
+  },
+  "build": {
+    "headers": [
+      "/gemm_pipeline_v7_uniform.hpp",
+      "/w16a16_nn_v7_tile_pipeline.hpp",
+      "/w16a16_nn_v7_small_m_k32_decode.hpp",
+      "/grouped_gemm_bf16_nn_tuned_schedules.hpp",
+      "/grouped_gemm_bf16_nn_tuned_entries.inc"
+    ],
+    "translation_units": [
+      "grouped_gemm_bf16_nn_decode_tile_order_device_args.cpp",
+      "grouped_gemm_device_args.cpp",
+      "grouped_gemm_v7_bf16_nn_small_m_k16_device_args.cpp",
+      "grouped_gemm_v7_bf16_nn_small_m_k32_device_args.cpp",
+      "grouped_gemm_v7_bf16_nn_swizzle_wasp_device_args.cpp",
+      "grouped_gemm_v7_bf16_nn_tail_device_args.cpp",
+      "grouped_gemm_v7_bf16_nn_uniform_device_args.cpp",
+      "grouped_gemm_v8_bf16_tn_device_args.cpp"
+    ],
+    "method": "Ninja recorded dependency closure + public benchmark links"
+  },
+  "frozen_sha256": {
+    "Matmul": "fb85a9b4f8cbd0f1afb757150ff841c2e34752b566d6ac631baf8935477f4e1b",
+    "GroupGEMM": "2e6d081dd8e2d300fd61ab31cf323430f006c36ddb404881681800743cd73070"
+  },
+  "frozen_csv": {
+    "GroupGEMM": "/workspace/BLASLt_GroupGEMM_BF16_NN_1178.csv",
+    "Matmul": "/workspace/BLASLt_Matmul_BF16_NN_1178.csv"
+  },
+  "worksheet_changes": [
+    [
+      "xl/worksheets/sheet2.xml",
+      "K222",
+      "0.613276005",
+      "0.60311627"
+    ],
+    [
+      "xl/worksheets/sheet2.xml",
+      "L222",
+      "252.119472138813",
+      "256.366525572258"
+    ],
+    [
+      "xl/worksheets/sheet2.xml",
+      "M222",
+      "1.01696412778057",
+      "1.03409529561121"
+    ],
+    [
+      "xl/worksheets/sheet2.xml",
+      "K800",
+      "0.81573701",
+      "0.812881085"
+    ],
+    [
+      "xl/worksheets/sheet2.xml",
+      "L800",
+      "84.2421955772241",
+      "84.538166779954"
+    ],
+    [
+      "xl/worksheets/sheet2.xml",
+      "M800",
+      "1.02002440952036",
+      "1.02360809877764"
+    ],
+    [
+      "xl/worksheets/sheet5.xml",
+      "K222",
+      "252.119472138813",
+      "256.366525572258"
+    ],
+    [
+      "xl/worksheets/sheet5.xml",
+      "L222",
+      "1.01696412778057",
+      "1.03409529561121"
+    ],
+    [
+      "xl/worksheets/sheet5.xml",
+      "K800",
+      "84.2421955772241",
+      "84.538166779954"
+    ],
+    [
+      "xl/worksheets/sheet5.xml",
+      "L800",
+      "1.02002440952036",
+      "1.02360809877764"
+    ]
+  ],
+  "workbook_sha256": "34d480da5b42ee8a397424f463110a232fce1628b95fec3561c3361473b9234d",
+  "accuracy_log_sha256": {
+    "case_0220": "4edb4c8522ec7deb91852710a12910e6a347b1273f72bed7962fbfb6bcdbe468",
+    "case_0619": "786faea086df137f300a367bb687ead1b7be37679541c246eb4712c3e08ca312",
+    "case_0798": "de7d04f2927c723532c1124971ca56554f467858d5836d024da805a17054af19",
+    "case_1126": "1b356d89370e909854c9613dead90edd616e3e801c76452a2064c8747b4497c3",
+    "case_1131": "850cd1aa2ab60226e0ef39285f5498bfc4ecf43f8ec63c7de02a118fa8be9520"
+  },
+  "cpu_log_sha256": "d470e79e64ae27d417ea7fc8eae0a860b2ea32c6f07f88924dac2133a495d52c",
+  "gates": {
+    "profile_1126": {
+      "log_sha256": "fb07eb74356c9bb3ebe36c2be67ee89bcee58973795c9abd9a262e047188757c",
+      "record_count": 12,
+      "gate_count": 12,
+      "first": "2026-12-04T22:41:33.270513+08:00",
+      "last": "2026-12-04T22:41:57.986749+08:00",
+      "last_state": "end"
+    },
+    "qualified_public": {
+      "log_sha256": "a4ed639be178866f49c382be04e04fc04dcd40f1bdc550397b9821575dede45b",
+      "record_count": 100,
+      "gate_count": 100,
+      "first": "2026-12-04T22:27:50.800746+08:00",
+      "last": "2026-12-04T22:29:55.337131+08:00",
+      "last_state": "end"
+    },
+    "picked_long": {
+      "log_sha256": "f01bcf381004733e00f535cdcf5e1ad57e2448660f18b313c2d915f16ab2e634",
+      "record_count": 30,
+      "gate_count": 30,
+      "first": "2026-12-04T22:33:41.302211+08:00",
+      "last": "2026-12-04T22:35:06.986122+08:00",
+      "last_state": "end"
+    },
+    "final_release_all": {
+      "log_sha256": "ed8f6cb87498d96fe94476b57c554792fb60d10d15aa9f0df6483b58e8e43749",
+      "record_count": 148,
+      "gate_count": 148,
+      "first": "2026-12-04T22:36:16.591886+08:00",
+      "last": "2026-12-04T22:41:20.361300+08:00",
+      "last_state": "end"
+    },
+    "scan_reuse": {
+      "log_sha256": "c1cb18e312590c4db436ab43fe83670c077ec52b8653e5e052f38697e92eb86b",
+      "record_count": 24,
+      "gate_count": 24,
+      "first": "2026-12-04T22:25:24.200639+08:00",
+      "last": "2026-12-04T22:26:16.132566+08:00",
+      "last_state": "end"
+    },
+    "scan_cache_index": {
+      "log_sha256": "3d99bebc10dff7f54b0fc1db3bd97dc4f33a5846117e0adf1f48547cf612adca",
+      "record_count": 16,
+      "gate_count": 16,
+      "first": "2026-12-04T22:32:31.157192+08:00",
+      "last": "2026-12-04T22:33:02.895899+08:00",
+      "last_state": "end"
+    },
+    "scan_wave": {
+      "log_sha256": "47b88926cde6794d38bef39d05bd2ea0fec6731591e083d2163947822d351238",
+      "record_count": 16,
+      "gate_count": 16,
+      "first": "2026-12-04T22:35:23.228038+08:00",
+      "last": "2026-12-04T22:35:55.081502+08:00",
+      "last_state": "end"
+    },
+    "scan_memory": {
+      "log_sha256": "363f21d188c09064d7ece320f17ae56f5e959708aab19d36e203e0f9f12d663f",
+      "record_count": 40,
+      "gate_count": 40,
+      "first": "2026-12-04T22:30:06.744601+08:00",
+      "last": "2026-12-04T22:31:38.439304+08:00",
+      "last_state": "end"
+    },
+    "scan_pairs": {
+      "log_sha256": "d3d2bcbd3e3f289f14d64c4f70ea206bee6cdd96e80a5f5aa58b4a2cc4637789",
+      "record_count": 16,
+      "gate_count": 16,
+      "first": "2026-12-04T22:18:15.280285+08:00",
+      "last": "2026-12-04T22:18:48.534334+08:00",
+      "last_state": "end"
+    },
+    "confirm_short": {
+      "log_sha256": "6ba5bb253d6aacfc816b81b7b1ad00f733d124ab31c6befb827dc4ac3227364b",
+      "record_count": 30,
+      "gate_count": 30,
+      "first": "2026-12-04T22:15:16.887698+08:00",
+      "last": "2026-12-04T22:15:43.505438+08:00",
+      "last_state": "end"
+    },
+    "scan_four": {
+      "log_sha256": "d752b87bd0cd72828958e8a26d2c9b7bc9021deaf53303254b9183db15c2c3c1",
+      "record_count": 16,
+      "gate_count": 16,
+      "first": "2026-12-04T22:17:53.146604+08:00",
+      "last": "2026-12-04T22:18:09.811163+08:00",
+      "last_state": "end"
+    },
+    "scan_layout": {
+      "log_sha256": "903445660ea5a4f08555fb1a7a7be26b449fb6e40dae22eff538a4bf518db90a",
+      "record_count": 36,
+      "gate_count": 36,
+      "first": "2026-12-04T22:21:17.435355+08:00",
+      "last": "2026-12-04T22:22:21.868140+08:00",
+      "last_state": "end"
+    },
+    "scan_step": {
+      "log_sha256": "0af05c6f29ffc9326971ca2327f8f233d1ca3c4a7f5aeafc29170e85d1d53c17",
+      "record_count": 28,
+      "gate_count": 28,
+      "first": "2026-12-04T22:13:55.550002+08:00",
+      "last": "2026-12-04T22:14:37.619934+08:00",
+      "last_state": "end"
+    },
+    "qualified_short_half": {
+      "log_sha256": "569bf5c5a19fd07793699c78f1350f5f0fafde8d1875bce47b0a66dbb7f2807e",
+      "record_count": 78,
+      "gate_count": 78,
+      "first": "2026-12-04T22:23:25.804843+08:00",
+      "last": "2026-12-04T22:24:54.337194+08:00",
+      "last_state": "end"
+    },
+    "initial": {
+      "log_sha256": "e2e1ce7d049632c403f711dd959e19ff557dd0cef10485b67f2a67b1d9094d64",
+      "record_count": 10,
+      "gate_count": 10,
+      "first": "2026-12-04T22:08:59.827864+08:00",
+      "last": "2026-12-04T22:09:10.372342+08:00",
+      "last_state": "end"
+    }
+  },
+  "profiling": [
+    {
+      "arm": "current",
+      "section_dispatch": 8,
+      "perf": "/workspace/bf16_nn_steady_release/gpu3_target102_20261204/profile_1126/current_sections/1581197_tile_example_grouped_gemm_device_args_benchmark.perf",
+      "size": 41755,
+      "sha256": "02e13ecb3cd5ac190c3285cae0334f352f9e56f8efc8370b49afa51298944b4d",
+      "section": {
+        "SQ_WAVES": 65536,
+        "SQ_INSTS_LDS": 238026752,
+        "SQ_INSTS_MMOP": 939524096,
+        "SQ_INSTS_SALU": 145473536
+      },
+      "warm": {
+        "last": "dispatch[19], gpu-id(3), queue-id(1), queue-index(40), pid(1581459), grd(4194304, 1, 1), wgr(512, 1, 1), lds(65536), scr(0), vgpr(228), sgpr(48), fbar(0), obj(0x7fd917886540), kernel-name(void ck_tile::kentry<512, 1, v7_tu_6::(anonymous namespace)::DensePackedKernel<64, 16, 7168>, void AS4*>(void AS4*)), start_ts(3384313402998), end_ts(3384313856462), begin_ns(135281272197139), end_ns(135281290335666)",
+        "values": {
+          "FetchSize": 7996360.0,
+          "L2CacheHit": 86.0,
+          "SQ_WAVES": 65536.0
+        }
+      }
+    },
+    {
+      "arm": "paired_a_read",
+      "section_dispatch": 8,
+      "perf": "/workspace/bf16_nn_steady_release/gpu3_target102_20261204/profile_1126/paired_a_read_sections/1581338_tile_example_grouped_gemm_device_args_benchmark.perf",
+      "size": 20382,
+      "sha256": "230fb1924b06161aabdbf34461185cca98514eec4d78a4f625d51b45195c2849",
+      "section": {
+        "SQ_WAVES": 65536,
+        "SQ_INSTS_LDS": 179306496,
+        "SQ_INSTS_MMOP": 939524096,
+        "SQ_INSTS_SALU": 145473536
+      },
+      "warm": {
+        "last": "dispatch[19], gpu-id(3), queue-id(1), queue-index(40), pid(1581591), grd(4194304, 1, 1), wgr(512, 1, 1), lds(65536), scr(0), vgpr(212), sgpr(48), fbar(0), obj(0x7ff1c2a80b00), kernel-name(void ck_tile::kentry<512, 1, (anonymous namespace)::DensePackedKernel<64, 16, 7168, 0>, void AS4*>(void AS4*)), start_ts(3384429716118), end_ts(3384430168802), begin_ns(135285924720888), end_ns(135285942828243)",
+        "values": {
+          "FetchSize": 7974713.0,
+          "L2CacheHit": 86.0,
+          "SQ_WAVES": 65536.0
+        }
+      }
+    }
+  ]
+}
