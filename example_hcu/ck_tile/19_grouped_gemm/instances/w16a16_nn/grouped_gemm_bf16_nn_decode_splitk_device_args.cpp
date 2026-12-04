@@ -1,4 +1,4 @@
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_bf16_nn_pipeline.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_pipeline_common.hpp"
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "ck_tile/core.hpp"

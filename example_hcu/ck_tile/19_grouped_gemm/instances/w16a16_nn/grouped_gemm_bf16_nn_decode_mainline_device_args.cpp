@@ -5,7 +5,7 @@
 #include "ck_tile/ops/gemm.hpp"
 #include "ck_tile/ops/gemm/kernel/gemm_tile_partitioner.hpp"
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_mainline_pipeline.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_pipeline.hpp"
 
 namespace ck_tile {
 template<int Rows, int Depth, int Waves, bool OperandLookahead>

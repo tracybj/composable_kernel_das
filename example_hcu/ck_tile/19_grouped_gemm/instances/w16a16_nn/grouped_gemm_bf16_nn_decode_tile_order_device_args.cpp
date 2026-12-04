@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_small_m_launch.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_coop_pipeline.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_pipeline.hpp"
 #include "ck_tile/ops/group_gemm/kernel/w16a16_nn_decode_kernel.hpp"
 
 namespace {

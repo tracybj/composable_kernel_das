@@ -22,7 +22,7 @@
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_uniform.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_v7_small_m.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_small_m_pipeline.hpp"
 
 // The address arithmetic below is a port of the reference kernels, which are
 // built with -Wno-old-style-cast; every cast is a fixed-width unsigned/signed

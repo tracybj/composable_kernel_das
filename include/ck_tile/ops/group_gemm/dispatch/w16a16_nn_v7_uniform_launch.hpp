@@ -64,7 +64,7 @@
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
 #include "ck_tile/ops/gemm/grouped_gemm_selector.hpp"   // GroupedGemmProblem
 #include "ck_tile/ops/group_gemm/epilogue/w16a16_nn_v7_epilogue.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_v7_cache_noslc.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_tile_pipeline.hpp"
 
 template <typename PrecType, ck_tile::index_t PipelineId, ck_tile::index_t M01 = 1>
 struct GemmConfigV7Uniform

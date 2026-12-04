@@ -3,10 +3,8 @@
 #pragma once
 
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_uniform_launch.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_v7_small_m.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_v7_small_m_k16_decode.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_v7_small_m_k32_decode.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_bf16_nn_tail.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_small_m_pipeline.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_small_m_k32_decode.hpp"
 
 #include "ck_tile/ops/group_gemm/epilogue/w16a16_nn_decode_packed_epilogue.hpp"
 

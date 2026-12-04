@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_uniform_launch.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_v7_prefill_tile.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_tile_pipeline.hpp"
 
 // --- grouped_gemm_v7_bf16_nn_device_args.cpp ---
 namespace v7_tu_0 {

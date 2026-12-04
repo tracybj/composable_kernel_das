@@ -7,8 +7,8 @@
 // - Bf16NNScheduleV7SmallMK32S2A3B (5008): 64x128x32, asymmetric 2A+3B, 32KB LDS, 2 CTAs/CU
 // - Bf16NNScheduleV7M128K32S2      (5009): 128x128x32, 2A+2B, 32KB LDS, 2 CTAs/CU
 #pragma once
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_bf16_nn_pipeline.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_gemm_pipeline_v7_small_m.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_pipeline_common.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_small_m_pipeline.hpp"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wold-style-cast"
 namespace ck_tile {
