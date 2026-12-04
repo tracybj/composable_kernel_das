@@ -98,6 +98,38 @@ namespace v7_tu_3 {
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // P6f independent experimental instance 5015; attribute contract in selector.
+
+namespace {
+template <int Stages, bool TransposeMmac = false>
+struct ByteOffsetBConfig : GemmConfigV7Steady<0, Stages>
+{
+    static constexpr bool kTransposeMmac = TransposeMmac;
+    template <typename Problem>
+    using ExperimentPipeline = ck_tile::GemmPipelineV7SmallMK32Pgr4<
+        Problem, 128, false, Stages, 4, /*ByteOffsetB=*/true, /*WaitBeforeMmac=*/true, TransposeMmac>;
+};
+} // namespace
+
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_steady_packed_device_args(
+    void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tpg)
+{
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    using Bf16 = ck_tile::bf16_t;
+    return v7_steady_launch::launch<ByteOffsetBConfig<128>,
+        Row, Row, Row, Bf16, Bf16, float, Bf16, true, 0, false, true>(
+            args, groups, tiles, tpg, stream);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_transposed_device_args(
+    void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tpg)
+{
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    using Bf16 = ck_tile::bf16_t;
+    return v7_steady_launch::launch<ByteOffsetBConfig<64, /*TransposeMmac=*/true>,
+        Row, Row, Row, Bf16, Bf16, float, Bf16, true, 8, true>(
+            args, groups, tiles, tpg, stream);
+}
+
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k16_steady_tpg_device_args(
     void* args, int groups, std::uint32_t num_cu, hipStream_t stream,
     std::uint64_t tiles, ck_tile::index_t tiles_per_group, int fixed_tpg, int fixed_k)
@@ -107,16 +139,31 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k16_steady_tpg_device
         return -1;
     using Row = ck_tile::tensor_layout::gemm::RowMajor;
     if(fixed_tpg == -12 && fixed_k == 2048)
-        return v7_steady_launch::launch<GemmConfigV7Steady<0>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false, 12, true>(
+        return v7_steady_launch::launch<GemmConfigV7Steady<0, 64>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false, 12, true>(
             args, groups, tiles, tiles_per_group, stream);
     if(fixed_tpg == -1 && fixed_k == 2048)
-        return v7_steady_launch::launch<GemmConfigV7Steady<0>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false>(
+        return v7_steady_launch::launch<GemmConfigV7Steady<0, 64>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false>(
             args, groups, tiles, tiles_per_group, stream);
     if(fixed_tpg == 8 && fixed_k == 2048)
-        return v7_steady_launch::launch<GemmConfigV7Steady<0>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true, 8, true>(
+        return v7_steady_launch::launch<ByteOffsetBConfig<64>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true, 8, true>(
+            args, groups, tiles, tiles_per_group, stream);
+    if(fixed_tpg == 12 && fixed_k == 2048)
+        return v7_steady_launch::launch<GemmConfigV7Steady<0, 64>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true, 12, true>(
             args, groups, tiles, tiles_per_group, stream);
     if(fixed_tpg == 12)
         return v7_steady_launch::launch<GemmConfigV7Steady<0>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true, 12, true>(
+            args, groups, tiles, tiles_per_group, stream);
+    if(fixed_k == 1536)
+        return v7_steady_launch::launch<GemmConfigV7Steady<0, 48>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+            args, groups, tiles, tiles_per_group, stream);
+    if(fixed_k == 2048)
+        return v7_steady_launch::launch<GemmConfigV7Steady<0, 64>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+            args, groups, tiles, tiles_per_group, stream);
+    if(fixed_k == 3072)
+        return v7_steady_launch::launch<GemmConfigV7Steady<0, 96>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+            args, groups, tiles, tiles_per_group, stream);
+    if(fixed_k == 4096)
+        return v7_steady_launch::launch<GemmConfigV7Steady<0, 128>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
             args, groups, tiles, tiles_per_group, stream);
     return v7_steady_launch::launch<GemmConfigV7Steady<0>, Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
         args, groups, tiles, tiles_per_group, stream);
@@ -345,6 +392,61 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x128_k32_device_ar
         device_args, group_count, tile_slots, tiles_per_group, stream);
 }
 
+namespace {
+
+template <int Rows>
+struct GemmConfigV7ResidentA : GemmConfigV7SmallExperiment<6>
+{
+    template <typename Problem>
+    using ExperimentPipeline = ck_tile::GemmPipelineV7M128N256K16W8<Problem,
+                                                                    false,
+                                                                    7168 / 16,
+                                                                    false,
+                                                                    Rows>;
+};
+
+} // namespace
+
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_resident_a_device_args(
+    void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tiles_per_group)
+{
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    using Bf16 = ck_tile::bf16_t;
+    return v7_small_experiment_launch::launch<GemmConfigV7ResidentA<2>,
+        Row, Row, Row, Bf16, Bf16, float, Bf16>(args, groups, tiles, tiles_per_group, stream);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
+    void* device_args, int group_count, std::uint32_t num_cu, hipStream_t stream,
+    std::uint64_t tile_slots, ck_tile::index_t tiles_per_group,
+    bool full_tile, int fixed_k, bool slc_b, bool m_le32) {
+    (void)num_cu;
+    if (device_args == nullptr || group_count <= 0 ||
+        group_count > ck_tile::kGroupedGemmV7NnMaxGroups || tile_slots == 0) return -1;
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    if (fixed_k == 7168 && !full_tile) {
+        if (m_le32)
+            return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6, 448, 0, 0, 4, false, 2, false, true>,
+                Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false>(
+                    device_args, group_count, tile_slots, tiles_per_group, stream);
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6, 448, 0, 0, 4, false, 2, false, false>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, false>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
+    }
+    if (fixed_k == 1536 && full_tile && slc_b) {
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6, 96, 0, 0, 4, false, 2, true, false>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
+    }
+    if (full_tile)
+        return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6>,
+            Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t, true>(
+                device_args, group_count, tile_slots, tiles_per_group, stream);
+    return v7_small_experiment_launch::launch<GemmConfigV7SmallExperiment<6>,
+        Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t>(
+        device_args, group_count, tile_slots, tiles_per_group, stream);
+}
+
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_device_args(
     void* device_args, int group_count, std::uint32_t num_cu, hipStream_t stream,
     std::uint64_t tile_slots, ck_tile::index_t tiles_per_group, bool full_tile) {
@@ -360,5 +462,4 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_device
         Row, Row, Row, ck_tile::bf16_t, ck_tile::bf16_t, float, ck_tile::bf16_t>(
         device_args, group_count, tile_slots, tiles_per_group, stream);
 }
-
 } // namespace v7_tu_4

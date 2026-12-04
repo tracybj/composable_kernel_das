@@ -697,6 +697,10 @@ ck_tile_hcu_grouped_gemm_apply_default_route_disables(
     tile_example_grouped_gemm_device_args_query_test)
 target_link_libraries(tile_example_grouped_gemm_device_args_query_test
     PRIVATE ck_tile_hcu_grouped_gemm)
+if(TARGET ck_tile_hcu_grouped_gemm_decode_bf16)
+    target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
+        PRIVATE CK_TILE_TEST_BF16_NN_DECODE_PROVIDERS)
+endif()
 if(HCU_GROUPED_GEMM_RDC_BUILD)
     target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_RDC_BUILD)

@@ -267,6 +267,18 @@ int main()
     const auto target = ck_tile::get_hcu_target_enum();
     if(target == ck_tile::hcu_target_enum::gfx936)
     {
+#if defined(CK_TILE_TEST_BF16_NN_DECODE_PROVIDERS)
+        const auto decode = [](int g, int m, int n, int k) {
+            return make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+                                        CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, g, m, n, k);
+        };
+        passed &= expect_selection(decode(32, 32, 1024, 2048), 6117, "coop_m32");
+        passed &= expect_selection(decode(32, 31, 1024, 2048), 6113, "coop_m31_fallback");
+        passed &= expect_selection(decode(32, 128, 1024, 2048), 6116, "split_last_wave");
+        passed &= expect_selection(decode(32, 127, 1024, 2048), 5019, "split_last_wave_fallback");
+        passed &= expect_selection(decode(32, 256, 1536, 2048), 5016, "decode_tail256");
+        passed &= expect_selection(decode(64, 64, 256, 512), 6110, "decode_splitk4");
+#endif
         auto selected = make_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
                                      CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1,
                                      1,

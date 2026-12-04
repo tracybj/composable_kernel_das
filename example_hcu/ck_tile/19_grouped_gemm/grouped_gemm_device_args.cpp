@@ -156,6 +156,25 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_k32_d4_slcb_device_a
     void*, int, hipStream_t, std::uint64_t, int, int, int, int);
 #endif
 
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_device_args(
+    void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
+    void*, int, std::uint32_t, hipStream_t, std::uint64_t, ck_tile::index_t, bool, int, bool, bool);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_resident_a_device_args(
+    void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_packed_device_args(
+    void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_steady_packed_device_args(
+    void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_transposed_device_args(
+    void*, int, hipStream_t, std::uint64_t, ck_tile::index_t);
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_splitk4_device_args(
+    void*, int, hipStream_t, std::uint64_t, int, int, int, int);
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_split_last_wave_device_args(
+    void*, int, hipStream_t, int, int);
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_m32_w8_device_args(
+    void*, int, hipStream_t);
+
 namespace {
 
 constexpr std::uint32_t ArchGfx936 =
@@ -170,10 +189,13 @@ constexpr std::uint32_t LayoutNt  = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1;
 constexpr std::uint32_t LayoutNn  = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1;
 constexpr std::uint32_t LayoutTn  = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
 
+constexpr int Gfx936DecodeWaveCUs = 80;
 using InstanceId = ck_tile::GroupedGemmInstanceId;
 constexpr auto Bf16SplitK4Id = static_cast<ck_tile::GroupedGemmInstanceId>(6110);
 constexpr auto Bf16CoopK32D4SlcBId = static_cast<ck_tile::GroupedGemmInstanceId>(6113);
 constexpr auto Bf16M128N256K16W8Id = static_cast<ck_tile::GroupedGemmInstanceId>(6114);
+constexpr auto Bf16DecodeSplitLastWaveId = static_cast<ck_tile::GroupedGemmInstanceId>(6116);
+constexpr auto Bf16DecodeM32NoSlcAId = static_cast<ck_tile::GroupedGemmInstanceId>(6117);
 const ck_tile::GroupedGemmCandidateIdentity* find_bf16_candidate(InstanceId id)
 {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
@@ -188,6 +210,20 @@ const ck_tile::GroupedGemmCandidateIdentity* find_bf16_candidate(InstanceId id)
     {
         static constexpr ck_tile::GroupedGemmCandidateIdentity candidate{
             Bf16CoopK32D4SlcBId, "decode.nn.coop.k32.d4.slcb",
+            ck_tile::GroupedGemmCandidateFamily::decode};
+        return &candidate;
+    }
+    if(id == Bf16DecodeSplitLastWaveId)
+    {
+        static constexpr ck_tile::GroupedGemmCandidateIdentity candidate{
+            Bf16DecodeSplitLastWaveId, "decode.nn.v7.split_last_wave",
+            ck_tile::GroupedGemmCandidateFamily::decode};
+        return &candidate;
+    }
+    if(id == Bf16DecodeM32NoSlcAId)
+    {
+        static constexpr ck_tile::GroupedGemmCandidateIdentity candidate{
+            Bf16DecodeM32NoSlcAId, "decode.nn.coop.m32.k32.d4.w8.noslca",
             ck_tile::GroupedGemmCandidateFamily::decode};
         return &candidate;
     }
@@ -764,6 +800,23 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
     const auto k = problem.k.extent;
     const auto g = problem.group_count;
 
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
+    if(n == 1024 && k == 2048)
+    {
+        const auto blocks = g * (n / 128);
+        const auto tail = blocks - 3 * Gfx936DecodeWaveCUs;
+        if(tail > 0 && tail <= Gfx936DecodeWaveCUs / 2)
+        {
+            if(m == 128)
+                return {Bf16DecodeSplitLastWaveId,
+                        static_cast<ck_tile::GroupedGemmSelectionReason>(6116)};
+            if(m == 32)
+                return {Bf16DecodeM32NoSlcAId,
+                        static_cast<ck_tile::GroupedGemmSelectionReason>(6117)};
+        }
+    }
+#endif
+
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
     const auto fits_v7 = [&]() {
         return n >= 256 && n % 256 == 0 && k >= 64 && k <= 8192 && k % 16 == 0 &&
@@ -788,14 +841,18 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
        (g == 6 && m == 64 && n == 4096 && k == 1536))
         return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k16_steady,
                        ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_k16_steady);
-    if((g == 8 && m == 128 && n == 4096 && k == 1536))
+    if((g == 8 || g == 16) && m == 128 && n == 4096 && k == 1536)
         return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail256,
                        ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_tail256);
     if((g == 8 && m == 128 && n == 6144 && k == 2048))
         return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_128x128_k32,
                        ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_128x128_k32);
-    if((g == 96 && m == 1 && n == 6144 && k == 7168))
-        return {Bf16M128N256K16W8Id, static_cast<ck_tile::GroupedGemmSelectionReason>(6114)};
+    if(n == 6144 && k == 7168)
+    {
+        if((m == 1 && (g == 48 || g == 96)) || (m == 2 && g == 96))
+            return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k32,
+                       ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_k32);
+    }
 
     // 1. Vector-aligned N tail (N % 128 != 0, N % 8 == 0): route directly to tail128/tail256
     //    without falling back to v4 (k <= 4096, m <= 128 contract from selector).
@@ -854,6 +911,9 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
            (g == 12 && m <= 16 && (n == 2048 || n == 3072) && k == 1536) ||
            (g == 16 && m <= 8 && n == 1536 && k == 2048))
             return {Bf16CoopK32D4SlcBId, static_cast<ck_tile::GroupedGemmSelectionReason>(6113)};
+        if((g == 32 && m <= 32 && n == 2048 && k == 768) ||
+           (g == 64 && m <= 64 && n == 256 && k == 512))
+            return {Bf16SplitK4Id, static_cast<ck_tile::GroupedGemmSelectionReason>(6110)};
 #endif
         const std::int64_t nt      = n / 128;
         const std::int64_t gnt     = g * nt;
@@ -869,6 +929,17 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
         // Regime A: M in [192, 256]
         if(m >= 192)
         {
+            if(m == 256 && n == 1536 && k == 2048 &&
+               ctas256 > 2 * Gfx936DecodeWaveCUs &&
+               ctas256 <= 2 * Gfx936DecodeWaveCUs + Gfx936DecodeWaveCUs / 2 &&
+               fits_exp(128, 256))
+                return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail256,
+                           ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_tail256);
+            if(m == 256 && k >= 64 && k <= 1024 && k % 64 == 0 &&
+               ctas256 >= 80 && ctas256 <= 320 &&
+               ctas256 % 80 > 0 && ctas256 % 80 <= 40 && fits_v7())
+                return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_packed_tail,
+                           ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_packed_tail);
             if(((g == 4 && n == 2048 && k == 768) ||
                 (g == 64 && n == 1024 && k == 2048)) && fits_exp(128, 256))
                 return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_tail256,
@@ -1123,7 +1194,7 @@ ck_tile::GroupedGemmSelection select_bf16_nn_optimized_candidate(
                                (n == 2048 && (gnt == 256 || (m >= 17 && gnt == 1024))))) ||
                 (k >= 4096 && n == 4096 &&
                  (gnt == 512 || (k == 7168 && (gnt == 384 || (g == 8 && m <= 2))))) ||
-                (k == 7168 && n == 6144 && gnt >= 576 && !(g == 96 && m == 1))))
+                (k == 7168 && n == 6144 && gnt >= 576 && !((g == 96 && m <= 2) || (g == 48 && m == 1)))))
                 return ret(ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_k32,
                            ck_tile::GroupedGemmSelectionReason::v7_bf16_nn_small_m_k32);
             if(fits_v7())
@@ -1219,6 +1290,10 @@ int write_selection(const ck_tile::GroupedGemmProblem& problem,
                   std::string("ck.gg.gfx936.bf16.NN.decode.nn.coop.k32.d4.slcb") :
               selected.instance_id == Bf16M128N256K16W8Id ?
                   std::string("ck.gg.gfx936.bf16.NN.v7.nn_b.small_m.128x256x16.w8") :
+              selected.instance_id == Bf16DecodeSplitLastWaveId ?
+                  std::string("ck.gg.gfx936.bf16.NN.decode.nn.v7.split_last_wave") :
+              selected.instance_id == Bf16DecodeM32NoSlcAId ?
+                  std::string("ck.gg.gfx936.bf16.NN.decode.nn.coop.m32.k32.d4.w8.noslca") :
                   ck_tile::stable_grouped_gemm_instance_id(problem, selected));
     return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
 }
@@ -1242,6 +1317,21 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     const auto layout = problem.layout;
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
+    if(instance_id == Bf16DecodeSplitLastWaveId)
+        return ck_tile_hcu_grouped_gemm_bf16_nn_decode_split_last_wave_device_args(
+            device_args, groups, stream,
+            static_cast<int>(problem.n.extent / 128), Gfx936DecodeWaveCUs);
+    if(instance_id == Bf16DecodeM32NoSlcAId)
+        return ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_m32_w8_device_args(
+            device_args, groups, stream);
+    if(instance_id == Bf16SplitK4Id)
+    {
+        const int tpg = static_cast<int>(problem.n.extent / 64);
+        return ck_tile_hcu_grouped_gemm_bf16_nn_decode_splitk4_device_args(
+            device_args, groups, stream, static_cast<std::uint64_t>(groups) * tpg, tpg,
+            static_cast<int>(problem.m.extent), static_cast<int>(problem.n.extent),
+            static_cast<int>(problem.k.extent));
+    }
     if(instance_id == Bf16CoopK32D4SlcBId)
     {
         const int tpg = static_cast<int>(problem.n.extent / 128);
@@ -1262,11 +1352,31 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
         const auto tpg            = groups > ck_tile::kGroupedGemmV7ScalarScanMaxGroups
                                         ? static_cast<ck_tile::index_t>(tiles / groups)
                                         : 0;
-        const bool full_tile = !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
+        const bool common_dense = !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
             problem.m.kind == ck_tile::GroupedGemmDimensionKind::common &&
             problem.n.kind == ck_tile::GroupedGemmDimensionKind::common &&
+            problem.k.kind == ck_tile::GroupedGemmDimensionKind::common;
+        const bool full_tile = common_dense &&
             problem.m.extent > 0 && problem.m.extent % 128 == 0 &&
             problem.n.extent > 0 && problem.n.extent % 256 == 0;
+        if(common_dense && problem.n.extent == 6144 && problem.k.extent == 7168 &&
+           problem.m.extent >= 1 && problem.m.extent <= 32)
+        {
+            if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && groups == 96 &&
+               problem.m.extent == 2)
+                return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_resident_a_device_args(
+                    device_args, groups, stream, tile_slots, tpg);
+            return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
+                device_args, groups, launch.num_cu, stream, tile_slots, tpg,
+                false, 7168, false, problem.m.extent == 1);
+        }
+        if(common_dense && groups == 4 && problem.m.extent == 128 &&
+           problem.n.extent == 4096 && problem.k.extent == 1536)
+        {
+            return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_opt_device_args(
+                device_args, groups, launch.num_cu, stream, tile_slots, tpg,
+                true, 1536, true, false);
+        }
         return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_128x256_k16_w8_device_args(
             device_args, groups, launch.num_cu, stream, tile_slots, tpg, full_tile);
     }
@@ -1614,7 +1724,13 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
             if(full_tile)
             {
                 if(problem.k.kind == ck_tile::GroupedGemmDimensionKind::common && problem.k.extent == 2048)
+                {
+                    if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && groups == 8 &&
+                       problem.m.extent == 256 && problem.n.extent == 1024)
+                        return ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_packed_device_args(
+                            device_args, groups, stream, tile_slots, tpg);
                     return ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_k_device_args(device_args, groups, launch.num_cu, stream, tile_slots, tpg, 2048);
+                }
                 return ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_fulltile_device_args(device_args, groups, launch.num_cu, stream, tile_slots, tpg);
             }
             return ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_device_args(device_args, groups, launch.num_cu, stream, tile_slots, tpg);
@@ -1655,7 +1771,14 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
             if(full_tile)
             {
                 const auto tpg_exact = tiles / groups;
+                if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && groups == 32 &&
+                   tpg_exact == 16 && fk == 4096)
+                    return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_steady_packed_device_args(
+                        device_args, groups, stream, tile_slots, tpg);
                 const int ftpg = (tpg_exact == 12) ? 12 : ((tpg_exact == 8 && groups > ck_tile::kGroupedGemmV7ScalarScanMaxGroups) ? 8 : 0);
+                if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && ftpg == 8 && fk == 2048)
+                    return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_transposed_device_args(
+                        device_args, groups, stream, tile_slots, tpg);
                 return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k16_steady_tpg_device_args(
                     device_args, groups, launch.num_cu, stream, tile_slots, tpg, ftpg, fk);
             }
@@ -1749,6 +1872,29 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
                             problem.k.kind == ck_tile::GroupedGemmDimensionKind::common)
                                ? static_cast<int>(problem.k.extent)
                                : 0;
+            if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && fk == 7168 &&
+               (groups == 24 || groups == 48 || groups == 96) &&
+               problem.m.kind == ck_tile::GroupedGemmDimensionKind::common && problem.m.extent == 1 &&
+               problem.n.kind == ck_tile::GroupedGemmDimensionKind::common && problem.n.extent == 6144)
+                return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_device_args(
+                    device_args, groups, stream, tile_slots, tpg);
+            if(problem.arch == ck_tile::GroupedGemmArch::gfx936 && fk == 7168 &&
+               groups == 96 && problem.m.kind == ck_tile::GroupedGemmDimensionKind::common &&
+               problem.m.extent == 2 && problem.n.kind == ck_tile::GroupedGemmDimensionKind::common &&
+               problem.n.extent == 6144)
+            {
+                constexpr int chunk_groups = 48;
+                const auto chunk_tiles = static_cast<std::uint64_t>(chunk_groups) * tpg;
+                auto* args = static_cast<ck_tile::GemmTransKernelArgImpl<0>*>(device_args);
+                const auto launch_chunk = [&](void* chunk_args) {
+                    return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_k_device_args(
+                        chunk_args, chunk_groups, launch.num_cu, stream, chunk_tiles, tpg, false, fk);
+                };
+                const int first = launch_chunk(args);
+                if(first != 0)
+                    return first;
+                return launch_chunk(args + chunk_groups);
+            }
             return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_k_device_args(
                 device_args, groups, launch.num_cu, stream, tile_slots, tpg, full_tile, fk);
         }
@@ -1937,7 +2083,8 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
     data_type_mask     = DTypeFp16 | DTypeBf16;
     layout_mask        = LayoutNt | LayoutNn | LayoutTn;
     contract_flags     = 0;
-    if(id == Bf16SplitK4Id || id == Bf16CoopK32D4SlcBId || id == Bf16M128N256K16W8Id)
+    if(id == Bf16SplitK4Id || id == Bf16CoopK32D4SlcBId || id == Bf16M128N256K16W8Id ||
+       id == Bf16DecodeSplitLastWaveId || id == Bf16DecodeM32NoSlcAId)
     {
         architecture_mask = ArchGfx936;
         data_type_mask = DTypeBf16;
