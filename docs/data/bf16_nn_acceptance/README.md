@@ -32,3 +32,16 @@ python3 -B docs/data/bf16_nn_acceptance/export.py
 ```
 
 批量 benchmark 的 `--cases` 参数可直接使用 `docs/data/bf16_nn_acceptance/cases.csv`。从历史策略或性能记录提取本轮任务时，按相同 ID 关联此清单。历史 1193 条工作簿与 11 月 27 日策略保留各自发布时的统计范围。[历史工作簿](/workspace/bf16_nn_steady_release/BF16_NN_GroupGEMM_Matmul_1193_对比.xlsx) · [历史策略](/workspace/bf16_nn_steady_release/prefill_policy_20261127_archive/README.md)
+
+## 2026-12-04 集成版核对
+
+对照源为 `opt/bf16_nn_decode@2c2ecfd`，集成前基线为 `03d7283`，核对构建为 `6856457`。使用 aicc 和 Release 配置，正式 device-args benchmark、统一 benchmark、query 和 smoke 均已编译并链接 gfx936、gfx938 两种架构。C11 公开头文件检查和三项主机 CTest 通过。公开接口的 query 测试在模拟 gfx936、gfx938、gfx946 设备属性时均通过。
+
+| 核对项目 | 结果 |
+|---|---|
+| gfx936 默认选择与实例查询 | 881 条 Decode 和 310 条 Prefill 全部与优化源版一致。与集成前相比，19 条 Decode 的默认实例号发生变化。 |
+| 经公开 run 接口核对发射 | 28 条 shape 的发射次数、网格 X、block X、动态 LDS、描述符偏移和 stream 一致。此项在主机拦截 HIP 发射。 |
+| 十条 Decode 的 gfx936 机器码 | 按实际发射符号从两份 benchmark 提取，8 条的设备指令逐字节相同。0639 的代码均为 12,364 字节，编码有差异。0662 从 14,172 字节变为 14,148 字节。 |
+| GPU4 精度和性能 | 本次未采集。12:43 两把共享锁均被占用，此前复查 GPU4 利用率为 100%。合并版的全输出精度、三轮时延与冻结 BLAS 比值待实测。 |
+
+已归档本次构建的可执行文件、校验和、主机核对结果，以及在 GPU4 空闲时复验的命令。[集成验收记录与复验入口](/workspace/bf16_nn_steady_release/integrated_merge_20261204/README.md)
