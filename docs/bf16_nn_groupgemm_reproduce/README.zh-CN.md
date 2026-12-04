@@ -1,5 +1,7 @@
 # BF16 NN Grouped GEMM：Prefill + Decode 二合一稳态版（`exp/bf16_nn`）
 
+[BF16 NN Prefill 与 Decode 优化设计原理](优化设计原理.md)涵盖地址预计算、流水时序、编译资源、写回和尾波调度，并给出三张历史 Decode 流水图的适用范围。
+
 本分支为基于 `a5d87f92` 的 **Prefill + Decode 二合一生产稳态源码版本**（仅含核心源码、实例提供者、单测与本轻量复现说明；实验原型与全量对比总表 `.xlsx` 不纳入 Git 仓库）。
 
 ## 1. 默认路由与稳态实例族（零环境变量）
