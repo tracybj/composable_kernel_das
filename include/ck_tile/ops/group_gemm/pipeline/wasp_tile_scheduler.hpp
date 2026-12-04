@@ -59,6 +59,23 @@ struct GroupedGemmWaspTileRange
         int group, row, col;
     };
 
+    // The full-tile split uses N-major parents with no packet lookup.
+    template <int Tile>
+#if defined(__HIPCC__)
+    __host__ __device__
+#endif
+    constexpr Origin linear_origin(int block) const
+    {
+        static_assert(Tile == 128 || Tile == 256);
+        constexpr int axis   = 256 / Tile;
+        const int parent     = first_parent + block / (axis * axis);
+        const int part       = block % (axis * axis);
+        const int row        = parent / n_tiles;
+        return {row / m_tiles,
+                (row % m_tiles) * 256 + (part / axis) * Tile,
+                (parent % n_tiles) * 256 + (part % axis) * Tile};
+    }
+
     template <int Tile>
 #if defined(__HIPCC__)
     __host__ __device__

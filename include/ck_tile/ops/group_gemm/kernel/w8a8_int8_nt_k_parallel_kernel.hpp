@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-
 #include "ck_tile/ops/group_gemm/pipeline/w8a8_int8_nt_problem.hpp"
 #include "ck_tile/ops/group_gemm/epilogue/w8a8_int8_nt_epilogue.hpp"
-#include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
-
 namespace ck_tile {
 struct Int8NtKParallelArgs
 {
@@ -17,7 +14,9 @@ struct Int8NtKParallelArgs
     int stride_a, stride_b, stride_c;
     int scale_a_stride, scale_b_stride;
 };
-
+} // namespace ck_tile
+#include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
+namespace ck_tile {
 template <int Waves_, int Cols_>
 struct Int8NtKParallelProblem
 {

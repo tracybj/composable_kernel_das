@@ -1,11 +1,10 @@
-#define CK_TILE_W8A8_INT8_NT_ROUTES_ONLY 1
 // Copyright (c) 2026 Hygon Info Technologies Ltd.
 // SPDX-License-Identifier: MIT
 // Unified v2 C ABI for INT8 NN and INT8 NT row/column scale grouped GEMM.
 
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_selector.hpp"
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_dispatch.hpp"
+#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_routes.hpp"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_selector.hpp"
 #include "ck_tile/host/device_prop.hpp"
 
@@ -288,6 +287,8 @@ int select_nt_core(const Problem* p, NtInstance& instance)
     domain.dense_scalar_a       = dense;
     domain.dense_channel_scales = dense;
     domain.fp16_output          = is_fp16;
+    domain.contiguous_operands  = p->max_stride_a == k && p->max_stride_b == k &&
+                                  p->max_stride_c == n;
     const auto selection =
         ck_tile::int8_cached_select_plan(summary, m, ck_tile::get_num_cu(), domain);
     const auto key = selection.route == ck_tile::int8_routes::LegacyRaw

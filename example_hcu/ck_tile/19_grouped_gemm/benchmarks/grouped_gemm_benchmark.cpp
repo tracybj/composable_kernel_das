@@ -1365,8 +1365,8 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     problem.group_size    = 0;
     problem.group_count   = g;
     problem.k_batch       = 1;
-    problem.quant_flags   = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_DENSE_CHANNEL_SCALE_V2 |
-                          CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
+    // Per-token A scales [G, M] + per-channel B scales [G, N].
+    problem.quant_flags   = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
     problem.m.kind        = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;
     problem.m.extent      = m;
     problem.n.kind        = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;

@@ -22,12 +22,13 @@ CK_TILE_DEVICE void vectorized_store_chunk_16b(const Vec8 (&values)[kPasses],
                                                       int lane_col,
                                                       bool use_buffer)
 {
-    const uint32_t span =
-        use_buffer ? compute_raw_buffer_span_bytes(kChunkRows, ldd, kWaveN, sizeof(ODataType)) : 0U;
-    if(use_buffer && rows - row_base >= kChunkRows && cols - col_base >= kWaveN && span != 0U)
+    const uint64_t span =
+        (uint64_t(kChunkRows - 1) * uint64_t(ldd) + uint64_t(kWaveN)) * sizeof(ODataType);
+    if(use_buffer && rows - row_base >= kChunkRows && cols - col_base >= kWaveN &&
+       span <= 0xffffffffULL)
     {
         auto* base            = d_ptr + long_index_t(row_base) * ldd + col_base;
-        const auto resource   = make_wave_buffer_resource(base, span);
+        const auto resource   = make_wave_buffer_resource(base, static_cast<uint32_t>(span));
         const uint32_t offset = (lane_row * uint32_t(ldd) + lane_col) * sizeof(ODataType);
         const uint32_t step   = kRowsPerPass * uint32_t(ldd) * sizeof(ODataType);
 #pragma unroll

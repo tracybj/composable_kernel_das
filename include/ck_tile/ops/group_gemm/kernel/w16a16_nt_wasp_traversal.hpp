@@ -6,6 +6,15 @@
 
 namespace ck_tile {
 
+// The caller launches one x workgroup per N tile, so width is positive.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr unsigned grouped_gemm_wasp_full_grid_column(unsigned x, unsigned y, unsigned width)
+{
+    return (width & (width - 1)) == 0 ? x ^ ((2 * y) & (width - 1)) : x;
+}
+
 constexpr bool grouped_gemm_wasp_tail_tuned(int groups, GroupedGemmWaspShape shape)
 {
     return groups == 4 &&
@@ -16,6 +25,12 @@ constexpr bool grouped_gemm_wasp_tail_tuned(int groups, GroupedGemmWaspShape sha
 constexpr bool grouped_gemm_wasp_short_n_fast(int groups, GroupedGemmWaspShape shape)
 {
     return groups == 4 && shape.m == 2048 && shape.n == 2048 && shape.k == 768;
+}
+
+constexpr bool grouped_gemm_wasp_full_n_fast(int groups, GroupedGemmWaspShape shape)
+{
+    return grouped_gemm_wasp_short_n_fast(groups, shape) ||
+           ((groups == 4 || groups == 8) && shape.m == 16384 && shape.n == 1536 && shape.k == 2048);
 }
 
 // Q0 share of the four next-stage B loads, measured with the exact-grid

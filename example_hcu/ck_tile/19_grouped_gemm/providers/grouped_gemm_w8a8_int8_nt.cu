@@ -31,13 +31,13 @@ extern "C" int ck_tile_w8a8_int8_nt_launch_private(unsigned output,
 namespace {
 
 template <class P>
-int probe_nt_cooperative(int g, int m, int n, int k, int uniform, int dense)
+int probe_nt_cooperative(int g, int m, int n, int k, int uniform, int dense_or_contig)
 {
     if(g <= 0 || g > 65535 || m <= 0 || n <= 0 || n % 4 != 0 || k < 256 || k > 131056 || k % 16 != 0)
         return 0;
     if constexpr(P::Aligned)
     {
-        if(!uniform || !dense || m % P::BM != 0 || n % P::BN != 0 || k < P::BK || k % P::BK != 0)
+        if(!uniform || !dense_or_contig || m % P::BM != 0 || n % P::BN != 0 || k < P::BK || k % P::BK != 0)
             return 0;
     }
     return 1;
@@ -91,12 +91,14 @@ extern "C" int ck_tile_w8a8_int8_nt_probe_private(unsigned instance,
                                                   int dense)
 {
     (void)max_stride_c;
+    const int dense_or_contig =
+        (dense || (max_stride_a == k && max_stride_b == k && max_stride_c == n)) ? 1 : 0;
     constexpr bool BF = true;
     using namespace ck_tile::int8_nt_instances;
     using namespace ck_tile;
     switch(instance)
     {
-#define CK_INT8_LEGACY_TILE(id, ...)     case static_cast<unsigned>(W8A8Int8NtLegacyId::id):         return probe_nt_cooperative<__VA_ARGS__>(g, m, n, k, uniform, dense);
+#define CK_INT8_LEGACY_TILE(id, ...)     case static_cast<unsigned>(W8A8Int8NtLegacyId::id):         return probe_nt_cooperative<__VA_ARGS__>(g, m, n, k, uniform, dense_or_contig);
 #define CK_INT8_LEGACY_WASP(id, ...)     case static_cast<unsigned>(W8A8Int8NtLegacyId::id):         return probe_nt_wasp<__VA_ARGS__>(g, m, n, k, max_stride_a, max_stride_b, uniform);
 #define CK_INT8_LEGACY_DIRECT(id) CK_INT8_LEGACY_TILE(id, DefaultFallbackTileProblem)
 #define CK_INT8_LEGACY_DIRECT_EPI(id, ...) CK_INT8_LEGACY_TILE(id, __VA_ARGS__)
@@ -105,10 +107,10 @@ extern "C" int ck_tile_w8a8_int8_nt_probe_private(unsigned instance,
 #undef CK_INT8_LEGACY_DIRECT
 #undef CK_INT8_LEGACY_WASP
 #undef CK_INT8_LEGACY_TILE
-#define CK_INT8_SCALED_COOPERATIVE(id, ...)     case int8_instance_ids::from_route(int8_routes::id):         return probe_nt_cooperative<__VA_ARGS__>(g, m, n, k, uniform, dense);
+#define CK_INT8_SCALED_COOPERATIVE(id, ...)     case int8_instance_ids::from_route(int8_routes::id):         return probe_nt_cooperative<__VA_ARGS__>(g, m, n, k, uniform, dense_or_contig);
 #define CK_INT8_SCALED_WASP(id, ...)     case int8_instance_ids::from_route(int8_routes::id):         return probe_nt_wasp<__VA_ARGS__>(g, m, n, k, max_stride_a, max_stride_b, uniform);
 #define CK_INT8_SCALED_PAIRED_WASP(id, ...) CK_INT8_SCALED_WASP(id, __VA_ARGS__)
-#define CK_INT8_SCALED_K_PARALLEL(id, ...)     case int8_instance_ids::from_route(int8_routes::id, 1):         return probe_nt_k_parallel<1>(g, m, n, k, uniform, dense);     case int8_instance_ids::from_route(int8_routes::id, 2):         return probe_nt_k_parallel<2>(g, m, n, k, uniform, dense);
+#define CK_INT8_SCALED_K_PARALLEL(id, ...)     case int8_instance_ids::from_route(int8_routes::id, 1):         return probe_nt_k_parallel<1>(g, m, n, k, uniform, dense_or_contig);     case int8_instance_ids::from_route(int8_routes::id, 2):         return probe_nt_k_parallel<2>(g, m, n, k, uniform, dense_or_contig);
 #define CK_INT8_ROUTE(id, abi, kind, ...) CK_INT8_SCALED_##kind(id, __VA_ARGS__)
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_routes.inc"
 #undef CK_INT8_ROUTE
