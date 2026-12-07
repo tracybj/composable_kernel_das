@@ -1,2 +1,0 @@
-case,phase,arch,dtype,layout,G,M,N,K,provider,schedule,previous_schedule,previous_ms,median_ms,rounds,wins,gain_pct,R_frozen_max,R_frozen_GG,full_repeats,full_failed,boundary,decision
-case_1126,prefill,gfx936,bf16,NN,8,16384,4096,7168,7072,serpentine_four_stage,serpentine_packed,18.0160215,17.9296875,9,9,0.48151424836602175,1.0166639008033769,1.0391411143450435,6,0,PASS,adopted
