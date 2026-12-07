@@ -11,7 +11,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wold-style-cast"
 namespace ck_tile {
-template <typename Problem, V7UniformKind kKind>
+template <typename Problem, V7UniformKind kKind, bool TransposeMmac = false>
 struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7UniformGeometry, V7UniformAccTile>
 {
     using G       = V7UniformGeometry;
@@ -53,16 +53,38 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
     {
         // The pragma-unrolled loop body is written out for bank 0 so the MMAC
         // burst starts with a `s_setprio 3` as in the reference kernel.
-        acc.v[0] = v7u::mmac_bf16(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
+        acc.v[0] = v7u::mmac_bf16<TransposeMmac>(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
         v7u::set_prio<3>();
 #pragma unroll
         for(index_t i = 1; i < G::kMmacPerStage; ++i)
         {
             const index_t m = i / G::kNTilesPerWave;
             const index_t n = i % G::kNTilesPerWave;
-            acc.v[i]       = v7u::mmac_bf16(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
+            acc.v[i]       = v7u::mmac_bf16<TransposeMmac>(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
         }
         v7u::set_prio<1>();
+    }
+
+    // Split a ready stage's MMAC burst across a CTA barrier. Each accumulator
+    // still consumes K stages in order.
+    template <int First, int End, int Bank>
+    CK_TILE_DEVICE static void mmac_range(AccTile& acc, const AOpBank& a, const BOpBank& b)
+    {
+        static_for<First, End, 1>{}([&](auto pos) {
+            constexpr int i = decltype(pos)::value;
+            acc.v[i] = v7u::mmac_bf16<TransposeMmac>(
+                a[Bank][i / G::kNTilesPerWave], b[Bank][i % G::kNTilesPerWave], acc.v[i]);
+            if constexpr(i == First)
+                v7u::set_prio<3>();
+        });
+        v7u::set_prio<1>();
+    }
+
+    template <int Bank, uint32_t Slot>
+    CK_TILE_DEVICE static void read_nn_operands(Addr& s, AOpBank& a, BOpBank& b)
+    {
+        v7u::ds_read_m32x16_x8<Slot>(s.b_rb, b[Bank]);
+        v7u::ds_read_b64_x4<Slot>(s.a_rd, a[Bank][0], a[Bank][1], a[Bank][2], a[Bank][3]);
     }
 
     template <int kBank, uint32_t kReadSlot, uint32_t kLoadSlot>
@@ -75,9 +97,7 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
         {
             if constexpr(kKind == V7UniformKind::NN)
             {
-                v7u::ds_read_m32x16_x8<kReadSlot>(s.b_rb, b_bank[kBank]);
-                v7u::ds_read_b64_x4<kReadSlot>(
-                    s.a_rd, a_bank[kBank][0], a_bank[kBank][1], a_bank[kBank][2], a_bank[kBank][3]);
+                read_nn_operands<kBank, kReadSlot>(s, a_bank, b_bank);
             }
             else
             {
@@ -120,6 +140,7 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
     template <int kPos,
               bool kGroupA  = false,
               bool kBarrier = true,
+              bool kSplitMmac = false,
               int kBankCur  = kPos % G::kOpRing,
               uint32_t kBankNext = (kPos + 2) % G::kOpRing,
               uint32_t kReadSlot = (uint32_t)(((kPos + 2) % G::kNumStages) * G::kLdsBytesPerStage),
@@ -129,7 +150,10 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
     {
         if constexpr(kGroupA)
         {
-            mmac32(acc, a_bank, b_bank, kBankCur);
+            if constexpr(kSplitMmac && kPos % 2 == 1)
+                mmac_range<8, G::kMmacPerStage, kBankCur>(acc, a_bank, b_bank);
+            else if constexpr(!kSplitMmac || kPos != 0)
+                mmac32(acc, a_bank, b_bank, kBankCur);
             issue_load_and_read<kBankNext, kReadSlot, kLoadSlot>(s, a_bank, b_bank, kt);
             v7u::wait_lds_data_arrived<false>(8);
         }
@@ -140,13 +164,60 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
             mmac32(acc, a_bank, b_bank, kBankCur);
         }
         v7u::wait_all_buffer_data_arrived<false>(4);
+        if constexpr(kGroupA && kSplitMmac && kPos % 2 == 0)
+            mmac_range<0, 8, (kBankCur + 1) % G::kOpRing>(acc, a_bank, b_bank);
         if constexpr(kBarrier)
         {
             v7u::wait_all_warp_arrived();
         }
     }
 
-    CK_TILE_DEVICE static void run_tile(const V7UniformTileParams& p, AccTile& acc, void* smem);
+    // At a cycle boundary the final four stages occupy operand banks 0, 1, 2, 0.
+    // Slots 2 and 3 are already in LDS. No further global fetch is needed.
+    template <bool ComputeFirst>
+    CK_TILE_DEVICE static void drain_four_stages(Addr& s, AccTile& acc, AOpBank& a, BOpBank& b)
+    {
+        read_nn_operands<2, 2 * G::kLdsBytesPerStage>(s, a, b);
+        v7u::wait_lds_data_arrived<false>(8);
+        if constexpr(ComputeFirst)
+        {
+            // Bank 0 was consumed just before the loop back edge.
+            v7u::wait_all_buffer_data_arrived<false>(2);
+            mmac_range<0, 8, 1>(acc, a, b);
+            v7u::wait_all_warp_arrived();
+            mmac_range<8, G::kMmacPerStage, 1>(acc, a, b);
+        }
+        else
+        {
+            mmac32(acc, a, b, 0);
+            v7u::wait_all_buffer_data_arrived<true>(2);
+        }
+        read_nn_operands<0, 3 * G::kLdsBytesPerStage>(s, a, b);
+        v7u::wait_lds_data_arrived<false>(0);
+        if constexpr(!ComputeFirst)
+            mmac32(acc, a, b, 1);
+        mmac32(acc, a, b, 2);
+        mmac32(acc, a, b, 0);
+    }
+
+private:
+    template <int FixedK>
+    CK_TILE_DEVICE static void run_tile_impl(const V7UniformTileParams& p, AccTile& acc, void* smem);
+
+public:
+    CK_TILE_DEVICE static void run_tile(const V7UniformTileParams& p, AccTile& acc, void* smem)
+    {
+        run_tile_impl<0>(p, acc, smem);
+    }
+
+    template <int FixedK>
+    CK_TILE_DEVICE static void run_fixed_k_tile(const V7UniformTileParams& p, AccTile& acc, void* smem)
+    {
+        if(p.k == FixedK)
+            run_tile_impl<FixedK>(p, acc, smem);
+        else
+            run_tile(p, acc, smem);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -154,12 +225,21 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
 // instruction order, the waits and the ring arithmetic are the reference
 // kernels' (see the header note for what each one is worth).
 // ---------------------------------------------------------------------------
-template <typename Problem, V7UniformKind kKind>
-CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
+template <typename Problem, V7UniformKind kKind, bool TransposeMmac>
+template <int FixedK>
+CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind, TransposeMmac>::run_tile_impl(
     const V7UniformTileParams& p, AccTile& acc, void* smem)
 {
     using namespace v7u_detail;
     (void)smem;   // the ring is the launcher's dynamic LDS allocation
+    constexpr bool kFourStageDrain = FixedK != 0;
+    if constexpr(kFourStageDrain)
+    {
+        static_assert(kKind == V7UniformKind::NN && !TransposeMmac && G::kPhaseCycle == 12 &&
+                      G::kOpRing == 3 && G::kNumStages == 4 && G::kPrefetchDist == 5);
+        static_assert(FixedK % G::kStageK == 0 && FixedK / G::kStageK >= G::kPhaseCycle + 4 &&
+                      (FixedK / G::kStageK) % G::kPhaseCycle == 4);
+    }
 
     const index_t tid  = threadIdx.x;
     const int wid      = (int)(tid >> 6);
@@ -176,7 +256,7 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
 
     Addr S;
     S.wid            = wid;
-    S.n_stages       = (int)(p.k / G::kStageK);
+    S.n_stages       = (int)((kFourStageDrain ? FixedK : p.k) / G::kStageK);
     S.b_stride_bytes = (int)p.b_stride * 2;
 
     const uint32_t m0_a_base = __builtin_amdgcn_readfirstlane((uint32_t)(wid * 1024));
@@ -304,7 +384,8 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
         }
     }
 
-    wait_all_buffer_data_arrived<true>(2 * (G::kNumStages - 1));
+    // The fixed-K path publishes the first two slots together.
+    wait_all_buffer_data_arrived<true>(kFourStageDrain ? 4 : 2 * (G::kNumStages - 1));
     if constexpr(kKind == V7UniformKind::NN)
     {
         ds_read_b64_x4<0>(S.a_rd, a_bank[0][0], a_bank[0][1], a_bank[0][2], a_bank[0][3]);
@@ -314,7 +395,8 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
         ds_read_m32x16_x4<0>(S.a_rb, a_bank[0]);
     }
     ds_read_m32x16_x8<0>(S.b_rb, b_bank[0]);
-    wait_all_buffer_data_arrived<true>(2 * (G::kNumStages - 2));
+    if constexpr(!kFourStageDrain)
+        wait_all_buffer_data_arrived<true>(2 * (G::kNumStages - 2));
     if constexpr(kKind == V7UniformKind::NN)
     {
         ds_read_b64_x4<G::kLdsBytesPerStage>(
@@ -325,11 +407,18 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
         ds_read_m32x16_x4<G::kLdsBytesPerStage>(S.a_rb, a_bank[1]);
     }
     ds_read_m32x16_x8<G::kLdsBytesPerStage>(S.b_rb, b_bank[1]);
-    wait_all_buffer_data_arrived<true>(2);
-    // lgkmcnt(0), not 8: the pre-loop load below overwrites slot 0, so both
-    // prologue bursts must be fully drained first.
-    wait_lds_data_arrived<false>(0);
-    wait_all_warp_arrived();
+    // Drain both LDS reads before the pre-loop load reuses slot 0.
+    if constexpr(kFourStageDrain)
+    {
+        wait_lds_data_arrived<false>(0);
+        wait_all_buffer_data_arrived<true>(2);
+    }
+    else
+    {
+        wait_all_buffer_data_arrived<true>(2);
+        wait_lds_data_arrived<false>(0);
+        wait_all_warp_arrived();
+    }
     {
         constexpr uint32_t kPreSlot =
             (uint32_t)(((G::kPrefetchDist - 1) % G::kNumStages) * G::kLdsBytesPerStage);
@@ -360,24 +449,39 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
     int kt = 0;
     if(S.wid < (int)G::kWaveGroup)
     {
+        // Stage zero of each cycle is computed before entering that cycle.
+        if constexpr(kFourStageDrain)
+            mmac32(acc, a_bank, b_bank, 0);
 #pragma unroll 1
         for(bool go = (kt + (int)G::kPhaseCycle <= S.n_stages); go;)
         {
-            stage_step<0, true>(S, acc, a_bank, b_bank, kt + 0);
-            stage_step<1, true>(S, acc, a_bank, b_bank, kt + 1);
-            stage_step<2, true>(S, acc, a_bank, b_bank, kt + 2);
-            stage_step<3, true>(S, acc, a_bank, b_bank, kt + 3);
-            stage_step<4, true>(S, acc, a_bank, b_bank, kt + 4);
-            stage_step<5, true>(S, acc, a_bank, b_bank, kt + 5);
-            stage_step<6, true>(S, acc, a_bank, b_bank, kt + 6);
-            stage_step<7, true>(S, acc, a_bank, b_bank, kt + 7);
-            stage_step<8, true>(S, acc, a_bank, b_bank, kt + 8);
-            stage_step<9, true>(S, acc, a_bank, b_bank, kt + 9);
-            stage_step<10, true>(S, acc, a_bank, b_bank, kt + 10);
-            stage_step<11, true, false>(S, acc, a_bank, b_bank, kt + 11);
+            stage_step<0, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 0);
+            stage_step<1, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 1);
+            stage_step<2, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 2);
+            stage_step<3, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 3);
+            stage_step<4, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 4);
+            stage_step<5, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 5);
+            stage_step<6, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 6);
+            stage_step<7, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 7);
+            stage_step<8, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 8);
+            stage_step<9, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 9);
+            stage_step<10, true, true, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 10);
+            stage_step<11, true, false, kFourStageDrain>(S, acc, a_bank, b_bank, kt + 11);
+            if constexpr(kFourStageDrain)
+            {
+                mmac_range<0, 8, 0>(acc, a_bank, b_bank);
+                wait_all_warp_arrived();
+                mmac_range<8, G::kMmacPerStage, 0>(acc, a_bank, b_bank);
+            }
             kt += (int)G::kPhaseCycle;
             go = (kt + (int)G::kPhaseCycle <= S.n_stages);
-            wait_all_warp_arrived();
+            if constexpr(!kFourStageDrain)
+                wait_all_warp_arrived();
+        }
+        if constexpr(kFourStageDrain)
+        {
+            drain_four_stages<true>(S, acc, a_bank, b_bank);
+            return;
         }
         if(kt < S.n_stages) { stage_step<0, true>(S, acc, a_bank, b_bank, kt); ++kt; }
         if(kt < S.n_stages) { stage_step<1, true>(S, acc, a_bank, b_bank, kt); ++kt; }
@@ -412,6 +516,11 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
             go = (kt + (int)G::kPhaseCycle <= S.n_stages);
             wait_all_warp_arrived();
         }
+        if constexpr(kFourStageDrain)
+        {
+            drain_four_stages<false>(S, acc, a_bank, b_bank);
+            return;
+        }
         if(kt < S.n_stages) { stage_step<0, false>(S, acc, a_bank, b_bank, kt); ++kt; }
         if(kt < S.n_stages) { stage_step<1, false>(S, acc, a_bank, b_bank, kt); ++kt; }
         if(kt < S.n_stages) { stage_step<2, false>(S, acc, a_bank, b_bank, kt); ++kt; }
@@ -427,8 +536,9 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
 }
 
 // Compatibility names select policies; they are not independent pipelines.
-template <typename Problem, V7UniformKind kKind>
-using GemmPipelineV7CacheNoSlc = Bf16NNMatrixPipeline<Bf16NNScheduleV7CacheNoSlc<Problem, kKind>>;
+template <typename Problem, V7UniformKind kKind, bool TransposeMmac = false>
+using GemmPipelineV7CacheNoSlc =
+    Bf16NNMatrixPipeline<Bf16NNScheduleV7CacheNoSlc<Problem, kKind, TransposeMmac>>;
 
 } // namespace ck_tile
 #pragma clang diagnostic pop

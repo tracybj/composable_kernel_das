@@ -894,7 +894,8 @@ CK_TILE_HOST_DEVICE constexpr uint32_t v7_fixed_srd_stride(uint32_t pitch_bytes)
     return s;
 }
 
-template <typename Problem, index_t TileN, bool kSlcB = false, int FixedLda = 0, int FixedLdb = 0, int FixedStages = 0>
+template <typename Problem, index_t TileN, bool kSlcB = false,
+          int FixedLda = 0, int FixedLdb = 0, int FixedStages = 0, bool TransposeMmac = false>
 struct Bf16NNScheduleV7M128K32 : Bf16NNMatrixPipelineTraits<Problem, V7M128K32Geometry<TileN>, V7SmallMAccTile<V7M128K32Geometry<TileN>>>
 {
     using G = V7M128K32Geometry<TileN>;
@@ -937,9 +938,9 @@ struct Bf16NNScheduleV7M128K32 : Bf16NNMatrixPipelineTraits<Problem, V7M128K32Ge
             const index_t tile = i % G::kMmacPerStage;
             const index_t m    = tile / G::kNTilesPerWave;
             const index_t n    = tile % G::kNTilesPerWave;
-            acc.v[tile] = v7u::mmac_bf16(a_bank[bank][half * G::kMTilesPerWave + m],
-                                         b_bank[bank][half * G::kNTilesPerWave + n],
-                                         acc.v[tile]);
+            acc.v[tile] = v7u::mmac_bf16<TransposeMmac>(
+                a_bank[bank][half * G::kMTilesPerWave + m],
+                b_bank[bank][half * G::kNTilesPerWave + n], acc.v[tile]);
             if(i == 0)
                 v7u::set_prio<3>();
         }
@@ -1046,8 +1047,10 @@ struct Bf16NNScheduleV7M128K32 : Bf16NNMatrixPipelineTraits<Problem, V7M128K32Ge
     CK_TILE_DEVICE static void run_tile(const V7UniformTileParams& p, AccTile& acc, void* smem);
 };
 
-template <typename Problem, index_t TileN, bool kSlcB, int FixedLda, int FixedLdb, int FixedStages>
-CK_TILE_DEVICE void Bf16NNScheduleV7M128K32<Problem, TileN, kSlcB, FixedLda, FixedLdb, FixedStages>::run_tile(
+template <typename Problem, index_t TileN, bool kSlcB, int FixedLda, int FixedLdb,
+          int FixedStages, bool TransposeMmac>
+CK_TILE_DEVICE void Bf16NNScheduleV7M128K32<
+    Problem, TileN, kSlcB, FixedLda, FixedLdb, FixedStages, TransposeMmac>::run_tile(
     const V7UniformTileParams& p, AccTile& acc, void* smem)
 {
     using namespace v7u_detail;
@@ -2132,8 +2135,10 @@ using GemmPipelineV7SmallMK32Pgr4 = Bf16NNMatrixPipeline<
 
 
 
-template <typename Problem, index_t TileN, bool kSlcB = false, int FixedLda = 0, int FixedLdb = 0, int FixedStages = 0>
-using GemmPipelineV7M128K32 = Bf16NNMatrixPipeline<Bf16NNScheduleV7M128K32<Problem, TileN, kSlcB, FixedLda, FixedLdb, FixedStages>>;
+template <typename Problem, index_t TileN, bool kSlcB = false,
+          int FixedLda = 0, int FixedLdb = 0, int FixedStages = 0, bool TransposeMmac = false>
+using GemmPipelineV7M128K32 = Bf16NNMatrixPipeline<
+    Bf16NNScheduleV7M128K32<Problem, TileN, kSlcB, FixedLda, FixedLdb, FixedStages, TransposeMmac>>;
 
 template <typename Problem, bool kSlcB = false, int FixedStages = 0,
           bool kSingleRow = false, bool kPrioritizeWaves = true>
