@@ -18,7 +18,6 @@ CK_INT8_NT_INSTANCE(KParallelDecode_m2, 0x30019, K_PARALLEL, 2)
 CK_INT8_NT_INSTANCE(RawSmallM16N32K512, 0x10018, COOPERATIVE, DirectSmallMTileProblem)
 CK_INT8_NT_INSTANCE(NativeM256N384MaskedM4, 0x10016, WASP, ScaledRawM256N384MaskedM4)
 CK_INT8_NT_INSTANCE(NativeM256N384MaskedM8, 0x10017, WASP, ScaledRawM256N384MaskedM8)
-CK_INT8_NT_INSTANCE(NativeM256N384MaskedM16, 0x10021, WASP, ScaledRawM256N384MaskedM16)
 CK_INT8_NT_INSTANCE(PairedM256N256, 0x1001a, PAIRED_WASP, RawM256N256)
 CK_INT8_NT_INSTANCE(PairedM256N384, 0x1001b, PAIRED_WASP, RawPairedM256N384Problem<BF>)
 CK_INT8_NT_INSTANCE(PairedM256N384MaskedM4, 0x1001c, PAIRED_WASP, ScaledRawM256N384MaskedM4)
@@ -34,7 +33,6 @@ CK_INT8_NT_INSTANCE(int8_nt_direct_m16, 6004, COOPERATIVE, DefaultFallbackTilePr
 CK_INT8_NT_INSTANCE(int8_nt_m32, 6005, COOPERATIVE, GroupedInt8NtTileProblem<32, 128>)
 CK_INT8_NT_INSTANCE(int8_nt_m64, 6006, COOPERATIVE, GroupedInt8NtTileProblem<64, 128>)
 CK_INT8_NT_INSTANCE(int8_nt_m128, 6007, COOPERATIVE, GroupedInt8NtTileProblem<128, 128>)
-CK_INT8_NT_INSTANCE(int8_nt_m128_n256, 6008, COOPERATIVE, GroupedInt8NtTileProblem<128, 256, 64, 2, 4>)
 CK_INT8_NT_INSTANCE(int8_nt_m128_aligned, 6035, COOPERATIVE,
                     GroupedInt8NtTileProblem<
                         /* BlockM = */ 128,
@@ -142,19 +140,6 @@ CK_INT8_NT_INSTANCE(int8_nt_m128_padded_mgroup8, 6050, COOPERATIVE,
                         /* MinBlocks = */ 1,
                         /* CopyArgs = */ true,
                         /* MGroup = */ 8>)
-CK_INT8_NT_INSTANCE(int8_nt_m16_n256_aligned, 6061, COOPERATIVE,
-                    GroupedInt8NtTileProblem<
-                        /* BlockM = */ 16,
-                        /* BlockN = */ 256,
-                        /* BlockK = */ 64,
-                        /* WavesM = */ 1,
-                        /* WavesN = */ 4,
-                        /* MFirst = */ false,
-                        /* Aligned = */ true,
-                        /* PeelKLoop = */ true,
-                        /* BatchedEpilogue = */ true,
-                        /* MinBlocks = */ 1,
-                        /* CopyArgs = */ true>)
 CK_INT8_NT_INSTANCE(int8_nt_small_m_n64_k128, 6401, COOPERATIVE, DefaultFallbackTileProblem)
 CK_INT8_NT_INSTANCE(int8_nt_small_m_n64_k256, 6403, COOPERATIVE,
                     GroupedInt8NtTileProblem<

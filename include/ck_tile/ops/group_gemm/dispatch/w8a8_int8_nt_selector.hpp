@@ -29,7 +29,7 @@ inline bool int8_nt_raw_w4_exact_tile(int n, int k)
     return n % block_n == 0 && k % block_k == 0;
 }
 
-// Domain constraints shared across cached-weight and device-args callers.
+// Host guarantees for operands and the scale views in device arguments.
 struct Int8NtSelectionDomain
 {
     bool native_wasp;
@@ -76,10 +76,10 @@ inline bool int8_nt_bn384_beats_bn256(int m,
 
 // Upgrades standard WASP routes to paired-store epilogues within the measured dense domain.
 inline Int8NtInstanceKey select_int8_nt_paired_store(
-    Int8NtInstanceKey instance, int m, int n, int k, int groups, int compute_units, bool dense_scalar)
+    Int8NtInstanceKey instance, int m, int n, int k, int groups, int compute_units, bool eligible_scales)
 {
     using Instance = Int8NtInstanceKey;
-    if(!dense_scalar || compute_units != int8_tuning_config::GFX936_DEFAULT_NUM_CU || m < 2048 ||
+    if(!eligible_scales || compute_units != int8_tuning_config::GFX936_DEFAULT_NUM_CU || m < 2048 ||
        m > 16384 || n < 256 || n > 8192 || k < 512 || k > 8192 || groups < 4 || groups > 224)
         return instance;
 
@@ -89,19 +89,23 @@ inline Int8NtInstanceKey select_int8_nt_paired_store(
        (m & (m - 1)) == 0)
         return Instance::PairedM128N256;
 
-    if(instance == Instance::NativeM256N256)
-        return Instance::PairedM256N256;
-    if(instance == Instance::NativeM128N256)
-        return Instance::PairedM128N256;
-    if(instance == Instance::NativeM256N384)
-        return Instance::PairedM256N384;
-    if(instance == Instance::NativeM256N384MaskedM4)
-        return Instance::PairedM256N384MaskedM4;
-    if(instance == Instance::NativeM256N384MaskedM8)
-        return Instance::PairedM256N384MaskedM8;
+    struct StoreVariant
+    {
+        Instance native;
+        Instance paired;
+    };
+    constexpr StoreVariant variants[] = {
+        {Instance::NativeM256N256, Instance::PairedM256N256},
+        {Instance::NativeM128N256, Instance::PairedM128N256},
+        {Instance::NativeM256N384, Instance::PairedM256N384},
+        {Instance::NativeM256N384MaskedM4, Instance::PairedM256N384MaskedM4},
+        {Instance::NativeM256N384MaskedM8, Instance::PairedM256N384MaskedM8},
+    };
+    for(const auto& variant : variants)
+        if(instance == variant.native)
+            return variant.paired;
     return instance;
 }
-
 
 // Common requirements for W8A8 INT8 NT on gfx936.
 constexpr bool is_valid_w8a8_int8_nt_problem(const GroupedGemmProblem& problem)
@@ -201,6 +205,17 @@ constexpr Int8NtInstanceKey select_int8_nt_base_instance(const GroupedGemmProble
 
 namespace int8_selector_detail {
 
+struct Selection
+{
+    int m;
+    int n;
+    int k;
+    int groups;
+    bool vector_nt_domain;
+    int compute_units;
+    const Int8NtSelectionDomain& domain;
+};
+
 inline bool fits_tuned_dense_domain(int compute_units, const Int8NtSelectionDomain& domain)
 {
     return compute_units == int8_tuning_config::GFX936_DEFAULT_NUM_CU &&
@@ -208,14 +223,9 @@ inline bool fits_tuned_dense_domain(int compute_units, const Int8NtSelectionDoma
 }
 
 // Decode regime: M <= 16 (K-parallel split-K for M<=2, narrow cooperative tiles for M<=16).
-inline Int8NtInstanceKey select_decode_instance(int m,
-                                                int n,
-                                                int k,
-                                                int groups,
-                                                bool vector_nt_domain,
-                                                int compute_units,
-                                                const Int8NtSelectionDomain& domain)
+inline Int8NtInstanceKey select_decode_instance(const Selection& shape)
 {
+    const auto& [m, n, k, groups, vector_nt_domain, compute_units, domain] = shape;
     using Instance = Int8NtInstanceKey;
     if(!domain.uniform_nonempty || compute_units != int8_tuning_config::GFX936_DEFAULT_NUM_CU)
         return Instance::none;
@@ -270,14 +280,9 @@ inline Int8NtInstanceKey select_decode_instance(int m,
 }
 
 // Small-M regime: M == 32 or M == 64 (4-wave BN64 cooperative vs WASP vs legacy fallback).
-inline Int8NtInstanceKey select_small_m_instance(int m,
-                                                 int n,
-                                                 int k,
-                                                 int groups,
-                                                 bool vector_nt_domain,
-                                                 int compute_units,
-                                                 const Int8NtSelectionDomain& domain)
+inline Int8NtInstanceKey select_small_m_instance(const Selection& shape)
 {
+    const auto& [m, n, k, groups, vector_nt_domain, compute_units, domain] = shape;
     using Instance = Int8NtInstanceKey;
     const bool dense_80cu = fits_tuned_dense_domain(compute_units, domain);
 
@@ -325,14 +330,9 @@ inline Int8NtInstanceKey select_small_m_instance(int m,
 }
 
 // Medium-M regime: M == 128 or M == 256.
-inline Int8NtInstanceKey select_medium_m_instance(int m,
-                                                  int n,
-                                                  int k,
-                                                  int groups,
-                                                  bool vector_nt_domain,
-                                                  int compute_units,
-                                                  const Int8NtSelectionDomain& domain)
+inline Int8NtInstanceKey select_medium_m_instance(const Selection& shape)
 {
+    const auto& [m, n, k, groups, vector_nt_domain, compute_units, domain] = shape;
     using Instance = Int8NtInstanceKey;
     if(!domain.native_wasp)
         return Instance::none;
@@ -404,14 +404,9 @@ inline Int8NtInstanceKey select_medium_m_instance(int m,
 }
 
 // Prefill regime: M >= 512 (mostly M >= 2048). Evaluates geometry tiers cleanly then paired store.
-inline Int8NtInstanceKey select_prefill_instance(int m,
-                                                 int n,
-                                                 int k,
-                                                 int groups,
-                                                 bool vector_nt_domain,
-                                                 int compute_units,
-                                                 const Int8NtSelectionDomain& domain)
+inline Int8NtInstanceKey select_prefill_instance(const Selection& shape)
 {
+    const auto& [m, n, k, groups, vector_nt_domain, compute_units, domain] = shape;
     using Instance = Int8NtInstanceKey;
     if(!domain.native_wasp)
         return Instance::none;
@@ -530,13 +525,15 @@ inline Int8NtInstanceKey select_optimized_instance(int m,
 {
     if(m <= 0 || n <= 0 || k <= 0 || groups <= 0)
         return Int8NtInstanceKey::none;
+
+    const Selection shape{m, n, k, groups, vector_nt_domain, compute_units, domain};
     if(m <= 16)
-        return select_decode_instance(m, n, k, groups, vector_nt_domain, compute_units, domain);
+        return select_decode_instance(shape);
     if(m == 32 || m == 64)
-        return select_small_m_instance(m, n, k, groups, vector_nt_domain, compute_units, domain);
+        return select_small_m_instance(shape);
     if(m == 128 || m == 256)
-        return select_medium_m_instance(m, n, k, groups, vector_nt_domain, compute_units, domain);
-    return select_prefill_instance(m, n, k, groups, vector_nt_domain, compute_units, domain);
+        return select_medium_m_instance(shape);
+    return select_prefill_instance(shape);
 }
 
 } // namespace int8_selector_detail
