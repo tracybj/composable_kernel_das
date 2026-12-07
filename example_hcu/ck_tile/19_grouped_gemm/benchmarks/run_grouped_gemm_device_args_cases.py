@@ -126,17 +126,21 @@ def positive(row: dict[str, str], name: str, default: int) -> int:
     return value
 
 
+def requested_backend(args: argparse.Namespace, row: dict[str, str]) -> str:
+    return row.get("backend") or args.backend or ("ck" if row["dtype"].lower() == "int8" else "both")
+
+
 def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
     # CSV 内使用分号避免和列分隔符冲突；传给 benchmark 时恢复为逗号列表。
     lengths = [item for item in row["group_lengths"].split(";") if item != ""]
     command = [
-        str(args.binary),
+        str(args.binary.resolve()),
         f"--m={positive(row, 'm', 0)}",
         f"--n={positive(row, 'n', 0)}",
         f"--k={positive(row, 'k', 0)}",
         f"--dtype={row['dtype']}",
         f"--layout={row['layout']}",
-        f"--backend={row.get('backend') or args.backend}",
+        f"--backend={requested_backend(args, row)}",
         f"--warmup={positive(row, 'warmup', args.warmup)}",
         f"--samples={positive(row, 'samples', args.samples)}",
         f"--correctness-repeats={positive(row, 'correctness_repeats', args.correctness_repeats)}",
@@ -145,6 +149,14 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         f"--num-cu={args.num_cu}",
         f"--blas-streams={positive(row, 'blas_streams', args.blas_streams)}",
     ]
+    is_int8 = row["dtype"].lower() == "int8"
+    if is_int8:
+        command.extend(
+            (
+                f"--output-dtype={row.get('output_dtype') or 'bf16'}",
+                f"--scale={row.get('scale') or 'rowcol'}",
+            )
+        )
     if lengths:
         command.extend(
             (
@@ -155,10 +167,11 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         )
     else:
         command.append(f"--groups={positive(row, 'groups', 1)}")
-    if args.blas_lib:
-        command.append(f"--blas-lib={args.blas_lib}")
-    elif args.blas_root:
-        command.append(f"--blas-root={args.blas_root}")
+    if not is_int8:
+        if args.blas_lib:
+            command.append(f"--blas-lib={args.blas_lib}")
+        elif args.blas_root:
+            command.append(f"--blas-root={args.blas_root}")
     return command
 
 
@@ -176,7 +189,8 @@ def main() -> int:
     parser.add_argument("--group-counts", help="optional comma-separated group-count filter")
     parser.add_argument("--blas-root")
     parser.add_argument("--blas-lib")
-    parser.add_argument("--backend", default="both", choices=("ck", "blas", "both"))
+    parser.add_argument("--backend", choices=("ck", "blas", "both"),
+                        help="default per dtype: ck for INT8, both for FP16/BF16")
     parser.add_argument("--blas-streams", type=int, default=4, choices=(1, 4))
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--samples", type=int, default=30)
@@ -279,15 +293,15 @@ def main() -> int:
                 elif line.startswith("SUMMARY "):
                     summary = parse_key_values(line).get("result", "MISSING")
 
-            requested_backend = row.get("backend") or args.backend
+            backend = requested_backend(args, row)
             actual_backends = {perf.get("backend", "") for perf in perf_rows}
             has_ck = "ck_device_args" in actual_backends
             has_blas = any(name.startswith("hipblas") for name in actual_backends)
             expected_backends_present = (
                 has_ck and has_blas
-                if requested_backend == "both"
+                if backend == "both"
                 else has_ck
-                if requested_backend == "ck"
+                if backend == "ck"
                 else has_blas
             )
             case_failed = (
@@ -311,6 +325,7 @@ def main() -> int:
                         "max_ms": perf.get("max_ms", ""),
                         "cv_pct": cv_pct,
                         "tflops": perf.get("tflops", ""),
+                        "tops": perf.get("tops", ""),
                         "ck_over_blas": ratio,
                         "exit_code": completed.returncode,
                         "summary": summary,

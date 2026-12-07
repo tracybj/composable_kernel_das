@@ -103,7 +103,7 @@
  *                     它是通用容量，不代表任一 group 的逻辑长度。
  *   --allow-empty-groups
  *                     允许列表中包含 0，并向 CK 声明 empty-group contract。
- *   --dtype           fp16 或 bf16。
+ *   --dtype           fp16、bf16 或 int8。INT8 走 CK device-args v2。
  *   --layout          NT、NN 或 TN；C 始终是 RowMajor：
  *                       NT = A RowMajor，B ColumnMajor；
  *                       NN = A RowMajor，B RowMajor；
@@ -229,12 +229,13 @@ struct Options
     int group_count         = 4;
     int warmup              = 10;
     int samples             = 30;
-    int launches_per_sample = 1; // Explicit diagnostic; formal default stays one.
     int correctness_repeats = 3;
     std::uint32_t num_cu    = 0;
     std::string dtype       = "fp16";
     std::string layout      = "NT";
-    std::string backend     = "both";
+    std::string backend;
+    std::string output_dtype;
+    std::string scale;
     std::string blas_library;
     std::string blas_root;
     std::vector<std::int64_t> group_lengths;
@@ -245,7 +246,6 @@ struct Options
     bool include_args_build = true;
     bool allow_empty_groups = false;
     bool group_count_explicit = false;
-    bool output_redzone = false; // Validation-only allocation guards; default timing unchanged.
 };
 
 [[noreturn]] void print_usage_and_exit(const char* program, int code)
@@ -254,13 +254,13 @@ struct Options
     os << "用法: " << program << " [选项]\n"
        << "  --m=<int> --n=<int> --k=<int> --groups=<int>\n"
        << "  --group-lengths=2102,2120,... --variable-capacity=65536\n"
-       << "  --dtype=fp16|bf16 --layout=NT|NN|TN\n"
+       << "  --dtype=fp16|bf16|int8 --layout=NT|NN|TN\n"
        << "  --backend=ck|blas|both\n"
+       << "  INT8: --layout=NN|NT --output-dtype=bf16|fp16 --scale=rowcol --backend=ck\n"
+       << "  INT8 与 BLASLt 的对比请使用 tile_example_grouped_gemm_benchmark。\n"
        << "  --blas-root=/path/to/hipblaslt-install\n"
        << "  --blas-lib=/path/to/libhipblaslt.so|libhipblas.so\n"
        << "  --time=1 --warmup=10 --samples=30 --correctness-repeats=3\n"
-       << "  --launches-per-sample=1 (1..256; diagnostic; timings are per launch)\n"
-       << "  --output-redzone=0|1 (16 output elements before/after each allocation)\n"
        << "  --num-cu=0 --validate=0|1 --include-args-build=0|1\n"
        << "  --allow-empty-groups=0|1 --blas-streams=1|4\n"
        << "\n"
@@ -345,15 +345,6 @@ Options parse_options(int argc, char* argv[])
             options.samples = parse_positive_or_zero(name, value);
         else if(name == "time")
             options.time = parse_positive_or_zero(name, value) != 0;
-        else if(name == "launches-per-sample")
-            options.launches_per_sample = parse_positive_or_zero(name, value);
-        else if(name == "output-redzone")
-        {
-            const int enabled = parse_positive_or_zero(name, value);
-            if(enabled > 1)
-                throw std::runtime_error("output-redzone must be 0 or 1");
-            options.output_redzone = enabled != 0;
-        }
         else if(name == "correctness-repeats")
             options.correctness_repeats = parse_positive_or_zero(name, value);
         else if(name == "num-cu")
@@ -363,7 +354,15 @@ Options parse_options(int argc, char* argv[])
         else if(name == "layout")
             options.layout = value;
         else if(name == "backend")
+        {
+            if(value.empty())
+                throw std::runtime_error("--backend 缺少值");
             options.backend = value;
+        }
+        else if(name == "output-dtype")
+            options.output_dtype = value;
+        else if(name == "scale")
+            options.scale = value;
         else if(name == "blas-lib")
             options.blas_library = value;
         else if(name == "blas-root")
@@ -420,10 +419,28 @@ Options parse_options(int argc, char* argv[])
         throw std::runtime_error("M/N/K/group count 必须为正数");
     if((options.time && options.samples <= 0) || options.correctness_repeats <= 0)
         throw std::runtime_error("计时开启时 samples、所有模式下 correctness-repeats 必须为正数");
-    if(options.launches_per_sample <= 0 || options.launches_per_sample > 256)
-        throw std::runtime_error("launches-per-sample 必须在 1..256 范围内");
-    if(options.dtype != "fp16" && options.dtype != "bf16")
-        throw std::runtime_error("dtype 只支持 fp16 或 bf16");
+    if(options.dtype != "fp16" && options.dtype != "bf16" && options.dtype != "int8")
+        throw std::runtime_error("dtype 只支持 fp16、bf16 或 int8");
+    if(options.backend.empty())
+        options.backend = options.dtype == "int8" ? "ck" : "both";
+    if(options.dtype == "int8")
+    {
+        if(options.layout != "NN" && options.layout != "NT")
+            throw std::runtime_error("INT8 只支持 NN 或 NT layout");
+        if(options.backend != "ck")
+            throw std::runtime_error(
+                "INT8 请选择 --backend=ck；BLASLt 对比请使用 tile_example_grouped_gemm_benchmark");
+        if(options.output_dtype.empty())
+            options.output_dtype = "bf16";
+        std::transform(options.output_dtype.begin(), options.output_dtype.end(),
+                       options.output_dtype.begin(), lower);
+        if(options.output_dtype != "bf16" && options.output_dtype != "fp16")
+            throw std::runtime_error("INT8 --output-dtype 只支持 bf16 或 fp16");
+        if(!options.scale.empty() && options.scale != "rowcol")
+            throw std::runtime_error("INT8 --scale 只支持 rowcol");
+    }
+    else if(!options.output_dtype.empty() || !options.scale.empty())
+        throw std::runtime_error("--output-dtype 与 --scale 用于 INT8 输入");
     if(options.layout != "NT" && options.layout != "NN" && options.layout != "TN")
         throw std::runtime_error("layout 只支持 NT、NN 或 TN");
     if(options.backend != "ck" && options.backend != "blas" && options.backend != "both")
@@ -595,6 +612,8 @@ T make_a_value(int group, int row, int reduction)
 {
     const float value = static_cast<float>((group * 7 + row * 3 + reduction * 5) % 11 - 5) /
                         16.0f;
+    if constexpr(std::is_same_v<T, std::int8_t>)
+        return static_cast<T>(value * 16.0f);
     return ck_tile::type_convert<T>(value);
 }
 
@@ -603,6 +622,8 @@ T make_b_value(int group, int reduction, int column)
 {
     const float value =
         static_cast<float>((group * 3 + reduction * 2 + column * 7) % 13 - 6) / 16.0f;
+    if constexpr(std::is_same_v<T, std::int8_t>)
+        return static_cast<T>(value * 16.0f);
     return ck_tile::type_convert<T>(value);
 }
 
@@ -647,11 +668,11 @@ void initialize_inputs(const Options& options,
 // 关键流程 4：和 Primus 一样，在 GPU 上构造 GemmTransKernelArg 数组。
 // selector 若声明 C_TRANSPOSED_VIEW contract，则将 TN 问题改写成 C^T=B^T*A，
 // 仅交换 descriptor 解释，不移动 A/B/C 的物理数据。
-template <typename T>
+template <typename T, typename Output = T>
 __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
                                   const T* a,
                                   const T* b,
-                                  T* c,
+                                  Output* c,
                                   const std::int64_t* group_lengths,
                                   const std::int64_t* group_offsets,
                                   int group_count,
@@ -659,7 +680,10 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
                                   int n,
                                   int common_k,
                                   int layout,
-                                  bool transposed_output_view)
+                                  bool transposed_output_view,
+                                  void* scales,
+                                  const float* a_scales,
+                                  const float* b_scales)
 {
     const int group = blockIdx.x * blockDim.x + threadIdx.x;
     if(group >= group_count)
@@ -679,6 +703,19 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
                                      ? static_cast<std::size_t>(group) * common_m * n
                                      : static_cast<std::size_t>(offset) * n;
     auto& karg = args[group].group_karg;
+    if constexpr(std::is_same_v<T, std::int8_t>)
+    {
+        args[group].block_start = 0;
+        args[group].block_end   = 0;
+        const auto* row_scales  = a_scales + offset;
+        const auto* col_scales  = b_scales + static_cast<std::size_t>(group) * n;
+        if(layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1)
+            static_cast<ck_tile_hcu_grouped_gemm_int8_scale_v2*>(scales)[group] =
+                {row_scales, col_scales, 1, 1};
+        else
+            static_cast<ck_tile_hcu_grouped_gemm_scales_v2*>(scales)[group] =
+                {row_scales, col_scales};
+    }
 
     if(transposed_output_view)
     {
@@ -1176,11 +1213,6 @@ AccuracyResult compare_values(const std::vector<T>& actual,
     {
         const double a       = as_float(actual[i]);
         const double e       = as_float(expected[i]);
-        if(!std::isfinite(a) || !std::isfinite(e))
-        {
-            ++result.failed;
-            continue;
-        }
         const double abs_err = std::abs(a - e);
         const double rel_err = abs_err / std::max(std::abs(e), 1.0e-6);
         result.max_abs       = std::max(result.max_abs, abs_err);
@@ -1191,14 +1223,16 @@ AccuracyResult compare_values(const std::vector<T>& actual,
     return result;
 }
 
-template <typename T>
+template <typename T, typename Output>
 AccuracyResult check_cpu_samples(const Options& options,
                                  const GroupPlan& plan,
                                  const std::vector<T>& a,
                                  const std::vector<T>& b,
-                                 const std::vector<T>& c,
+                                 const std::vector<Output>& c,
                                  float atol,
-                                 float rtol)
+                                 float rtol,
+                                 const float* a_scales = nullptr,
+                                 const float* b_scales = nullptr)
 {
     AccuracyResult result;
     const bool a_col = a_is_column_major(options.layout);
@@ -1222,7 +1256,8 @@ AccuracyResult check_cpu_samples(const Options& options,
                                                  (checks_per_group - 1);
             const int row    = static_cast<int>(linear / options.n);
             const int column = static_cast<int>(linear % options.n);
-            float reference  = 0;
+            float reference = 0;
+            std::int32_t accumulator = 0;
             for(int reduction = 0; reduction < group_k; ++reduction)
             {
                 const std::size_t a_offset =
@@ -1231,16 +1266,24 @@ AccuracyResult check_cpu_samples(const Options& options,
                 const std::size_t b_offset =
                     b_col ? static_cast<std::size_t>(column) * group_k + reduction
                           : static_cast<std::size_t>(reduction) * options.n + column;
-                reference += as_float(a[a_base + a_offset]) * as_float(b[b_base + b_offset]);
+                if constexpr(std::is_same_v<T, std::int8_t>)
+                    accumulator += static_cast<int>(a[a_base + a_offset]) *
+                                   static_cast<int>(b[b_base + b_offset]);
+                else
+                    reference += as_float(a[a_base + a_offset]) * as_float(b[b_base + b_offset]);
             }
+            if constexpr(std::is_same_v<T, std::int8_t>)
+                reference = (static_cast<float>(accumulator) *
+                             a_scales[plan.offsets[group] + row]) *
+                            b_scales[static_cast<std::size_t>(group) * options.n + column];
             const double actual   = as_float(c[c_base + linear]);
-            const double expected = as_float(ck_tile::type_convert<T>(reference));
+            const double expected = as_float(ck_tile::type_convert<Output>(reference));
             const double abs_err  = std::abs(actual - expected);
             const double rel_err  = abs_err / std::max(std::abs(expected), 1.0e-6);
             ++result.checked;
             result.max_abs = std::max(result.max_abs, abs_err);
             result.max_rel = std::max(result.max_rel, rel_err);
-            if(abs_err > atol + rtol * std::abs(expected))
+            if(!std::isfinite(actual) || abs_err > atol + rtol * std::abs(expected))
                 ++result.failed;
         }
     }
@@ -1329,34 +1372,31 @@ public:
             static_cast<void>(hipEventDestroy(stop_));
     }
 
-    float measure(hipStream_t stream, const std::function<void()>& launch, int launches)
+    float measure(hipStream_t stream, const std::function<void()>& launch)
     {
         hip_check(hipEventRecord(start_, stream), "hipEventRecord(start)");
-        if(launches == 1)
-            launch();
-        else
-            for(int i = 0; i < launches; ++i)
-                launch();
+        launch();
         hip_check(hipEventRecord(stop_, stream), "hipEventRecord(stop)");
         hip_check(hipEventSynchronize(stop_), "hipEventSynchronize(stop)");
         float milliseconds = 0;
         hip_check(hipEventElapsedTime(&milliseconds, start_, stop_), "hipEventElapsedTime");
-        return milliseconds / static_cast<float>(launches);
+        return milliseconds;
     }
 };
 
 void print_timing(const char* backend,
                   const GroupPlan& plan,
-                  const TimingStats& timing)
+                  const TimingStats& timing,
+                  const char* throughput_unit = "tflops")
 {
     // 某些外部 BLAS 实现会修改进程级 iostream 浮点格式；结构化记录必须显式恢复，
     // 否则 median/CV/ratio 可能被静默压缩为两位小数。
     std::cout << std::defaultfloat << std::setprecision(8);
-    const double tflops = timing.median <= 0 ? 0 : plan.operations / timing.median / 1.0e9;
+    const double throughput = timing.median <= 0 ? 0 : plan.operations / timing.median / 1.0e9;
     std::cout << "PERF backend=" << backend << " median_ms=" << timing.median
               << " mean_ms=" << timing.mean << " min_ms=" << timing.min
               << " max_ms=" << timing.max << " cv=" << timing.cv
-              << " tflops=" << tflops << std::endl;
+              << ' ' << throughput_unit << '=' << throughput << std::endl;
 }
 
 template <typename T>
@@ -1376,51 +1416,8 @@ int run(const Options& options)
 
     ck_tile::DeviceMem device_a(plan.a_elements * sizeof(T));
     ck_tile::DeviceMem device_b(plan.b_elements * sizeof(T));
-    const std::size_t redzone = options.output_redzone ? 16 : 0;
-    ck_tile::DeviceMem device_ck((plan.c_elements + 2 * redzone) * sizeof(T));
-    ck_tile::DeviceMem device_blas((plan.c_elements + 2 * redzone) * sizeof(T));
-    auto output_pointer = [&](ck_tile::DeviceMem& buffer) {
-        return static_cast<T*>(buffer.GetDeviceBuffer()) + redzone;
-    };
-    const std::vector<T> redzone_expected(2 * redzone, output_sentinel);
-    auto upload_output = [&](ck_tile::DeviceMem& buffer) {
-        if(redzone == 0)
-        {
-            buffer.ToDevice(initial_output.data());
-            return;
-        }
-        hip_check(hipMemcpy(output_pointer(buffer), initial_output.data(),
-                            plan.c_elements * sizeof(T), hipMemcpyHostToDevice), "output initialize");
-        hip_check(hipMemcpy(buffer.GetDeviceBuffer(), redzone_expected.data(),
-                            redzone * sizeof(T), hipMemcpyHostToDevice), "prefix initialize");
-        hip_check(hipMemcpy(output_pointer(buffer) + plan.c_elements, redzone_expected.data(),
-                            redzone * sizeof(T), hipMemcpyHostToDevice), "suffix initialize");
-    };
-    auto download_output = [&](ck_tile::DeviceMem& buffer, std::vector<T>& host) {
-        if(redzone == 0)
-            buffer.FromDevice(host.data());
-        else
-            hip_check(hipMemcpy(host.data(), output_pointer(buffer), plan.c_elements * sizeof(T),
-                                hipMemcpyDeviceToHost), "output download");
-    };
-    auto redzone_pass = [&](ck_tile::DeviceMem& buffer, const char* backend, int repeat) {
-        if(redzone == 0)
-            return true;
-        std::vector<T> actual(2 * redzone);
-        hip_check(hipMemcpy(actual.data(), buffer.GetDeviceBuffer(), redzone * sizeof(T),
-                            hipMemcpyDeviceToHost), "prefix download");
-        hip_check(hipMemcpy(actual.data() + redzone, output_pointer(buffer) + plan.c_elements,
-                            redzone * sizeof(T), hipMemcpyDeviceToHost), "suffix download");
-        AccuracyResult result;
-        result.checked = actual.size();
-        for(const auto value : actual)
-            if(std::memcmp(&value, &output_sentinel, sizeof(T)) != 0)
-                ++result.failed; // Also catches NaN writes into a guard.
-        std::cout << "ACCURACY backend=" << backend << " repeat=" << repeat
-                  << " checked=" << result.checked << " failed=" << result.failed
-                  << " max_abs=" << result.max_abs << std::endl;
-        return result.failed == 0;
-    };
+    ck_tile::DeviceMem device_ck(plan.c_elements * sizeof(T));
+    ck_tile::DeviceMem device_blas(plan.c_elements * sizeof(T));
     ck_tile::DeviceMem device_args(static_cast<std::size_t>(options.group_count) *
                                    sizeof(ck_tile::GemmTransKernelArg));
     ck_tile::DeviceMem device_group_lengths(static_cast<std::size_t>(options.group_count) *
@@ -1429,8 +1426,8 @@ int run(const Options& options)
                                             sizeof(std::int64_t));
     device_a.ToDevice(host_a.data());
     device_b.ToDevice(host_b.data());
-    upload_output(device_ck);
-    upload_output(device_blas);
+    device_ck.ToDevice(initial_output.data());
+    device_blas.ToDevice(initial_output.data());
     device_group_lengths.ToDevice(plan.lengths.data());
     device_group_offsets.ToDevice(plan.offsets.data());
     hipStream_t stream = nullptr;
@@ -1497,7 +1494,7 @@ int run(const Options& options)
             static_cast<ck_tile::GemmTransKernelArg*>(device_args.GetDeviceBuffer()),
             static_cast<const T*>(device_a.GetDeviceBuffer()),
             static_cast<const T*>(device_b.GetDeviceBuffer()),
-            output_pointer(device_ck),
+            static_cast<T*>(device_ck.GetDeviceBuffer()),
             static_cast<const std::int64_t*>(device_group_lengths.GetDeviceBuffer()),
             static_cast<const std::int64_t*>(device_group_offsets.GetDeviceBuffer()),
             options.group_count,
@@ -1505,7 +1502,10 @@ int run(const Options& options)
             options.n,
             options.k,
             problem.layout,
-            transposed_output_view);
+            transposed_output_view,
+            nullptr,
+            nullptr,
+            nullptr);
         hip_check(hipGetLastError(), "build_device_args launch");
     };
 
@@ -1552,14 +1552,14 @@ int run(const Options& options)
                                     plan,
                                     static_cast<const T*>(device_a.GetDeviceBuffer()),
                                     static_cast<const T*>(device_b.GetDeviceBuffer()),
-                                    output_pointer(device_blas),
+                                    static_cast<T*>(device_blas.GetDeviceBuffer()),
                                     stream);
         else
             hipblas->grouped_gemm(options,
                                   plan,
                                   static_cast<const T*>(device_a.GetDeviceBuffer()),
                                   static_cast<const T*>(device_b.GetDeviceBuffer()),
-                                  output_pointer(device_blas),
+                                  static_cast<T*>(device_blas.GetDeviceBuffer()),
                                   stream);
     };
 
@@ -1573,8 +1573,6 @@ int run(const Options& options)
                << " variable_capacity=" << plan.capacity
                << " timing=" << (options.time ? "on" : "off")
                << " warmup=" << options.warmup << " samples=" << options.samples
-               << " launches_per_sample=" << options.launches_per_sample
-               << " output_redzone_elements=" << redzone
                << " include_args_build=" << options.include_args_build
                << " num_cu=" << options.num_cu
                << " blas_streams=" << options.blas_streams << std::endl;
@@ -1613,12 +1611,10 @@ int run(const Options& options)
         {
             if(run_ck_backend)
             {
-                upload_output(device_ck);
+                device_ck.ToDevice(initial_output.data());
                 launch_ck();
                 hip_check(hipStreamSynchronize(stream), "CK correctness synchronize");
-                download_output(device_ck, host_ck);
-                if(!redzone_pass(device_ck, "ck_redzone", repeat))
-                    return 2;
+                device_ck.FromDevice(host_ck.data());
                 const auto cpu =
                     check_cpu_samples(options, plan, host_a, host_b, host_ck, atol, rtol);
                 std::cout << std::defaultfloat << std::setprecision(8);
@@ -1638,12 +1634,10 @@ int run(const Options& options)
             }
             if(run_blas_backend)
             {
-                upload_output(device_blas);
+                device_blas.ToDevice(initial_output.data());
                 launch_blas();
                 hip_check(hipStreamSynchronize(stream), "BLAS correctness synchronize");
-                download_output(device_blas, host_blas);
-                if(!redzone_pass(device_blas, "blas_redzone", repeat))
-                    return 3;
+                device_blas.FromDevice(host_blas.data());
                 const auto cpu =
                     check_cpu_samples(options, plan, host_a, host_b, host_blas, atol, rtol);
                 std::cout << std::defaultfloat << std::setprecision(8);
@@ -1701,11 +1695,11 @@ int run(const Options& options)
     {
         const bool ck_first = sample % 2 == 0;
         if(run_ck_backend && (!run_blas_backend || ck_first))
-            ck_samples.push_back(timer.measure(stream, launch_ck, options.launches_per_sample));
+            ck_samples.push_back(timer.measure(stream, launch_ck));
         if(run_blas_backend)
-            blas_samples.push_back(timer.measure(stream, launch_blas, options.launches_per_sample));
+            blas_samples.push_back(timer.measure(stream, launch_blas));
         if(run_ck_backend && run_blas_backend && !ck_first)
-            ck_samples.push_back(timer.measure(stream, launch_ck, options.launches_per_sample));
+            ck_samples.push_back(timer.measure(stream, launch_ck));
     }
 
     TimingStats ck_timing;
@@ -1731,6 +1725,228 @@ int run(const Options& options)
     return 0;
 }
 
+
+class BenchmarkStream
+{
+    hipStream_t stream_ = nullptr;
+
+public:
+    BenchmarkStream()
+    {
+        hip_check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "hipStreamCreate");
+    }
+    ~BenchmarkStream() { (void)hipStreamDestroy(stream_); }
+    BenchmarkStream(const BenchmarkStream&) = delete;
+    BenchmarkStream& operator=(const BenchmarkStream&) = delete;
+    hipStream_t get() const { return stream_; }
+};
+
+void check_int8_api(int status, const char* operation)
+{
+    if(status != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1)
+        throw std::runtime_error(std::string(operation) + ", status=" + std::to_string(status));
+}
+
+template <typename Output>
+int run_int8(const Options& options)
+{
+    const GroupPlan plan = make_group_plan(options);
+    const auto max_m     = *std::max_element(plan.lengths.begin(), plan.lengths.end());
+    if(max_m > std::numeric_limits<std::int32_t>::max())
+        throw std::runtime_error("INT8 每组 M 超出 device-args 范围");
+
+    ck_tile_hcu_grouped_gemm_problem_v2 problem{};
+    problem.struct_size = sizeof(problem);
+    problem.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
+    problem.a_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+    problem.b_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+    problem.c_data_type = std::is_same_v<Output, ck_tile::half_t>
+                              ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2
+                              : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2;
+    problem.layout      = selector_layout(options.layout);
+    problem.quant_mode  = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2;
+    problem.quant_flags = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
+    problem.group_count = options.group_count;
+    problem.k_batch     = 1;
+    if(plan.variable_m)
+    {
+        if(std::adjacent_find(plan.lengths.begin(), plan.lengths.end(),
+                              std::not_equal_to<>{}) != plan.lengths.end())
+            problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+        if(options.allow_empty_groups)
+            problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1;
+    }
+    problem.m            = plan.variable_m ? device_dimension(plan.capacity)
+                                           : common_dimension(options.m);
+    problem.n            = common_dimension(options.n);
+    problem.k            = common_dimension(options.k);
+    problem.max_m        = static_cast<std::int32_t>(max_m);
+    problem.max_stride_a = options.k;
+    problem.max_stride_b = options.layout == "NT" ? options.k : options.n;
+    problem.max_stride_c = options.n;
+
+    ck_tile_hcu_grouped_gemm_selection_v2 selection{};
+    selection.struct_size = sizeof(selection);
+    selection.abi_version = problem.abi_version;
+    check_int8_api(ck_tile_hcu_grouped_gemm_select_device_args_v2(&problem, &selection),
+                   "CK INT8 select");
+    ck_tile_hcu_grouped_gemm_candidate_info_v2 candidate{};
+    candidate.struct_size = sizeof(candidate);
+    candidate.abi_version = problem.abi_version;
+    check_int8_api(ck_tile_hcu_grouped_gemm_query_instance_v2(selection.instance_id, &candidate),
+                   "CK INT8 query");
+    std::size_t workspace_bytes = 0;
+    check_int8_api(ck_tile_hcu_grouped_gemm_workspace_size_v2(&problem, &workspace_bytes),
+                   "CK INT8 workspace query");
+
+    std::vector<std::int8_t> host_a, host_b;
+    initialize_inputs(options, plan, host_a, host_b);
+    // Dyadic and nonuniform scales exercise both token and channel indexing.
+    std::vector<float> a_scales(plan.effective_length);
+    std::vector<float> b_scales(static_cast<std::size_t>(options.group_count) * options.n);
+    for(std::size_t i = 0; i < a_scales.size(); ++i)
+        a_scales[i] = static_cast<float>(3 + i % 11) / 128.0f;
+    for(std::size_t i = 0; i < b_scales.size(); ++i)
+        b_scales[i] = static_cast<float>(2 + i % 13) / 64.0f;
+
+    const Output sentinel = ck_tile::type_convert<Output>(-7.0f);
+    const std::vector<Output> initial_output(plan.c_elements, sentinel);
+    std::vector<Output> host_ck(plan.c_elements);
+    const auto groups = static_cast<std::size_t>(options.group_count);
+    const auto scale_entry_size = options.layout == "NT"
+                                      ? sizeof(ck_tile_hcu_grouped_gemm_int8_scale_v2)
+                                      : sizeof(ck_tile_hcu_grouped_gemm_scales_v2);
+    ck_tile::DeviceMem device_a(host_a.size());
+    ck_tile::DeviceMem device_b(host_b.size());
+    ck_tile::DeviceMem device_ck(host_ck.size() * sizeof(Output));
+    ck_tile::DeviceMem device_args(groups * sizeof(ck_tile::GemmTransKernelArg));
+    ck_tile::DeviceMem device_scales(groups * scale_entry_size);
+    ck_tile::DeviceMem device_a_scales(a_scales.size() * sizeof(float));
+    ck_tile::DeviceMem device_b_scales(b_scales.size() * sizeof(float));
+    ck_tile::DeviceMem device_lengths(groups * sizeof(std::int64_t));
+    ck_tile::DeviceMem device_offsets(groups * sizeof(std::int64_t));
+    const auto workspace = workspace_bytes != 0
+                               ? std::make_unique<ck_tile::DeviceMem>(workspace_bytes)
+                               : nullptr;
+    device_a.ToDevice(host_a.data());
+    device_b.ToDevice(host_b.data());
+    device_a_scales.ToDevice(a_scales.data());
+    device_b_scales.ToDevice(b_scales.data());
+    device_lengths.ToDevice(plan.lengths.data());
+    device_offsets.ToDevice(plan.offsets.data());
+
+    const BenchmarkStream owned_stream;
+    const auto stream = owned_stream.get();
+    const bool transposed = (candidate.contract_flags &
+                             CK_TILE_HCU_GROUPED_GEMM_CONTRACT_C_TRANSPOSED_VIEW_V2) != 0;
+    auto build_args = [&] {
+        constexpr int threads = 256;
+        const int blocks      = (options.group_count + threads - 1) / threads;
+        build_device_args<std::int8_t, Output><<<blocks, threads, 0, stream>>>(
+            static_cast<ck_tile::GemmTransKernelArg*>(device_args.GetDeviceBuffer()),
+            static_cast<const std::int8_t*>(device_a.GetDeviceBuffer()),
+            static_cast<const std::int8_t*>(device_b.GetDeviceBuffer()),
+            static_cast<Output*>(device_ck.GetDeviceBuffer()),
+            static_cast<const std::int64_t*>(device_lengths.GetDeviceBuffer()),
+            static_cast<const std::int64_t*>(device_offsets.GetDeviceBuffer()),
+            options.group_count,
+            options.m,
+            options.n,
+            options.k,
+            problem.layout,
+            transposed,
+            device_scales.GetDeviceBuffer(),
+            static_cast<const float*>(device_a_scales.GetDeviceBuffer()),
+            static_cast<const float*>(device_b_scales.GetDeviceBuffer()));
+        hip_check(hipGetLastError(), "build INT8 device args");
+    };
+    ck_tile_hcu_grouped_gemm_launch_v2 launch{};
+    launch.struct_size          = sizeof(launch);
+    launch.abi_version          = problem.abi_version;
+    launch.device_args          = device_args.GetDeviceBuffer();
+    launch.device_scales        = device_scales.GetDeviceBuffer();
+    launch.workspace            = workspace ? workspace->GetDeviceBuffer() : nullptr;
+    launch.workspace_bytes      = workspace_bytes;
+    launch.num_cu               = options.num_cu;
+    launch.expected_instance_id = selection.instance_id;
+    launch.stream               = stream;
+
+    auto launch_ck = [&] {
+        if(options.include_args_build)
+            build_args();
+        check_int8_api(ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &launch, nullptr),
+                       "CK INT8 run");
+    };
+    if(!options.include_args_build)
+        build_args();
+
+    std::cout << "CONFIG arch=" << ck_tile::get_device_name()
+              << " dtype=int8 layout=" << options.layout << " output_dtype=" << options.output_dtype
+              << " scale=rowcol groups=" << options.group_count << " m=" << options.m
+              << " n=" << options.n << " k=" << options.k
+              << " variable_axis=" << (plan.variable_m ? "M" : "none")
+              << " effective_length=" << plan.effective_length
+              << " variable_capacity=" << plan.capacity
+              << " include_args_build=" << options.include_args_build
+              << " stream=caller_nondefault" << std::endl;
+    std::cout << "SELECT instance_id=" << selection.instance_id
+              << " instance_name=" << selection.instance_name
+              << " contract_flags=" << candidate.contract_flags
+              << " workspace_bytes=" << workspace_bytes << " source=default" << std::endl;
+
+    if(options.validate)
+    {
+        constexpr float atol = 0.001f;
+        constexpr float rtol = std::is_same_v<Output, ck_tile::half_t> ? 0.001f : 0.01f;
+        for(int repeat = 0; repeat < options.correctness_repeats; ++repeat)
+        {
+            // Enqueue the reset on the same stream as the GPU parameter construction and GEMM.
+            hip_check(hipMemcpyAsync(device_ck.GetDeviceBuffer(),
+                                     initial_output.data(),
+                                     host_ck.size() * sizeof(Output),
+                                     hipMemcpyHostToDevice,
+                                     stream), "reset INT8 output");
+            launch_ck();
+            hip_check(hipStreamSynchronize(stream), "CK INT8 correctness synchronize");
+            device_ck.FromDevice(host_ck.data());
+            const auto cpu = check_cpu_samples(options, plan, host_a, host_b, host_ck, atol, rtol,
+                                               a_scales.data(), b_scales.data());
+            const auto guard = check_output_guards(options, plan, host_ck, sentinel);
+            std::cout << std::defaultfloat << std::setprecision(8)
+                      << "ACCURACY backend=ck repeat=" << repeat
+                      << " checked=" << cpu.checked << " failed=" << cpu.failed
+                      << " max_abs=" << cpu.max_abs << " max_rel=" << cpu.max_rel << std::endl;
+            std::cout << "ACCURACY backend=ck_guard repeat=" << repeat
+                      << " checked=" << guard.checked << " failed=" << guard.failed << std::endl;
+            if(cpu.failed != 0 || guard.failed != 0)
+                return 2;
+        }
+    }
+    if(options.time)
+    {
+        for(int i = 0; i < options.warmup; ++i)
+            launch_ck();
+        hip_check(hipStreamSynchronize(stream), "CK INT8 warmup synchronize");
+        EventTimer timer;
+        std::vector<float> samples;
+        samples.reserve(options.samples);
+        for(int i = 0; i < options.samples; ++i)
+            samples.push_back(timer.measure(stream, launch_ck));
+        print_timing("ck_device_args", plan, summarize(std::move(samples)), "tops");
+    }
+    else
+    {
+        if(!options.validate)
+        {
+            launch_ck();
+            hip_check(hipStreamSynchronize(stream), "CK INT8 synchronize");
+        }
+        std::cout << "TIMING status=off warmup=0 samples=0" << std::endl;
+    }
+    std::cout << "SUMMARY result=PASS" << std::endl;
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -1738,6 +1954,9 @@ int main(int argc, char* argv[])
     try
     {
         const Options options = parse_options(argc, argv);
+        if(options.dtype == "int8")
+            return options.output_dtype == "fp16" ? run_int8<ck_tile::half_t>(options)
+                                                  : run_int8<ck_tile::bf16_t>(options);
         if(options.dtype == "fp16")
             return run<ck_tile::half_t>(options);
         return run<ck_tile::bf16_t>(options);

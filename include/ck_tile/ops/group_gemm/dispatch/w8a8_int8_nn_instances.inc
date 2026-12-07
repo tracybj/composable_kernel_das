@@ -4,20 +4,6 @@
 CK_TILE_INT8_NN_INSTANCE(fallback, 0, "invalid",
     return launch_int8_nn_mmac<OutDataType>(args, s);)
 
-CK_TILE_INT8_NN_INSTANCE(prefill_overlap, 56, "prefill_longk_overlap_hoist",
-    using Tile = Int8NNTileShape<256, 256, 32, 4, 2>;
-    using Config = Int8NNMatrixOptions<true, 1, false,
-                                      Int8NNMatrixSchedule::OverlapHoist,
-                                      Int8NNMatrixWriteback::Shuffle2>;
-    return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);)
-
-CK_TILE_INT8_NN_INSTANCE(prefill_sticky, 57, "prefill_longk_sticky_hoist",
-    using Tile = Int8NNTileShape<256, 256, 32, 4, 2>;
-    using Config = Int8NNMatrixOptions<true, 1, false,
-                                      Int8NNMatrixSchedule::StickyHoist,
-                                      Int8NNMatrixWriteback::Shuffle2>;
-    return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);)
-
 CK_TILE_INT8_NN_INSTANCE(prefill_ring, 58, "v32_pf_256_noslc_b1",
     using Tile = Int8NNTileShape<256, 256, 32, 4, 2>;
     using Config = Int8NNMatrixOptions<true, 1, false,
@@ -66,9 +52,6 @@ CK_TILE_INT8_NN_INSTANCE(decode_128_bk64, 72, "v32_dec_128x128x64_b1",
 CK_TILE_INT8_NN_INSTANCE(wave16_n128, 73, "v32_wp_16x128_lsu2",
     return launch_int8_nn_wave_private_lsu<Int8NNWaveInstance<OutDataType, 16, 128, 2, 2, 1>>(args, s);)
 
-CK_TILE_INT8_NN_INSTANCE(wave32_n128, 74, "v32_wp_32x128_lsu2",
-    return launch_int8_nn_wave_private_lsu<Int8NNWaveInstance<OutDataType, 32, 128, 2, 2, 1>>(args, s);)
-
 CK_TILE_INT8_NN_INSTANCE(wave16_n64, 76, "v32_wp_16x64_lsu4",
     return launch_int8_nn_wave_private_lsu<Int8NNWaveInstance<OutDataType, 16, 64, 1, 4, 1>>(args, s);)
 
@@ -100,13 +83,6 @@ CK_TILE_INT8_NN_INSTANCE(wave32_pair_scale, 183, "scaled_wp_32x64_pair16",
 CK_TILE_INT8_NN_INSTANCE(wave32_vector_a, 189, "vector_a_epilogue_slc",
     return launch_int8_nn_vector_a_decode<OutDataType, false, true, false>(args, s);)
 
-CK_TILE_INT8_NN_INSTANCE(matrix_128_pad_band4, 203, "matrix_128x128_s4_b2",
-    using Tile = Int8NNTileShape<128, 128, 32, 2, 2>;
-    using Config = Int8NNMatrixOptions<false, 4, true,
-                                      Int8NNMatrixSchedule::Standard,
-                                      Int8NNMatrixWriteback::Shuffle2>;
-    return launch_int8_nn_matrix<Int8NNProblem<Tile, OutDataType, Config>>(args, s);)
-
 CK_TILE_INT8_NN_INSTANCE(matrix_128_pad_8wave, 208, "matrix_128x128_w2x4_s4",
     using Tile = Int8NNTileShape<128, 128, 32, 2, 4>;
     using Config = Int8NNMatrixOptions<false, 2, true,
@@ -122,11 +98,6 @@ CK_TILE_INT8_NN_INSTANCE(wave32_n128_full_output, 209, "wave32_n128_full_output"
         if (arg.m % Tile::kM || arg.n % Tile::kN)
             return launch_int8_nn_mmac<OutDataType>(args, s);
     return launch_int8_nn_wave_private_lsu<Pipeline>(args, s);)
-
-CK_TILE_INT8_NN_INSTANCE(wave32_n128_vector_a_full_output, 220, "wave32_n128_vector_a_full_output",
-    using Pipeline = Int8NNWaveInstance<OutDataType, 32, 128, 2, 2, 1, false,
-                                       FullTileVectorAWaveOptions>;
-    return launch_int8_nn_full_tile_vector_wave<Pipeline>(args, s);)
 
 CK_TILE_INT8_NN_INSTANCE(wave16_n128_aligned_slc_b, 224, "wave16_n128_aligned_slc_b",
     using Pipeline = Int8NNWaveInstance<OutDataType, 16, 128, 2, 2, 1, true,
@@ -147,16 +118,6 @@ CK_TILE_INT8_NN_INSTANCE(decode32_bk64_no_priority, 246, "decode32_bk64_no_prior
     using Tile = Int8NNTileShape<32, 128, 64, 2, 2>;
     using Config = Int8NNDecode64NoPriorityOptions<1, 0>;
     return launch_int8_nn_decode_matrix64<Int8NNProblem<Tile, OutDataType, Config>>(args, s);)
-
-CK_TILE_INT8_NN_INSTANCE(wave16_n128_three_slots, 253, "wave16_n128_three_slots",
-    using Pipeline = Int8NNWaveInstance<OutDataType, 16, 128, 2, 2, 1, false,
-                                       CompactDecodeWaveOptions<3>>;
-    return launch_int8_nn_wave_private_lsu<Pipeline>(args, s);)
-
-CK_TILE_INT8_NN_INSTANCE(wave16_n64_two_slots, 254, "wave16_n64_two_slots",
-    using Pipeline = Int8NNWaveInstance<OutDataType, 16, 64, 1, 4, 1, false,
-                                       CompactDecodeWaveOptions<2>>;
-    return launch_int8_nn_wave_private_lsu<Pipeline>(args, s);)
 
 CK_TILE_INT8_NN_INSTANCE(wave16_n128_three_slots_slc_b, 256, "wave16_n128_three_slots_slc_b",
     using Pipeline = Int8NNWaveInstance<OutDataType, 16, 128, 2, 2, 1, true,

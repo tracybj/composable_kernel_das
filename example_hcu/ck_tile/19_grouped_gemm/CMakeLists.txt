@@ -808,6 +808,21 @@ add_test(NAME tile_example_grouped_gemm_device_args_benchmark_smoke
 set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_smoke
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;example;smoke")
 
+if(GPU_TARGETS MATCHES "gfx936")
+    foreach(layout IN ITEMS NN NT)
+        foreach(output_dtype IN ITEMS bf16 fp16)
+            set(test_name tile_example_grouped_gemm_device_args_int8_${layout}_${output_dtype})
+            add_test(NAME ${test_name}
+                COMMAND $<TARGET_FILE:tile_example_grouped_gemm_device_args_benchmark>
+                        --dtype=int8 --layout=${layout} --output-dtype=${output_dtype}
+                        --scale=rowcol --backend=ck --m=32 --n=256 --k=512 --groups=4
+                        --time=0 --correctness-repeats=1)
+            set_tests_properties(${test_name} PROPERTIES
+                LABELS "hcu;ck_tile;grouped_gemm;device_args;int8;example;smoke")
+        endforeach()
+    endforeach()
+endif()
+
 # 通用 ragged frontend smoke：不包含任何 consumer workload 名称。NT/NN 将
 # group lengths 解释为 M，TN 将其解释为 K；capacity 与 logical lengths 分离。
 add_test(NAME tile_example_grouped_gemm_device_args_benchmark_ragged_m_smoke

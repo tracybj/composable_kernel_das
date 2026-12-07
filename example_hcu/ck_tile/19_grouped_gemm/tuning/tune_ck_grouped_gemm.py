@@ -240,7 +240,7 @@ def run_candidate(
         f"--warmup={warmup}",
         f"--repeat={repeat}",
         f"--validate={validate}",
-        f"--correctness-repeats={1 if validate else 0}",
+        "--correctness-repeats=1",
         f"--capture={capture}",
         "--contract-tests=0",
         "--time=1",
@@ -266,6 +266,51 @@ def run_candidate(
         "wall_sec": round(wall_s, 4),
         "reason": reason[:300],
     }
+
+
+def run_candidates_batch(
+    bench_bin: Path,
+    args: argparse.Namespace,
+    shape: Dict[str, Any],
+    env: Dict[str, str],
+    instance_ids: List[int],
+    warmup: int,
+    repeat: int,
+    validate: int,
+    capture: int,
+) -> List[Dict[str, Any]]:
+    if not instance_ids:
+        return []
+    ids_arg = ",".join(str(cid) for cid in instance_ids)
+    cmd = base_bench_cmd(bench_bin, args, shape) + [
+        f"--instance-ids={ids_arg}",
+        f"--warmup={warmup}",
+        f"--repeat={repeat}",
+        f"--validate={validate}",
+        "--correctness-repeats=1",
+        f"--capture={capture}",
+        "--contract-tests=0",
+        "--time=1",
+        "--json=1",
+    ]
+    batch_timeout = max(args.timeout_sec, len(instance_ids) * 15)
+    rc, stdout, _stderr, wall_s = run_subprocess(cmd, env, batch_timeout)
+    parsed = parse_prefixed_json_lines(stdout, "TUNING_RESULT ")
+    by_id: Dict[int, Dict[str, Any]] = {}
+    for item in parsed:
+        if "instance_id" in item:
+            item["wall_sec"] = round(wall_s / max(1, len(instance_ids)), 4)
+            item["returncode"] = rc
+            by_id[int(item["instance_id"])] = item
+    results: List[Dict[str, Any]] = []
+    for cid in instance_ids:
+        if cid in by_id:
+            results.append(by_id[cid])
+        else:
+            results.append(
+                run_candidate(bench_bin, args, shape, env, cid, warmup, repeat, validate, capture)
+            )
+    return results
 
 
 def export_csvs(out_dir: Path, cases: List[Dict[str, Any]]) -> None:
@@ -386,20 +431,19 @@ def tune_single_case(
         return record
 
     # 2. Stage 1 Screening
-    stage1_results: List[Dict[str, Any]] = []
-    for cid in supported_ids:
-        r1 = run_candidate(
-            bench_bin,
-            args,
-            shape,
-            env,
-            cid,
-            warmup=args.screen_warmup,
-            repeat=args.screen_repeat,
-            validate=args.screen_validate,
-            capture=0,
-        )
-        stage1_results.append(r1)
+    stage1_results: List[Dict[str, Any]] = run_candidates_batch(
+        bench_bin,
+        args,
+        shape,
+        env,
+        supported_ids,
+        warmup=args.screen_warmup,
+        repeat=args.screen_repeat,
+        validate=args.screen_validate,
+        capture=0,
+    )
+    for r1 in stage1_results:
+        cid = int(r1["instance_id"])
         (case_dir / f"stage1_{cid}.json").write_text(
             json.dumps(r1, indent=2) + "\n", encoding="utf-8"
         )
@@ -429,20 +473,19 @@ def tune_single_case(
     if default_id and default_id not in refine_ids and default_id in supported_ids:
         refine_ids.append(default_id)
 
-    stage2_results: List[Dict[str, Any]] = []
-    for cid in refine_ids:
-        r2 = run_candidate(
-            bench_bin,
-            args,
-            shape,
-            env,
-            cid,
-            warmup=args.warmup,
-            repeat=args.repeat,
-            validate=args.validate,
-            capture=1,
-        )
-        stage2_results.append(r2)
+    stage2_results: List[Dict[str, Any]] = run_candidates_batch(
+        bench_bin,
+        args,
+        shape,
+        env,
+        refine_ids,
+        warmup=args.warmup,
+        repeat=args.repeat,
+        validate=args.validate,
+        capture=1,
+    )
+    for r2 in stage2_results:
+        cid = int(r2["instance_id"])
         (case_dir / f"stage2_{cid}.json").write_text(
             json.dumps(r2, indent=2) + "\n", encoding="utf-8"
         )
