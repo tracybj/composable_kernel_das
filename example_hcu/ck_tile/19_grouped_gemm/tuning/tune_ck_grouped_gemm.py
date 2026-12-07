@@ -16,6 +16,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
+# These registry entries share the exact same cooperative template and launch path.
+# Keep their public IDs for default selection and tuning-table playback.
+INT8_NT_TUNING_ALIASES = {
+    "RawSmallM16N32K512": "int8_nt_small_m_n32_k512_direct",
+    "int8_nt_small_g_n32_k512": "int8_nt_small_m_n32_k512_direct",
+    "int8_nt_small_m_n32_k512_direct": "int8_nt_small_m_n32_k512_direct",
+    "int8_nt_direct_m16": "int8_nt_small_m_n64_k128",
+    "int8_nt_small_m_n64_k128": "int8_nt_small_m_n64_k128",
+}
+
+
 RESULT_FIELDS = [
     "case_id",
     "phase",
@@ -354,6 +365,31 @@ def export_csvs(out_dir: Path, cases: List[Dict[str, Any]]) -> None:
     )
 
 
+def timing_candidate_ids(
+    supported: List[Dict[str, Any]], meta: Dict[str, Any], default_id: int
+) -> List[int]:
+    prefix = f"gfx936_w8a8_int8_nt_{meta.get('c_dtype', '')}_"
+
+    def kernel_key(instance_id: int, canonical_name: str) -> object:
+        if canonical_name.startswith(prefix):
+            return INT8_NT_TUNING_ALIASES.get(canonical_name[len(prefix):]) or instance_id
+        return instance_id
+
+    representatives: Dict[object, int] = {}
+    for candidate in supported:
+        instance_id = int(candidate["instance_id"])
+        key = kernel_key(instance_id, candidate.get("canonical_name") or "")
+        if key not in representatives or instance_id == default_id:
+            representatives[key] = instance_id
+
+    if default_id and default_id not in representatives.values():
+        key = kernel_key(default_id, meta.get("default_canonical_name") or "")
+        if key not in representatives:
+            return [default_id, *representatives.values()]
+        representatives[key] = default_id
+    return list(representatives.values())
+
+
 def tune_single_case(
     bench_bin: Path,
     args: argparse.Namespace,
@@ -394,16 +430,20 @@ def tune_single_case(
         return record
 
     meta = enum_headers[0]
-    (case_dir / "enumeration.json").write_text(
-        json.dumps({"meta": meta, "candidates": candidates}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
     supported = [c for c in candidates if c.get("support_status") == 0]
     default_id = int(meta.get("default_instance_id", 0))
-    supported_ids = [int(c["instance_id"]) for c in supported]
-    if default_id and default_id not in supported_ids:
-        supported_ids.insert(0, default_id)
+    timing_ids = timing_candidate_ids(supported, meta, default_id)
+    supported_ids = {int(c["instance_id"]) for c in supported}
+    if default_id:
+        supported_ids.add(default_id)
+
+    (case_dir / "enumeration.json").write_text(
+        json.dumps(
+            {"meta": meta, "candidates": candidates, "timing_candidate_ids": timing_ids},
+            indent=2,
+        ) + "\n",
+        encoding="utf-8",
+    )
 
     base_record = {
         "case_id": shape["case_id"],
@@ -436,7 +476,7 @@ def tune_single_case(
         args,
         shape,
         env,
-        supported_ids,
+        timing_ids,
         warmup=args.screen_warmup,
         repeat=args.screen_repeat,
         validate=args.screen_validate,
@@ -470,7 +510,7 @@ def tune_single_case(
 
     # 3. Stage 2 Formal Refine (Top-K + always default selector baseline)
     refine_ids: List[int] = [int(r["instance_id"]) for r in valid_s1[: args.top_k]]
-    if default_id and default_id not in refine_ids and default_id in supported_ids:
+    if default_id and default_id not in refine_ids and default_id in timing_ids:
         refine_ids.append(default_id)
 
     stage2_results: List[Dict[str, Any]] = run_candidates_batch(

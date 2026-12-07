@@ -294,7 +294,6 @@ int select_nt_core(const Problem* p, NtInstance& instance)
     domain.uniform_nonempty     = uniform;
     domain.raw_transposed       = p->max_stride_a < 16384;
     domain.dense_scalar_a       = dense;
-    domain.dense_channel_scales = dense;
     domain.fp16_output          = is_fp16;
     domain.contiguous_operands  = p->max_stride_a == k && p->max_stride_b == k &&
                                   p->max_stride_c == n;
