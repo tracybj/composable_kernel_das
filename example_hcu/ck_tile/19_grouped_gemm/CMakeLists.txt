@@ -89,7 +89,6 @@ function(add_grouped_gemm_fast_target target_name fast_prec_define instance_src)
 endfunction()
 
 add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_fast CK_TILE_GROUPED_GEMM_FAST_FP16 common/grouped_gemm_fp16.cpp)
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_fast CK_TILE_GROUPED_GEMM_FAST_BF16 common/grouped_gemm_bf16.cpp)
 set(HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES)
 set(HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES)
 # Keep only the two promoted gfx936 BF16-NN instances in normal and production targets.
@@ -115,47 +114,6 @@ if(HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES)
             ${HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES})
     target_compile_definitions(${TILE_EXAMPLE_GROUPED_GEMM}
         PRIVATE CK_TILE_GROUPED_GEMM_ENABLE_GFX936_SELECTED)
-    target_sources(tile_example_grouped_gemm_bf16_fast
-        PRIVATE
-            instances/common/grouped_gemm_gfx936_bf16.cpp
-            ${HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES}
-            ${HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES})
-    target_compile_definitions(tile_example_grouped_gemm_bf16_fast
-        PRIVATE CK_TILE_GROUPED_GEMM_ENABLE_GFX936_SELECTED)
-endif()
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_baseline CK_TILE_GROUPED_GEMM_FAST_FP16 common/grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_FORCE_BASELINE)
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_baseline CK_TILE_GROUPED_GEMM_FAST_BF16 common/grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_FORCE_BASELINE)
-# BW-family large aligned RC: retain only the selected V3
-# 256x256x64/W16/GroupNum=8 reproduction targets. Groups 1/2/3/5/8 are
-# correct; groups 1/3/4/5/8 performance scales with the same selected config.
-# Removed probes: W8 K64 spilled and took 21.88-24.97 ms; 128x256 K64/K32
-# reached 6.80/5.92 ms; W16 K32, M8xN2 and explicit overlap reached
-# 6.52/5.87/5.42 ms; direct-store was neutral (5.1952 vs 5.1949 ms CShuffle).
-# The selected warp-raked V3 policy reduced LDS bank conflicts by 68.09% and
-# FP16 latency from 5.1980 to 5.1634 ms without changing V3/V4 implementations.
-# The normal targets exercise the bounded default while V4 remains the fallback
-# for other shapes, layouts and targets. Group-count tests cover 1/2/3/5/8.
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_v3_regprefetch_256_w16_group8 CK_TILE_GROUPED_GEMM_FAST_FP16 common/grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_TUNE_V3_REGPREFETCH_256_W16_GROUP8)
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_v3_regprefetch_256_w16_group8 CK_TILE_GROUPED_GEMM_FAST_BF16 common/grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_TUNE_V3_REGPREFETCH_256_W16_GROUP8)
-# Historical tuning targets are intentionally absent from the production
-# build graph. The normal targets above exercise the selected gfx936 defaults;
-# the two explicit targets below reproduce the accepted gfx938 MLS policy.
-# gfx938 tuning summary for group_count=4, M/N/K=4096/7168/4096:
-# keep only the accepted 256x256x32, eight-wave, K32 single-stage MLS target.
-# It overlaps the next global load with MMAC, skips the redundant post-MMAC
-# sync, retains CShuffle, uses 32 KiB LDS and permits two blocks/CU. Standalone
-# FP16/BF16 measured 4.77439/4.77946 ms and passed CPU reference validation.
-# Removed candidates covered Compute-V3 register prefetch, K64/split-register,
-# sequential/fused pairs, direct store, alternative CShuffle/warp/tile shapes,
-# priority/sync/DS-addressing variants, Lit/Lts and non-persistent traversal.
-# They were slower, neutral, unsupported, superseded, or failed Primus
-# fwd/grad-A/grad-B correctness. The normal fp16/bf16 targets also exercise
-# this accepted configuration through the bounded default dispatch.
-if(GPU_TARGETS STREQUAL "gfx938" OR GPU_TARGETS STREQUAL "gfx946")
-    add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_mls_256_k32_single_stage CK_TILE_GROUPED_GEMM_FAST_FP16 common/grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_TUNE_MLS_256 CK_TILE_GROUPED_GEMM_MLS_SINGLE_STAGE CK_TILE_GROUPED_GEMM_MLS_OVERLAP_GLOBAL_LOAD CK_TILE_GROUPED_GEMM_MLS_SKIP_POST_MMAC_SYNC)
-endif()
-if(GPU_TARGETS STREQUAL "gfx938" OR GPU_TARGETS STREQUAL "gfx946")
-    add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_mls_256_k32_single_stage CK_TILE_GROUPED_GEMM_FAST_BF16 common/grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_TUNE_MLS_256 CK_TILE_GROUPED_GEMM_MLS_SINGLE_STAGE CK_TILE_GROUPED_GEMM_MLS_OVERLAP_GLOBAL_LOAD CK_TILE_GROUPED_GEMM_MLS_SKIP_POST_MMAC_SYNC)
 endif()
 if(GPU_TARGETS STREQUAL "gfx938" OR GPU_TARGETS STREQUAL "gfx946")
     add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp8_fast CK_TILE_GROUPED_GEMM_FAST_FP8 common/grouped_gemm_fp8.cpp)
@@ -163,7 +121,6 @@ endif()
 if(GPU_TARGETS STREQUAL "gfx938" OR GPU_TARGETS STREQUAL "gfx946")
     add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf8_fast CK_TILE_GROUPED_GEMM_FAST_BF8 common/grouped_gemm_bf8.cpp)
 endif()
-add_grouped_gemm_fast_target(tile_example_grouped_gemm_int8_fast CK_TILE_GROUPED_GEMM_FAST_INT8 common/grouped_gemm_int8.cpp)
 add_grouped_gemm_fast_target(tile_example_grouped_gemm_int4_fast CK_TILE_GROUPED_GEMM_FAST_INT4 common/grouped_gemm_int4.cpp)
 
 if(GPU_TARGETS MATCHES "gfx938|gfx946")
@@ -271,7 +228,7 @@ if(GPU_TARGETS MATCHES "gfx938|gfx946")
         PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;quant;device_args;smoke")
 endif()
 
-add_library(ck_tile_hcu_grouped_gemm STATIC EXCLUDE_FROM_ALL
+add_library(ck_tile_hcu_grouped_gemm_bf16 STATIC EXCLUDE_FROM_ALL
     grouped_gemm.cpp
     grouped_gemm_device_args.cpp
     instances/common/grouped_gemm_fp16.cpp
@@ -425,13 +382,13 @@ if(GPU_TARGETS MATCHES "gfx936")
     target_compile_options(ck_tile_hcu_grouped_gemm_decode_bf16 PRIVATE
         "SHELL: -mllvm -support-768-vgprs=true" "-Rpass-analysis=kernel-resource-usage")
     ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_decode_bf16)
-    target_link_libraries(ck_tile_hcu_grouped_gemm PUBLIC ck_tile_hcu_grouped_gemm_decode_bf16)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm PRIVATE
+    target_link_libraries(ck_tile_hcu_grouped_gemm_bf16 PUBLIC ck_tile_hcu_grouped_gemm_decode_bf16)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16 PRIVATE
         CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_DECODE_BF16)
 endif()
 
-target_include_directories(ck_tile_hcu_grouped_gemm PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-target_compile_definitions(ck_tile_hcu_grouped_gemm
+target_include_directories(ck_tile_hcu_grouped_gemm_bf16 PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
     PRIVATE
         CK_TILE_EXAMPLE_NO_MAIN
         CK_TILE_GROUPED_GEMM_FAST_BUILD
@@ -440,51 +397,67 @@ target_compile_definitions(ck_tile_hcu_grouped_gemm
         CK_TILE_GROUPED_GEMM_FAST_BF16
         CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY)
 if(HCU_GROUPED_GEMM_RDC_BUILD)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_RDC_BUILD)
 endif()
-ck_tile_hcu_grouped_gemm_apply_default_route_disables(ck_tile_hcu_grouped_gemm)
+ck_tile_hcu_grouped_gemm_apply_default_route_disables(ck_tile_hcu_grouped_gemm_bf16)
 if(GPU_TARGETS MATCHES "gfx936")
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY_GFX936)
     # Device-args providers always compile the gfx936 BF16-NN promoted
     # kernels. Open the matching C ABI dispatch even in gfx936;gfx938 fat
     # binaries so selector InstanceId 1001/1002 is not left undispatchable.
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_GFX936_PROMOTED)
 endif()
 if(GPU_TARGETS MATCHES "gfx938")
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY_GFX938)
 endif()
 if(HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES)
     # Keep gfx936-only host-descriptor declarations and link providers paired.
     # In particular, a gfx938-only build has an empty selected source list and
     # must not make grouped_gemm.cpp reference the gfx936 selected entry points.
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
         PRIVATE CK_TILE_GROUPED_GEMM_ENABLE_GFX936_SELECTED)
 endif()
 if(HCU_GROUPED_GEMM_BW_TN_DEVICE_ARGS_SOURCES)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_BW_TN)
 endif()
-set_target_properties(ck_tile_hcu_grouped_gemm PROPERTIES POSITION_INDEPENDENT_CODE ON)
-ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm)
-target_link_libraries(ck_tile_hcu_grouped_gemm
+set_target_properties(ck_tile_hcu_grouped_gemm_bf16 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_bf16)
+target_link_libraries(ck_tile_hcu_grouped_gemm_bf16
     PUBLIC ck_tile_hcu_grouped_gemm_device_args_providers)
 if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
     # Pair the dispatch (grouped_gemm_device_args.cpp) and the selector route
     # with the entries this archive actually provides: an arch build without
     # them must not name InstanceId 5000/5001, exactly like the promoted-NN
     # instances above.
-    target_link_libraries(ck_tile_hcu_grouped_gemm
+    target_link_libraries(ck_tile_hcu_grouped_gemm_bf16
         PUBLIC ck_tile_hcu_grouped_gemm_v7_v8_bf16)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
+endif()
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
+    target_link_libraries(ck_tile_hcu_grouped_gemm_bf16
+        PUBLIC ck_tile_hcu_grouped_gemm_small_m_bf16)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
+        PRIVATE ${HCU_GROUPED_GEMM_SMALL_M_DEFINITION})
+endif()
+if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_link_libraries(ck_tile_hcu_grouped_gemm_bf16
+        PUBLIC ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_bf16
+        PRIVATE ${HCU_GROUPED_GEMM_PREFILL_DEFINITION})
 endif()
 
 # Unified INT8 NN/NT row/column scale device-args v2 integration.
-target_sources(ck_tile_hcu_grouped_gemm PRIVATE grouped_gemm_w8a8_int8_device_args.cpp)
+add_library(ck_tile_hcu_grouped_gemm_int8 STATIC EXCLUDE_FROM_ALL
+    grouped_gemm_w8a8_int8_device_args.cpp
+)
+set_target_properties(ck_tile_hcu_grouped_gemm_int8 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_int8)
 if(GPU_TARGETS MATCHES "gfx936")
     set(HCU_GROUPED_GEMM_W8A8_INT8_NN_PROVIDER_MANIFEST
         ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_w8a8_int8_nn_device_args_provider_sources.txt)
@@ -497,9 +470,9 @@ if(GPU_TARGETS MATCHES "gfx936")
     if(NOT HCU_GROUPED_GEMM_RDC_BUILD)
         target_compile_options(ck_tile_hcu_grouped_gemm_w8a8_int8_nn PRIVATE "-fno-gpu-rdc")
     endif()
-    target_link_libraries(ck_tile_hcu_grouped_gemm
+    target_link_libraries(ck_tile_hcu_grouped_gemm_int8
         PUBLIC ck_tile_hcu_grouped_gemm_w8a8_int8_nn)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_int8
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN=1)
 endif()
 
@@ -527,24 +500,17 @@ if(GPU_TARGETS MATCHES "gfx936")
     ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_w8a8_int8_nt)
     set_target_properties(ck_tile_hcu_grouped_gemm_w8a8_int8_nt
         PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_link_libraries(ck_tile_hcu_grouped_gemm
+    target_link_libraries(ck_tile_hcu_grouped_gemm_int8
         PUBLIC ck_tile_hcu_grouped_gemm_w8a8_int8_nt)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_int8
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT=1)
 endif()
 
-if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
-    target_link_libraries(ck_tile_hcu_grouped_gemm
-        PUBLIC ck_tile_hcu_grouped_gemm_small_m_bf16)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
-        PRIVATE ${HCU_GROUPED_GEMM_SMALL_M_DEFINITION})
-endif()
-if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
-    target_link_libraries(ck_tile_hcu_grouped_gemm
-        PUBLIC ck_tile_hcu_grouped_gemm_prefill_wasp)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm
-        PRIVATE ${HCU_GROUPED_GEMM_PREFILL_DEFINITION})
-endif()
+add_library(ck_tile_hcu_grouped_gemm INTERFACE)
+target_link_libraries(ck_tile_hcu_grouped_gemm
+    INTERFACE
+        ck_tile_hcu_grouped_gemm_bf16
+        ck_tile_hcu_grouped_gemm_int8)
 
 # Minimal consumer-independent library used by the public C ABI matrix. It
 # deliberately excludes all default-off Phase316/317 candidate TUs so generic
@@ -774,6 +740,20 @@ if(CK_GROUPED_GEMM_HIPBLASLT_ROOT)
         PRIVATE "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/include")
 endif()
 
+add_executable(tile_example_grouped_gemm_bf16_fast EXCLUDE_FROM_ALL
+    benchmarks/grouped_gemm_benchmark.cpp)
+target_compile_definitions(tile_example_grouped_gemm_bf16_fast
+    PRIVATE CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
+target_link_libraries(tile_example_grouped_gemm_bf16_fast
+    PRIVATE ck_tile_hcu_grouped_gemm_bf16 ${CMAKE_DL_LIBS})
+
+add_executable(tile_example_grouped_gemm_int8_fast EXCLUDE_FROM_ALL
+    benchmarks/grouped_gemm_benchmark.cpp)
+target_compile_definitions(tile_example_grouped_gemm_int8_fast
+    PRIVATE CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
+target_link_libraries(tile_example_grouped_gemm_int8_fast
+    PRIVATE ck_tile_hcu_grouped_gemm_int8 ${CMAKE_DL_LIBS})
+
 add_executable(tile_example_grouped_gemm_wasp_traversal_test EXCLUDE_FROM_ALL
     tests/grouped_gemm_wasp_traversal_test.cpp)
 add_test(NAME tile_example_grouped_gemm_wasp_traversal_test
@@ -941,82 +921,6 @@ set(GROUPED_GEMM_FAST_PADDED_TN_SHAPE_ARGS
     -stride_Bs=129,130,257
 )
 
-# 聚合 smoke target：构建后顺序运行 FP16/BF16 的 NT/NN/TN、variable-K、
-# 全维 padding 以及 C ABI 正确性用例。它属于 example 测试，不是 ck4inductor 测试。
-add_custom_target(tile_example_grouped_gemm_fp16_bf16_fast_smoke
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
-            -prec=fp16
-            -a_layout=R -b_layout=C
-            ${GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
-            -prec=fp16
-            -a_layout=R -b_layout=R
-            ${GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
-            -prec=fp16
-            -a_layout=R -b_layout=C
-            ${GROUPED_GEMM_FAST_NT_VARIABLE_K_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
-            -prec=fp16
-            -a_layout=R -b_layout=R
-            ${GROUPED_GEMM_FAST_NN_VARIABLE_K_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=R -b_layout=C
-            ${GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=R -b_layout=R
-            ${GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=R -b_layout=C
-            ${GROUPED_GEMM_FAST_NT_VARIABLE_K_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=R -b_layout=R
-            ${GROUPED_GEMM_FAST_NN_VARIABLE_K_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
-            -prec=fp16
-            -a_layout=C -b_layout=R
-            ${GROUPED_GEMM_FAST_TN_VARIABLE_K_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=C -b_layout=R
-            ${GROUPED_GEMM_FAST_TN_VARIABLE_K_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
-            -prec=fp16
-            -a_layout=R -b_layout=C
-            ${GROUPED_GEMM_FAST_PADDED_NT_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
-            -prec=fp16
-            -a_layout=R -b_layout=R
-            ${GROUPED_GEMM_FAST_PADDED_NN_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
-            -prec=fp16
-            -a_layout=C -b_layout=R
-            ${GROUPED_GEMM_FAST_PADDED_TN_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=R -b_layout=C
-            ${GROUPED_GEMM_FAST_PADDED_NT_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=R -b_layout=R
-            ${GROUPED_GEMM_FAST_PADDED_NN_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=C -b_layout=R
-            ${GROUPED_GEMM_FAST_PADDED_TN_SHAPE_ARGS}
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_c_api_smoke>
-    DEPENDS
-            tile_example_grouped_gemm_fp16_fast
-            tile_example_grouped_gemm_bf16_fast
-            tile_example_grouped_gemm_c_api_smoke
-    COMMENT "Running HCU ck_tile grouped GEMM FP16/BF16 fast smoke tests"
-    VERBATIM
-)
-
 add_test(NAME tile_example_grouped_gemm_fp16_fast_smoke
     COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp16_fast>
             -prec=fp16
@@ -1024,16 +928,6 @@ add_test(NAME tile_example_grouped_gemm_fp16_fast_smoke
             ${GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS}
 )
 set_tests_properties(tile_example_grouped_gemm_fp16_fast_smoke
-    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;smoke"
-)
-
-add_test(NAME tile_example_grouped_gemm_bf16_fast_smoke
-    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_bf16_fast>
-            -prec=bf16
-            -a_layout=R -b_layout=C
-            ${GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS}
-)
-set_tests_properties(tile_example_grouped_gemm_bf16_fast_smoke
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;smoke"
 )
 
@@ -1054,36 +948,63 @@ endfunction()
 
 add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_nn_fast_smoke
     tile_example_grouped_gemm_fp16_fast fp16 R R GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS)
-add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_bf16_nn_fast_smoke
-    tile_example_grouped_gemm_bf16_fast bf16 R R GROUPED_GEMM_FAST_FIXED_SHAPE_ARGS)
 add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_nt_variable_k_fast_smoke
     tile_example_grouped_gemm_fp16_fast fp16 R C GROUPED_GEMM_FAST_NT_VARIABLE_K_SHAPE_ARGS)
-add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_bf16_nt_variable_k_fast_smoke
-    tile_example_grouped_gemm_bf16_fast bf16 R C GROUPED_GEMM_FAST_NT_VARIABLE_K_SHAPE_ARGS)
 add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_nn_variable_k_fast_smoke
     tile_example_grouped_gemm_fp16_fast fp16 R R GROUPED_GEMM_FAST_NN_VARIABLE_K_SHAPE_ARGS)
-add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_bf16_nn_variable_k_fast_smoke
-    tile_example_grouped_gemm_bf16_fast bf16 R R GROUPED_GEMM_FAST_NN_VARIABLE_K_SHAPE_ARGS)
-
-# TN variable-K：验证新增加的 ColumnMajor-A + RowMajor-B layout。
 add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_tn_variable_k_fast_smoke
     tile_example_grouped_gemm_fp16_fast fp16 C R GROUPED_GEMM_FAST_TN_VARIABLE_K_SHAPE_ARGS)
-add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_bf16_tn_variable_k_fast_smoke
-    tile_example_grouped_gemm_bf16_fast bf16 C R GROUPED_GEMM_FAST_TN_VARIABLE_K_SHAPE_ARGS)
-
-# NT/NN/TN 全维 padding：分别覆盖 FP16 和 BF16 的非对齐 M/N/K。
 add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_nt_padded_fast_smoke
     tile_example_grouped_gemm_fp16_fast fp16 R C GROUPED_GEMM_FAST_PADDED_NT_SHAPE_ARGS)
-add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_bf16_nt_padded_fast_smoke
-    tile_example_grouped_gemm_bf16_fast bf16 R C GROUPED_GEMM_FAST_PADDED_NT_SHAPE_ARGS)
 add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_nn_padded_fast_smoke
     tile_example_grouped_gemm_fp16_fast fp16 R R GROUPED_GEMM_FAST_PADDED_NN_SHAPE_ARGS)
-add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_bf16_nn_padded_fast_smoke
-    tile_example_grouped_gemm_bf16_fast bf16 R R GROUPED_GEMM_FAST_PADDED_NN_SHAPE_ARGS)
 add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_tn_padded_fast_smoke
     tile_example_grouped_gemm_fp16_fast fp16 C R GROUPED_GEMM_FAST_PADDED_TN_SHAPE_ARGS)
-add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_bf16_tn_padded_fast_smoke
-    tile_example_grouped_gemm_bf16_fast bf16 C R GROUPED_GEMM_FAST_PADDED_TN_SHAPE_ARGS)
+
+# 新版 BF16 / INT8 独立 fast 目标 CTest smoke：直接验证最新最优实例的正确性与性能路径。
+function(add_grouped_gemm_bench_smoke_test test_name target_name)
+    add_test(NAME ${test_name}
+        COMMAND $<TARGET_FILE:${target_name}> ${ARGN}
+    )
+    set_tests_properties(${test_name}
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;smoke;fast"
+    )
+endfunction()
+
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_bf16_nn_decode_fast_smoke
+    tile_example_grouped_gemm_bf16_fast
+    --dtype=bf16 --layout=NN --groups=64 --m=1 --n=2048 --k=512 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_bf16_nn_tail256_fast_smoke
+    tile_example_grouped_gemm_bf16_fast
+    --dtype=bf16 --layout=NN --groups=64 --m=256 --n=1024 --k=2048 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_bf16_nn_prefill_fast_smoke
+    tile_example_grouped_gemm_bf16_fast
+    --dtype=bf16 --layout=NN --groups=8 --m=2048 --n=4096 --k=7168 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_bf16_nn_unaligned_fast_smoke
+    tile_example_grouped_gemm_bf16_fast
+    --dtype=bf16 --layout=NN --groups=196 --m=1 --n=1232 --k=1536 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_bf16_nt_small_m_fast_smoke
+    tile_example_grouped_gemm_bf16_fast
+    --dtype=bf16 --layout=NT --groups=64 --m=1 --n=2048 --k=512 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_bf16_nt_wasp_prefill_fast_smoke
+    tile_example_grouped_gemm_bf16_fast
+    --dtype=bf16 --layout=NT --groups=8 --m=2048 --n=2048 --k=512 --validate=1 --time=0)
+
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_int8_nn_bf16_fast_smoke
+    tile_example_grouped_gemm_int8_fast
+    --dtype=int8 --output-dtype=bf16 --scale=rowcol --layout=NN --groups=64 --m=1 --n=2048 --k=512 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_int8_nn_fp16_fast_smoke
+    tile_example_grouped_gemm_int8_fast
+    --dtype=int8 --output-dtype=fp16 --scale=rowcol --layout=NN --groups=32 --m=64 --n=2048 --k=2048 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_int8_nn_unaligned_fast_smoke
+    tile_example_grouped_gemm_int8_fast
+    --dtype=int8 --output-dtype=bf16 --scale=rowcol --layout=NN --groups=196 --m=1 --n=1232 --k=1536 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_int8_nt_bf16_fast_smoke
+    tile_example_grouped_gemm_int8_fast
+    --dtype=int8 --output-dtype=bf16 --scale=rowcol --layout=NT --groups=64 --m=256 --n=1024 --k=2048 --validate=1 --time=0)
+add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_int8_nt_fp16_fast_smoke
+    tile_example_grouped_gemm_int8_fast
+    --dtype=int8 --output-dtype=fp16 --scale=rowcol --layout=NT --groups=8 --m=2048 --n=2048 --k=2048 --validate=1 --time=0)
 
 # C ABI smoke 绕过 example CLI，直接验证公开 grouped GEMM C 接口的 layout/padding。
 add_test(NAME tile_example_grouped_gemm_c_api_layout_padding_smoke

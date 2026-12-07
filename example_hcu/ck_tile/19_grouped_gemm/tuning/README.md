@@ -20,6 +20,8 @@ cmake -S . -B build \
       -DGPU_TARGETS=gfx936
 
 cmake --build build --target \
+      tile_example_grouped_gemm_bf16_fast \
+      tile_example_grouped_gemm_int8_fast \
       tile_example_grouped_gemm_benchmark \
       tile_example_grouped_gemm_device_args_c_header_smoke \
       tile_example_grouped_gemm_device_args_query_test \
@@ -27,7 +29,6 @@ cmake --build build --target \
       -j32
 ```
 
-> 注：普通编译默认不依赖 `hipBLASLt`；仅当需要启用可选的 `CK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE=ON` 对照验证时，再额外传入 `-DCK_TILE_GROUPED_GEMM_INT8_GPU_REFERENCE=ON -DCK_GROUPED_GEMM_HIPBLASLT_ROOT=<hipblaslt_install_dir>`。
 
 运行 CTest 验证：
 
@@ -43,7 +44,7 @@ ctest --test-dir build \
 
 调优入口脚本为 [tune_ck_grouped_gemm.py](tune_ck_grouped_gemm.py)，默认读取同目录下的 [shapes_1191.csv](shapes_1191.csv)（`ID,M,N,K,G,phase`）：
 - **Step A（Enumerate & Probe）**：调用 `--tune-enumerate=1`，通过 `list_candidates_*` 与 `probe_instance_*` 过滤出已编译且满足该 shape 对齐/步长/LDS/32-bit 寻址/非 fallback 约束的实例，并将当前默认 Selector 实例保底纳入候选集。
-- **Step B（Stage 1 批量初筛）**：通过 `--instance-ids=...` 批量下发受支持候选，在同一进程内复用设备输入/输出显存运行快速 timing（默认 `--screen-warmup=3 --screen-repeat=5`）；开启 `--screen-validate=1` 时使用纯 HIP GPU Reference（`gpu_ref_*_kernel` + `gpu_check_*` + `gpu_redzone_kernel`）完成精度与越界校验。
+- **Step B（Stage 1 批量初筛）**：通过 `--instance-ids=...` 批量下发受支持候选，在同一进程内复用设备输入/输出显存运行快速 timing（默认 `--screen-warmup=3 --screen-repeat=5`）；开启 `--screen-validate=1` 时使用 GPU Reference 完成精度与越界校验。
 - **Step C（Stage 2 精测）**：取 Stage 1 最优 `Top-K`（默认 `--top-k=5`）外加当前默认 Selector 实例作为 baseline，以正式次数（默认 `--warmup=10 --repeat=20`）+ HIP Graph capture 检查精测并选出 winner。
 
 ### 常用命令示例
@@ -166,15 +167,6 @@ $BENCH --dtype=fp16 --layout=NN --groups=4 --m=256 --n=2048 --k=2048 --tune-enum
 ---
 
 ## 4. 相关文件说明
-
-### 核心实现与测试文件
-1. `include/ck_tile/ops/gemm/grouped_gemm_device_args.h`：保持纯 C11 兼容，定义 `ck_tile_hcu_grouped_gemm_candidate_support_status_v1`、`ck_tile_hcu_grouped_gemm_candidate_probe_v1/v2`、`ck_tile_hcu_grouped_gemm_ext_candidate_probe_v2`，以及 `list_candidates` / `probe_instance` / `run_instance` 三套 C ABI（`_v1`、`_v2`、`_ext_*_v2`）。
-2. `example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args.cpp`：实现 W16A16 (`v1`) 的 `list_candidates_v1`、`probe_instance_v1`（其中 `v7_bf16_nn_tail128` / `v7_bf16_nn_tail256` 支持至 `m <= 256`）及 `run_instance_v1`。
-3. `include/ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_selector.hpp` 与 `w8a8_int8_nn_instances.inc`：精简后的 INT8 NN 通用规则 selector 与保留实例列表（27 项含 `fallback`）。
-4. `example_hcu/ck_tile/19_grouped_gemm/instances/w8a8_int8_nn/grouped_gemm_w8a8_int8_nn_device_args.cpp` 与 `grouped_gemm_w8a8_int8_nn_device_args.cpp`：实现 W8A8 INT8 NN (`v2`) 的 `list_candidates_v2`、`probe_instance_v2` 与 `run_instance_v2`。
-5. `example_hcu/ck_tile/19_grouped_gemm/providers/grouped_gemm_w8a8_int8_nt.cu` 与 `grouped_gemm_w8a8_int8_nt_device_args.cpp`：基于 `Int8NtInstanceKey` 与 `w8a8_int8_nt_instance_list.inc` 实现 W8A8 INT8 NT (`ext_v2`) 的 `ext_list_candidates_v2`、`ext_probe_instance_v2` 与 `ext_run_instance_v2`。
-6. `example_hcu/ck_tile/19_grouped_gemm/benchmarks/grouped_gemm_benchmark.cpp`：支持 `bf16` / `fp16` / `int8` × `NN` / `NT`，提供 `--tune-enumerate`、`--instance-id`、`--instance-ids`（GPU Reference 批量校验）、`--instance-name`、`--tuning-table`、`--tuning-miss`、`--correctness-repeats`、`--json`，并在 `bf16_nt` `M >= 2048` 对齐场景默认启用 `PREFILL_WASP_INPUTS_COMPATIBLE`。
-7. `example_hcu/ck_tile/19_grouped_gemm/tests/`：包含 `grouped_gemm_device_args_c_header_smoke.c`、`grouped_gemm_device_args_query_test.cpp` 与 `grouped_gemm_device_args_smoke.cpp`。
 
 ### Tuning 目录文件
 1. `example_hcu/ck_tile/19_grouped_gemm/tuning/shapes_1191.csv`：1191 个基准 shape 清单。

@@ -6,34 +6,33 @@
 
 ## 关注的目标
 
-当前 FP16/BF16 最小 smoke 使用已有 fast-build target：
+当前提供以下独立 fast 目标与统一 benchmark 目标：
 
 ```bash
 cmake --build . --target tile_example_grouped_gemm_fp16_fast -j 16
 cmake --build . --target tile_example_grouped_gemm_bf16_fast -j 16
+cmake --build . --target tile_example_grouped_gemm_int8_fast -j 16
+cmake --build . --target tile_example_grouped_gemm_benchmark -j 16
 ```
 
-显式 smoke target 会构建上述两个 target，并运行 FP16/BF16 的 NT/NN/TN、
-fixed-K/variable-K 以及非对齐 M/N/K correctness 检查；最后还会运行一个绕过
-example CLI、直接链接现有 C ABI 的 layout/padding consumer：
-
-```bash
-cmake --build . --target tile_example_grouped_gemm_fp16_bf16_fast_smoke -j 16
-```
+注：tile_example_grouped_gemm_benchmark 包含 `bf16` / `fp16` / `int8` × `NN` / `NT` 的全量统一性能与正确性测试入口
 
 等价的直接运行命令：
 
 ```bash
 ./bin/tile_example_grouped_gemm_fp16_fast -prec=fp16 -a_layout=R -b_layout=C -group_count=2 -Ms=128,256 -Ns=128,128 -Ks=128,128 -stride_As=128,128 -stride_Bs=128,128 -stride_Cs=128,128 -validate=1 -warmup=1 -repeat=1
-./bin/tile_example_grouped_gemm_fp16_fast -prec=fp16 -a_layout=R -b_layout=R -group_count=2 -Ms=128,256 -Ns=128,128 -Ks=128,128 -stride_As=128,128 -stride_Bs=128,128 -stride_Cs=128,128 -validate=1 -warmup=1 -repeat=1
-./bin/tile_example_grouped_gemm_bf16_fast -prec=bf16 -a_layout=R -b_layout=C -group_count=3 -Ms=128,256,192 -Ns=128,128,256 -Ks=128,192,256 -stride_As=128,192,256 -stride_Bs=128,192,256 -stride_Cs=128,128,256 -validate=1 -warmup=1 -repeat=1
-./bin/tile_example_grouped_gemm_bf16_fast -prec=bf16 -a_layout=R -b_layout=R -group_count=3 -Ms=128,256,192 -Ns=128,128,256 -Ks=128,192,256 -stride_As=128,192,256 -stride_Bs=128,128,256 -stride_Cs=128,128,256 -validate=1 -warmup=1 -repeat=1
+./bin/tile_example_grouped_gemm_bf16_fast --dtype=bf16 --layout=NN --groups=64 --m=256 --n=1024 --k=2048 --validate=1 --time=1
+./bin/tile_example_grouped_gemm_bf16_fast --dtype=bf16 --layout=NT --groups=8 --m=2048 --n=2048 --k=512 --validate=1 --time=1
+./bin/tile_example_grouped_gemm_int8_fast --dtype=int8 --output-dtype=bf16 --scale=rowcol --layout=NN --groups=64 --m=1 --n=2048 --k=512 --validate=1 --time=1
+./bin/tile_example_grouped_gemm_int8_fast --dtype=int8 --output-dtype=fp16 --scale=rowcol --layout=NN --groups=32 --m=64 --n=2048 --k=2048 --validate=1 --time=1
+./bin/tile_example_grouped_gemm_int8_fast --dtype=int8 --output-dtype=bf16 --scale=rowcol --layout=NT --groups=64 --m=256 --n=1024 --k=2048 --validate=1 --time=1
+./bin/tile_example_grouped_gemm_int8_fast --dtype=int8 --output-dtype=fp16 --scale=rowcol --layout=NT --groups=8 --m=2048 --n=2048 --k=2048 --validate=1 --time=1
 ```
 
-也可以通过 CTest 运行这组 17 项 smoke：
+`tile_example_grouped_gemm_bf16_fast`、`tile_example_grouped_gemm_int8_fast` 与 `tile_example_grouped_gemm_benchmark` 共用 `benchmarks/grouped_gemm_benchmark.cpp` 的 `--dtype=... --layout=...` 参数接口（详细 CLI 参数、1191 全量测试与离线 Tune 见文末 [统一 Benchmark / Device-Args 编译与测试指南](#统一-benchmark--device-args-编译与测试指南)）。通过 CTest 运行 smoke 测试：
 
 ```bash
-ctest -R 'tile_example_grouped_gemm_.*_fast_smoke' --output-on-failure
+HIP_VISIBLE_DEVICES=5 ctest -R 'tile_example_grouped_gemm_.*_fast_smoke' --output-on-failure
 ```
 
 ## FP8/BF8 Quant Grouped GEMM
@@ -360,9 +359,9 @@ cd build
 cmake --build . --target tile_example_grouped_gemm_device_args_query_test tile_example_grouped_gemm_benchmark -j 32
 ```
 
-生成的可执行文件位于 `build/bin/`（下文 `./bin/...` 均以 `build` 目录为当前工作目录）：
+生成的可执行文件位于 `build/bin/`（下文 `./bin/...` 均以 `build` 目录为当前工作目录；若只需单精度编译，可直接替换目标为上文的 `tile_example_grouped_gemm_bf16_fast` 或 `tile_example_grouped_gemm_int8_fast`，命令行参数完全一致）：
 - `tile_example_grouped_gemm_device_args_query_test`：C ABI（`v1` / `v2`）路由选择与调优枚举单元测试。
-- `tile_example_grouped_gemm_benchmark`：支持 `bf16` / `fp16` / `int8` × `NN` / `NT` 的统一性能与正确性测试入口。
+- `tile_example_grouped_gemm_benchmark`：同时包含 `bf16` / `fp16` / `int8` × `NN` / `NT` 的全量统一性能与正确性测试入口。
 
 ### 2. 单独测试
 
@@ -402,11 +401,11 @@ cmake --build . --target tile_example_grouped_gemm_device_args_query_test tile_e
 ```bash
 # 全量 1191 × 4 性能测试（默认 GPU 5，关闭逐条 CPU 校验以加快速度）
 python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py \
-  --gpu=5 --validate=0 --out-dir=/tmp/grouped_gemm_1191_run
+  --gpu=5 --validate=0 --out-dir=./grouped_gemm_1191_run
 
 # 只测指定类型或指定 case 子集并开启正确性校验
 python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py \
-  --gpu=5 --modes=bf16_nn,int8_nn --case-ids=1-10,620 --validate=1 --out-dir=/tmp/grouped_gemm_check
+  --gpu=5 --modes=bf16_nn,int8_nn --case-ids=1-10,620 --validate=1 --out-dir=./grouped_gemm_check
 ```
 
 脚本会在 `--out-dir` 下生成：
@@ -422,7 +421,7 @@ python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py \
 python3 example_hcu/ck_tile/19_grouped_gemm/tuning/tune_ck_grouped_gemm.py \
   --dtype=bf16 --layout=NN --case-ids=1-20 --gpu=5 \
   --bench-bin=build/bin/tile_example_grouped_gemm_benchmark \
-  --out=/tmp/tune_bf16_nn
+  --out=./tune_bf16_nn
 ```
 
-生成的 `tuning_table.csv` 可直接传给 `./bin/tile_example_grouped_gemm_benchmark --tuning-table=/tmp/tune_bf16_nn/tuning_table.csv` 或 `run_1191_all_modes.py --tuning-table=...` 进行回放测试。
+生成的 `tuning_table.csv` 可直接传给 `./bin/tile_example_grouped_gemm_benchmark --tuning-table=./tune_bf16_nn/tuning_table.csv` 或 `run_1191_all_modes.py --tuning-table=...` 进行回放测试。

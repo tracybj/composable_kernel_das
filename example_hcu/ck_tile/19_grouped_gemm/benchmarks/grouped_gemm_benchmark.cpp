@@ -119,7 +119,11 @@ const char* support_status_name(int32_t s)
 
 struct BenchOptions
 {
+#if defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
+    std::string dtype          = "bf16";
+#else
     std::string dtype          = "int8";
+#endif
     std::string layout         = "NN";
     std::string output_dtype   = "bf16";
     std::string backend        = "ck";
@@ -653,6 +657,7 @@ void emit_tuning_json(const BenchOptions& opts,
               << ",\"redzone_failed\":" << redzone_failed << "}" << std::endl;
 }
 
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
 __host__ __device__ uint16_t reference_fp16_rne(float value)
 {
     const uint32_t bits     = ck_tile::bit_cast<uint32_t>(value);
@@ -679,7 +684,9 @@ __host__ __device__ uint16_t reference_fp16_rne(float value)
     const unsigned rounded = (mantissa + 0xfffu + ((mantissa >> 13) & 1u)) >> 13;
     return sign | static_cast<uint16_t>((static_cast<unsigned>(e) << 10) + rounded);
 }
+#endif
 
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
 template <typename T>
 __global__ void gpu_ref_w16a16_kernel(const T* a,
                                       const T* b,
@@ -753,7 +760,9 @@ __global__ void gpu_check_w16a16_kernel(const uint16_t* c,
     if(fabsf(got - sum) > tol)
         atomicAdd(d_fail, 1u);
 }
+#endif
 
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
 template <typename Output>
 __global__ void gpu_ref_int8_kernel(const signed char* a,
                                     const signed char* b,
@@ -831,6 +840,7 @@ __global__ void gpu_check_int8_kernel(const uint16_t* c,
     if(c[group * c_stride + guard + row * n + col] != dref[t])
         atomicAdd(d_fail, 1u);
 }
+#endif
 
 __global__ void gpu_redzone_kernel(uint16_t* c,
                                    unsigned int* d_rz_fail,
@@ -938,6 +948,7 @@ void run_instance_ids_batch(const BenchOptions& opts,
 // ============================================================================
 // Implementation 1: BF16 / FP16 NN & NT via v1 public device-args C ABI
 // ============================================================================
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
 template <typename T>
 __global__ void build_w16a16_v1_device_args(ck_tile::GemmTransKernelArg* args,
                                             const T* a,
@@ -1320,10 +1331,12 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
 
 int run_bf16_v1(const BenchOptions& opts) { return run_w16a16_v1_impl<ck_tile::bf16_t>(opts); }
 int run_fp16_v1(const BenchOptions& opts) { return run_w16a16_v1_impl<ck_tile::fp16_t>(opts); }
+#endif
 
 // ============================================================================
 // Implementation 2: W8A8 INT8 NN via v2 public device-args C ABI
 // ============================================================================
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
 __global__ void build_int8_v2_device_args(ck_tile::GemmTransKernelArg* args,
                                           ck_tile_hcu_grouped_gemm_scales_v2* scales,
                                           const signed char* a,
@@ -2181,6 +2194,7 @@ int run_w8a8_int8_nt(const BenchOptions& opts)
         return run_w8a8_int8_nt_impl<ck_tile::fp16_t>(opts);
     throw std::runtime_error("INT8 --output-dtype must be bf16 or fp16");
 }
+#endif
 
 using ImplKey     = std::pair<std::string, std::string>;
 using ImplHandler = std::function<int(const BenchOptions&)>;
@@ -2188,12 +2202,16 @@ using ImplHandler = std::function<int(const BenchOptions&)>;
 const std::map<ImplKey, ImplHandler>& get_dispatch_table()
 {
     static const std::map<ImplKey, ImplHandler> table = {
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
         {{"fp16", "NN"}, run_fp16_v1},
         {{"fp16", "NT"}, run_fp16_v1},
         {{"bf16", "NN"}, run_bf16_v1},
         {{"bf16", "NT"}, run_bf16_v1},
+#endif
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
         {{"int8", "NN"}, run_w8a8_int8_nn},
         {{"int8", "NT"}, run_w8a8_int8_nt},
+#endif
     };
     return table;
 }
