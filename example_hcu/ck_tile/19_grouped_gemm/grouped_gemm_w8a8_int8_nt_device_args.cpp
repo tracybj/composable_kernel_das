@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_routes.hpp"
+#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_ids.hpp"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_selector.hpp"
 #include "ck_tile/host/device_prop.hpp"
 
@@ -18,6 +18,8 @@
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
 extern "C" std::size_t ck_tile_w8a8_int8_nt_device_args_size_private();
+extern "C" int ck_tile_w8a8_int8_nt_probe_private(
+    unsigned, int, int, int, int, int, int, int, int, int);
 extern "C" int ck_tile_w8a8_int8_nt_launch_private(
     unsigned, unsigned, const void*, const void*, int, int, int, hipStream_t);
 #endif
@@ -59,6 +61,18 @@ int validate(const T* argument, uint32_t version)
     return Success;
 }
 
+int validate_launch(const Launch* launch)
+{
+    const int status = validate(launch, V2Abi);
+    if(status != Success)
+        return status;
+    if(launch->device_args == nullptr || launch->device_scales == nullptr)
+        return Invalid;
+    if(launch->device_quant_args != nullptr || launch->num_cu != 0)
+        return Unsupported;
+    return Success;
+}
+
 struct Instance
 {
     uint32_t id;
@@ -67,67 +81,40 @@ struct Instance
     const char* name;
 };
 
-constexpr uint32_t Base = 0x01000000;
-constexpr uint32_t Fp16 = 0x00100000;
-
-constexpr const char* instance_name(unsigned key)
-{
-    using namespace ck_tile;
-    switch(key & ~int8_instance_ids::TwoRowsBit)
-    {
-#define CK_INT8_ROUTE(id, abi, kind, ...) \
-    case int8_instance_ids::from_route(int8_routes::id): return #id;
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_routes.inc"
-#undef CK_INT8_ROUTE
-#define CK_INT8_LEGACY_TILE(name, ...) \
-    case static_cast<unsigned>(W8A8Int8NtLegacyId::name): return #name;
-#define CK_INT8_LEGACY_WASP(name, ...) CK_INT8_LEGACY_TILE(name)
-#define CK_INT8_LEGACY_DIRECT(name) CK_INT8_LEGACY_TILE(name)
-#define CK_INT8_LEGACY_DIRECT_EPI(name, ...) CK_INT8_LEGACY_TILE(name)
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_legacy_instances.inc"
-#undef CK_INT8_LEGACY_DIRECT_EPI
-#undef CK_INT8_LEGACY_DIRECT
-#undef CK_INT8_LEGACY_WASP
-#undef CK_INT8_LEGACY_TILE
-    default: return nullptr;
-    }
-}
-
 Instance find_instance(uint32_t id)
 {
-    using namespace ck_tile::int8_instance_ids;
-    constexpr uint32_t ValidBits = Base | Fp16 | Mask;
-    if((id & Base) == 0 || (id & ~ValidBits) != 0)
-        return {};
-    const auto key = id & Mask;
-    if((key & TwoRowsBit) && route_for(key) != ck_tile::int8_routes::KParallelDecode)
-        return {};
-    const char* name = instance_name(key);
+    const auto key = ck_tile::int8_nt_instance_key(id);
+    const char* name = ck_tile::int8_nt_instance_name(key);
     if(name == nullptr)
         return {};
-    const bool is_fp16 = (id & Fp16) != 0;
+    const bool is_fp16 = (id & ck_tile::Int8NtFp16Bit) != 0;
     return {id,
             is_fp16 ? CK_TILE_HCU_GROUPED_GEMM_EXT_DATA_TYPE_FP16_V2
                     : CK_TILE_HCU_GROUPED_GEMM_EXT_DATA_TYPE_BF16_V2,
-            key,
+            static_cast<unsigned>(key),
             name};
 }
 
 void copy_instance_name(char* out, const Instance& instance)
 {
-    const bool bf16  = instance.ext_c_data_type == CK_TILE_HCU_GROUPED_GEMM_EXT_DATA_TYPE_BF16_V2;
-    const char* rows = "";
-    if(ck_tile::int8_instance_ids::route_for(instance.key) == ck_tile::int8_routes::KParallelDecode)
-        rows = (instance.key & ck_tile::int8_instance_ids::TwoRowsBit) ? "_m2" : "_m1";
+    const bool bf16 = instance.ext_c_data_type == CK_TILE_HCU_GROUPED_GEMM_EXT_DATA_TYPE_BF16_V2;
     std::snprintf(out,
                   CK_TILE_HCU_GROUPED_GEMM_INSTANCE_NAME_CAPACITY,
-                  "gfx936_w8a8_int8_nt_%s_%s%s",
+                  "gfx936_w8a8_int8_nt_%s_%s",
                   bf16 ? "bf16" : "fp16",
-                  instance.name,
-                  rows);
+                  instance.name);
 }
 
-int select_core(const Problem* p, Instance& instance)
+struct NtProblemShape
+{
+    std::int32_t n;
+    std::int32_t k;
+    bool common;
+    bool uniform;
+    bool dense;
+};
+
+int validate_problem(const Problem* p, NtProblemShape& shape)
 {
     const int status = validate(p, V2Abi);
     if(status != Success)
@@ -196,10 +183,25 @@ int select_core(const Problem* p, Instance& instance)
 
     if(ck_tile::get_hcu_target_enum() != ck_tile::hcu_target_enum::gfx936)
         return UnsupportedArch;
+    shape = {n, k, common, uniform, dense};
+    return Success;
+}
+
+int select_core(const Problem* p, Instance& instance)
+{
+    NtProblemShape shape{};
+    const int status = validate_problem(p, shape);
+    if(status != Success)
+        return status;
 
 #if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
+    (void)instance;
     return UnsupportedArch;
 #else
+    const auto [n, k, common, uniform, dense] = shape;
+    constexpr auto MaxSpan = std::numeric_limits<int32_t>::max();
+    constexpr unsigned Empty = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1;
+    constexpr unsigned Ragged = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
     ck_tile::GroupedGemmProblem summary{};
     summary.arch                     = ck_tile::GroupedGemmArch::gfx936;
     summary.layout                   = ck_tile::GroupedGemmLayout::nt;
@@ -219,7 +221,7 @@ int select_core(const Problem* p, Instance& instance)
     const bool native  = uniform && (m % 256 == 0 || m == 128 || m == 64 || m == 32) &&
                         n % 256 == 0 && k % 128 == 0 && k < 16384 &&
                         int64_t(256) * p->max_stride_a <= MaxSpan;
-    ck_tile::Int8CachedPlanRouteDomain domain{};
+    ck_tile::Int8NtSelectionDomain domain{};
     domain.native_wasp          = native;
     domain.uniform_nonempty     = uniform;
     domain.raw_transposed       = p->max_stride_a < 16384;
@@ -228,13 +230,8 @@ int select_core(const Problem* p, Instance& instance)
     domain.fp16_output          = is_fp16;
     domain.contiguous_operands  = p->max_stride_a == k && p->max_stride_b == k &&
                                   p->max_stride_c == n;
-    const auto selection =
-        ck_tile::int8_cached_select_plan(summary, m, ck_tile::get_num_cu(), domain);
-    const auto key = selection.route == ck_tile::int8_routes::LegacyRaw
-                         ? static_cast<unsigned>(selection.legacy_instance)
-                         : ck_tile::int8_instance_ids::from_route(selection.route, m);
-    const auto id = Base | (is_fp16 ? Fp16 : 0) | key;
-    instance      = find_instance(id);
+    const auto id = ck_tile::select_int8_nt_instance(summary, m, ck_tile::get_num_cu(), domain);
+    instance = find_instance(id);
     return instance.id == 0 ? Unsupported : Success;
 #endif
 }
@@ -257,30 +254,16 @@ int write_selection(const Instance& instance, Selection* out)
 }
 
 int launch_core(const Problem* problem,
-                const void* device_args,
-                const void* device_scales,
-                const void* device_quant_args,
-                const void* workspace,
-                uint64_t workspace_bytes,
-                uint32_t num_cu,
-                uint32_t expected_instance_id,
-                void* stream,
+                const Launch* launch,
+                const Instance& instance,
                 Selection* output)
 {
-    if(device_args == nullptr || device_scales == nullptr)
-        return Invalid;
-    if(device_quant_args != nullptr || num_cu != 0)
-        return Unsupported;
-
-    Instance instance{};
-    int status = select_core(problem, instance);
-    if(status != Success)
-        return status;
-    if(expected_instance_id != 0 && expected_instance_id != instance.id)
+    int status = Success;
+    if(launch->expected_instance_id != 0 && launch->expected_instance_id != instance.id)
         return Mismatch;
 
     const uint64_t needed_workspace = required_workspace_bytes(instance);
-    if(workspace_bytes < needed_workspace || (needed_workspace > 0 && workspace == nullptr))
+    if(launch->workspace_bytes < needed_workspace || (needed_workspace > 0 && launch->workspace == nullptr))
         return Invalid;
 
     if(output != nullptr)
@@ -291,7 +274,7 @@ int launch_core(const Problem* problem,
     }
 
 #if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
-    (void)stream;
+    (void)launch->stream;
     return UnsupportedArch;
 #else
     const auto output_type =
@@ -302,12 +285,12 @@ int launch_core(const Problem* problem,
     const auto k = static_cast<int32_t>(problem->k.extent);
     status       = ck_tile_w8a8_int8_nt_launch_private(output_type,
                                                  instance.key,
-                                                 device_args,
-                                                 device_scales,
+                                                 launch->device_args,
+                                                 launch->device_scales,
                                                  problem->group_count,
                                                  problem->max_m,
                                                  n,
-                                                 static_cast<hipStream_t>(stream));
+                                                 static_cast<hipStream_t>(launch->stream));
     status       = status == 0 ? Success : InternalError;
     if(dispatch_trace_enabled() || status != Success)
     {
@@ -328,6 +311,38 @@ int launch_core(const Problem* problem,
                      problem->quant_flags);
     }
     return status;
+#endif
+}
+
+int probe_core(const Problem* p, uint32_t req_id, Instance& instance)
+{
+    NtProblemShape shape{};
+    const int status = validate_problem(p, shape);
+    if(status != Success)
+        return status;
+
+#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
+    (void)req_id;
+    (void)instance;
+    return UnsupportedArch;
+#else
+    const Instance inst = find_instance(req_id);
+    if(inst.id == 0 || inst.ext_c_data_type != p->c_data_type)
+        return Unsupported;
+    const int ok = ck_tile_w8a8_int8_nt_probe_private(inst.key,
+                                                      p->group_count,
+                                                      static_cast<int>(p->max_m),
+                                                      shape.n,
+                                                      shape.k,
+                                                      p->max_stride_a,
+                                                      p->max_stride_b,
+                                                      p->max_stride_c,
+                                                      shape.uniform ? 1 : 0,
+                                                      shape.dense ? 1 : 0);
+    if(!ok)
+        return Unsupported;
+    instance = inst;
+    return Success;
 #endif
 }
 
@@ -414,19 +429,12 @@ extern "C" int ck_tile_hcu_grouped_gemm_run_device_args_v2(const Problem* proble
 {
     try
     {
-        const int status = validate(launch, V2Abi);
+        const int status = validate_launch(launch);
         if(status != Success)
             return status;
-        return launch_core(problem,
-                           launch->device_args,
-                           launch->device_scales,
-                           launch->device_quant_args,
-                           launch->workspace,
-                           launch->workspace_bytes,
-                           launch->num_cu,
-                           launch->expected_instance_id,
-                           launch->stream,
-                           output);
+        Instance instance{};
+        const int selected = select_core(problem, instance);
+        return selected == Success ? launch_core(problem, launch, instance, output) : selected;
     }
     catch(...)
     {
@@ -441,4 +449,111 @@ extern "C" std::size_t ck_tile_hcu_grouped_gemm_device_args_size_v2()
 #else
     return 0;
 #endif
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_list_candidates_v2(
+    uint32_t* instance_ids, std::size_t capacity, std::size_t* count)
+{
+    try
+    {
+        if(count == nullptr || (capacity > 0 && instance_ids == nullptr))
+            return Invalid;
+        std::size_t total = 0;
+        auto emit_id      = [&](uint32_t id) {
+            if(instance_ids != nullptr && total < capacity)
+                instance_ids[total] = id;
+            ++total;
+        };
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
+        for(auto key : ck_tile::int8_nt_instance_keys)
+        {
+            emit_id(ck_tile::int8_nt_public_id(key, false));
+            emit_id(ck_tile::int8_nt_public_id(key, true));
+        }
+#endif
+        *count = total;
+        return Success;
+    }
+    catch(...)
+    {
+        return InternalError;
+    }
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_probe_instance_v2(
+    const Problem* problem,
+    uint32_t req_id,
+    ck_tile_hcu_grouped_gemm_candidate_probe_v2* probe)
+{
+    try
+    {
+        const int status = validate(probe, V2Abi);
+        if(status != Success)
+            return status;
+        if(problem == nullptr)
+            return Invalid;
+        const uint32_t out_size = probe->struct_size;
+        *probe                  = {};
+        probe->struct_size      = out_size;
+        probe->abi_version      = V2Abi;
+        probe->instance_id      = req_id;
+        probe->support_status   = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+
+        Candidate candidate{};
+        candidate.struct_size = sizeof(candidate);
+        candidate.abi_version = V2Abi;
+        const int metadata = ck_tile_hcu_grouped_gemm_query_instance_v2(req_id, &candidate);
+        if(metadata == Success)
+        {
+            probe->architecture_mask = candidate.architecture_mask;
+            probe->a_data_type_mask   = candidate.a_data_type_mask;
+            probe->b_data_type_mask   = candidate.b_data_type_mask;
+            probe->c_data_type_mask   = candidate.c_data_type_mask;
+            probe->layout_mask        = candidate.layout_mask;
+            probe->quant_mode_mask    = candidate.quant_mode_mask;
+            probe->contract_flags     = candidate.contract_flags;
+            probe->workspace_bytes    = candidate.workspace_bytes;
+            std::copy_n(candidate.canonical_name,
+                        sizeof(probe->canonical_name),
+                        probe->canonical_name);
+        }
+        else if(metadata != Unsupported && metadata != UnsupportedArch)
+            return metadata;
+
+        Instance instance{};
+        const int supported = probe_core(problem, req_id, instance);
+        if(supported == Success)
+            probe->support_status = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1;
+        else if(supported == UnsupportedArch)
+            probe->support_status = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_ARCH_V1;
+        else if(supported == Invalid)
+            probe->support_status = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_INVALID_ARGUMENT_V1;
+        else if(supported != Unsupported)
+            return supported;
+        return Success;
+    }
+    catch(...)
+    {
+        return InternalError;
+    }
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_run_instance_v2(const Problem* problem,
+                                                        uint32_t instance_id,
+                                                        const Launch* launch,
+                                                        Selection* output)
+{
+    try
+    {
+        const int status = validate_launch(launch);
+        if(status != Success)
+            return status;
+        Instance instance{};
+        const int probed = probe_core(problem, instance_id, instance);
+        return probed == Success ? launch_core(problem, launch, instance, output) : probed;
+    }
+    catch(...)
+    {
+        return InternalError;
+    }
 }
