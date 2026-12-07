@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_small_m_launch.hpp"
-#include <algorithm>
 
 // --- grouped_gemm_v7_bf16_nn_small_m_k32_device_args.cpp ---
 namespace v7_tu_0 {
@@ -25,9 +24,8 @@ struct GemmConfigV7SingleRow : GemmConfigV7SmallExperiment<1>
 
 } // namespace
 
-extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_batched_device_args(
-    void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tiles_per_group,
-    int max_batch_groups)
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_device_args(
+    void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tiles_per_group)
 {
     using Row = ck_tile::tensor_layout::gemm::RowMajor;
     using Bf16 = ck_tile::bf16_t;
@@ -38,28 +36,16 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_batched_de
     };
     if(groups == 24 || groups == 96)
     {
-        // Bound the number of independent weight panels outstanding per grid.
-        // The final batch may contain fewer experts.
-        const int batch_size = max_batch_groups > 0 ? max_batch_groups : groups / 2;
-        const std::uint64_t per_group = tiles / groups;
+        // Two equal grids were faster for these group counts on the single-row path.
+        const int chunk_groups = groups / 2;
+        const std::uint64_t chunk_tiles = tiles / 2;
         const auto* group_args = static_cast<const ck_tile::GemmTransKernelArgImpl<0>*>(args);
-        for(int first = 0; first < groups; first += batch_size)
-        {
-            const int count = std::min(batch_size, groups - first);
-            const int status = launch(group_args + first, count, count * per_group);
-            if(status != 0)
-                return status;
-        }
-        return 0;
+        const int first = launch(group_args, chunk_groups, chunk_tiles);
+        if(first != 0)
+            return first;
+        return launch(group_args + chunk_groups, chunk_groups, chunk_tiles);
     }
     return launch(args, groups, tiles);
-}
-
-extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_device_args(
-    void* args, int groups, hipStream_t stream, std::uint64_t tiles, ck_tile::index_t tiles_per_group)
-{
-    return ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_single_row_batched_device_args(
-        args, groups, stream, tiles, tiles_per_group, 0);
 }
 
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_small_m_k32_k_device_args(

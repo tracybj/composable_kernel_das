@@ -7,7 +7,6 @@
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_pipeline.hpp"
 #include "ck_tile/ops/group_gemm/kernel/w16a16_nn_decode_kernel.hpp"
-#include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_splitk.hpp"
 
 namespace ck_tile {
 namespace {
@@ -223,59 +222,4 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_k32_d4_slcb_device_a
             args, groups, stream, tiles, tiles_per_group, m);
     return launch_coop_k32_d4_slcb_impl<>(
         args, groups, stream, tiles, tiles_per_group, m);
-}
-
-namespace ck_tile {
-namespace {
-struct SplitLastNKernel
-{
-    static constexpr int tiles_per_group = 8;
-    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args, int head) const
-    {
-        const int block = get_block_1d_id();
-        const bool split = block >= head;
-        const int logical = split ? head + (block - head) / 2 : block;
-        const auto* descs = reinterpret_cast<const GemmTransKernelArgImpl<0>*>(
-            cast_pointer_to_generic_address_space(args));
-        const auto& d = descs[logical / tiles_per_group].group_karg;
-        auto p = make_decode_params<128>(d, logical % tiles_per_group);
-        if(split)
-        {
-            const int n0 = p.n0 + ((block - head) % 2) * 64;
-            decode_nn_splitk::Params tail{p.a, p.b, p.c, p.m, p.n, p.k, p.lda, p.ldb, p.ldc, 0, n0};
-            // Four waves reduce partial sums inside one CTA. Each 64-column tile has one writer.
-            decode_nn_splitk::run<1, 4, 1, false, false, 4, false, 32, true>(tail);
-            return;
-        }
-        auto compute = [&](auto compact) {
-            if constexpr(decltype(compact)::value)
-            {
-                p.lda = 2048;
-                p.ldb = 1024;
-                p.ldc = 1024;
-            }
-            decode_nn_cooperative::run<1, 32, 4, false, true, 4, false, 64, 2048, 1024>(p);
-        };
-        if(p.lda == 2048 && p.ldb == 1024 && p.ldc == 1024)
-            compute(std::true_type{});
-        else
-            compute(std::false_type{});
-    }
-};
-} // namespace
-} // namespace ck_tile
-
-extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_last_n_split_k_device_args(
-    void* args, int groups, hipStream_t stream)
-{
-    using K = ck_tile::SplitLastNKernel;
-    constexpr int cus = 80;
-    const int total = groups * K::tiles_per_group;
-    const int tail = total % cus;
-    const int head = total - (2 * tail <= cus ? tail : 0);
-    const auto kernel = ck_tile::make_kernel<256, 1>(
-        K{}, dim3(2 * total - head), dim3(256), ck_tile::decode_nn_cooperative::Geometry<1, 32, 4, 4>::LdsBytes,
-        ck_tile::cast_pointer_to_constant_address_space(args), head);
-    ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
-    return 0;
 }
