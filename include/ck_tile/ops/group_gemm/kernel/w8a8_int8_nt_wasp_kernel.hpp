@@ -65,14 +65,16 @@ struct GroupedInt8NtWaspKernel
         for(index_t t = get_thread_id(); t < vm * vn; t += P::Threads)
         {
             const index_t row = mb + t / vn, col = nb + t % vn;
-            int32_t sum    = 0;
-            const auto* ap = static_cast<const int8_t*>(a.as_ptr[0]) +
+            using InDataType = typename P::ADataType;
+            using AccScalar  = typename P::AccDataType;
+            AccScalar sum    = 0;
+            const auto* ap   = static_cast<const InDataType*>(a.as_ptr[0]) +
                              static_cast<long long>(row) * a.stride_As[0];
-            const auto* bp = static_cast<const int8_t*>(a.bs_ptr[0]);
+            const auto* bp   = static_cast<const InDataType*>(a.bs_ptr[0]);
             for(index_t k = 0; k < a.K; ++k)
             {
                 const long long bo = static_cast<long long>(col) * a.stride_Bs[0] + k;
-                sum += int32_t(ap[k]) * int32_t(bp[bo]);
+                sum += static_cast<AccScalar>(ap[k]) * static_cast<AccScalar>(bp[bo]);
             }
             store_fn(row, col, sum);
         }
@@ -127,7 +129,8 @@ struct GroupedInt8NtWaspKernel
         const index_t nb = local_n * P::BN;
         if(mb >= a.M || nb >= a.N)
             return;
-        __shared__ __align__(16) int8_t smem[P::Pipeline::kWaspLdsBytes];
+        using InDataType = typename P::ADataType;
+        __shared__ __align__(16) InDataType smem[P::Pipeline::kWaspLdsBytes];
         if(!is_native<AllowTransposedMTail>(a, nb))
         {
             fallback_fn(o, a, mb, nb, smem);
@@ -135,8 +138,8 @@ struct GroupedInt8NtWaspKernel
         }
         typename P::Pipeline::AccTile acc;
         const auto* ap =
-            static_cast<const int8_t*>(a.as_ptr[0]) + static_cast<long long>(mb) * a.stride_As[0];
-        const auto* bp = static_cast<const int8_t*>(a.bs_ptr[0]) +
+            static_cast<const InDataType*>(a.as_ptr[0]) + static_cast<long long>(mb) * a.stride_As[0];
+        const auto* bp = static_cast<const InDataType*>(a.bs_ptr[0]) +
                          static_cast<long long>(nb) * a.stride_Bs[0];
         constexpr bool has_m_tail = P::Transpose && P::Pipeline::MasksInactiveN;
         const index_t m_valid     = has_m_tail ? min(index_t(P::BM), a.M - mb) : P::BM;
@@ -156,15 +159,17 @@ struct GroupedInt8NtWaspKernel
     CK_TILE_DEVICE void operator()(const GemmTransKernelArg* args,
                                    const Int8NtScaleArgs* scales) const
     {
+        using InDataType = typename P::ADataType;
+        using AccScalar  = typename P::AccDataType;
         run_tile<true>(
             args,
-            [scales](const auto& o, const auto& a, index_t mb, index_t nb, int8_t*) {
-                scalar_fallback(a, mb, nb, [&](index_t row, index_t col, int32_t sum) {
+            [scales](const auto& o, const auto& a, index_t mb, index_t nb, InDataType*) {
+                scalar_fallback(a, mb, nb, [&](index_t row, index_t col, AccScalar sum) {
                     Int8NtDequantStore<BFloat>{scales[blockIdx.z]}.one(
                         o, P::Transpose ? col : row, P::Transpose ? row : col, sum);
                 });
             },
-            [scales](const auto& o, const auto&, index_t mb, index_t nb, const auto& acc, int8_t* smem) {
+            [scales](const auto& o, const auto&, index_t mb, index_t nb, const auto& acc, InDataType* smem) {
                 if constexpr(Int8NtLdsEpiTrait<P>::value && Int8NtHasSmemEpi<Epilogue>::value)
                     Epilogue{}(o, mb, nb, acc, scales[blockIdx.z], smem);
                 else

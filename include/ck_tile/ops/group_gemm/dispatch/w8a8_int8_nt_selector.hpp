@@ -27,6 +27,7 @@ struct Int8NtSelectionDomain
     bool dense_scalar_a;
     bool fp16_output         = false;
     bool contiguous_operands = false;
+    bool is_fp8_arch         = false;
 };
 
 // Compares CU scheduling batches between BN=384 and BN=256 (both run 1 CTA/CU at 64 KiB LDS).
@@ -62,10 +63,14 @@ constexpr Int8NtInstanceKey select_int8_nt_paired_store(Int8NtInstanceKey instan
                                                         int k,
                                                         int groups,
                                                         int compute_units,
-                                                        bool eligible_scales)
+                                                        bool eligible_scales,
+                                                        bool is_fp8_arch = false)
 {
     using Instance = Int8NtInstanceKey;
-    if(!eligible_scales || compute_units != int8_tuning_config::GFX936_DEFAULT_NUM_CU ||
+    const bool valid_cu = is_fp8_arch
+                              ? (compute_units > 0)
+                              : (compute_units == int8_tuning_config::GFX936_DEFAULT_NUM_CU);
+    if(!eligible_scales || !valid_cu ||
        m < 2048 || m > 16384 || n < 256 || n > 8192 || k < 512 || k > 8192 || groups < 4 ||
        groups > 224)
         return instance;
@@ -87,16 +92,26 @@ constexpr Int8NtInstanceKey select_int8_nt_paired_store(Int8NtInstanceKey instan
     return instance;
 }
 
-// Common problem validity requirements for W8A8 INT8 NT on gfx936.
-constexpr bool is_valid_w8a8_int8_nt_problem(const GroupedGemmProblem& problem)
+// Common problem validity requirements for W8A8 INT8/FP8 NT on gfx936/gfx938/gfx946.
+constexpr bool is_valid_w8a8_nt_problem(const GroupedGemmProblem& problem,
+                                        W8a8NtDataType dtype = W8a8NtDataType::int8)
 {
-    return problem.arch == GroupedGemmArch::gfx936 && problem.layout == GroupedGemmLayout::nt &&
+    const bool arch_ok = dtype == W8a8NtDataType::int8
+                             ? (problem.arch == GroupedGemmArch::gfx936)
+                             : (problem.arch == GroupedGemmArch::gfx938 ||
+                                problem.arch == GroupedGemmArch::gfx946);
+    return arch_ok && problem.layout == GroupedGemmLayout::nt &&
            problem.group_count > 0 && problem.group_count <= 65535 &&
            problem.n.kind == GroupedGemmDimensionKind::common &&
            problem.k.kind == GroupedGemmDimensionKind::common &&
            problem.k.extent >= 256 && problem.k.extent <= 131056 && problem.k.extent % 16 == 0 &&
            problem.m.extent > 0 && problem.m.extent <= 1048560 &&
            problem.n.extent > 0 && problem.n.extent <= 1048576 && problem.n.extent % 4 == 0;
+}
+
+constexpr bool is_valid_w8a8_int8_nt_problem(const GroupedGemmProblem& problem)
+{
+    return is_valid_w8a8_nt_problem(problem, W8a8NtDataType::int8);
 }
 
 namespace int8_selector_detail {
@@ -119,7 +134,9 @@ struct Selection
 
     constexpr bool has_80_cu() const
     {
-        return compute_units == int8_tuning_config::GFX936_DEFAULT_NUM_CU;
+        return domain.is_fp8_arch
+                   ? (compute_units > 0)
+                   : (compute_units == int8_tuning_config::GFX936_DEFAULT_NUM_CU);
     }
     constexpr bool dense_or_contiguous() const
     {
@@ -267,7 +284,7 @@ constexpr Instance select_optimized_instance(int m,
         return select_m256(s);
 
     return select_int8_nt_paired_store(
-        select_large_m(s), m, n, k, groups, compute_units, s.dense_or_contiguous());
+        select_large_m(s), m, n, k, groups, compute_units, s.dense_or_contiguous(), domain.is_fp8_arch);
 }
 
 } // namespace int8_selector_detail
@@ -347,10 +364,11 @@ constexpr Int8NtInstanceKey select_int8_nt_base_instance(const GroupedGemmProble
     return n % 256 == 0 ? Instance::int8_nt_m128_n256_aligned : Instance::int8_nt_m128;
 }
 
-inline std::uint32_t select_int8_nt_instance(const GroupedGemmProblem& problem,
+inline std::uint32_t select_w8a8_nt_instance(const GroupedGemmProblem& problem,
                                              int max_m,
                                              int compute_units,
-                                             const Int8NtSelectionDomain& domain)
+                                             const Int8NtSelectionDomain& domain,
+                                             W8a8NtDataType dtype = W8a8NtDataType::int8)
 {
     const int n         = problem.n.extent;
     const int k         = problem.k.extent;
@@ -360,7 +378,15 @@ inline std::uint32_t select_int8_nt_instance(const GroupedGemmProblem& problem,
     const auto selected = optimized == Int8NtInstanceKey::none
                               ? select_int8_nt_base_instance(problem, eligible)
                               : optimized;
-    return int8_nt_public_id(selected, domain.fp16_output);
+    return w8a8_nt_public_id(selected, dtype, domain.fp16_output);
+}
+
+inline std::uint32_t select_int8_nt_instance(const GroupedGemmProblem& problem,
+                                             int max_m,
+                                             int compute_units,
+                                             const Int8NtSelectionDomain& domain)
+{
+    return select_w8a8_nt_instance(problem, max_m, compute_units, domain, W8a8NtDataType::int8);
 }
 
 } // namespace ck_tile

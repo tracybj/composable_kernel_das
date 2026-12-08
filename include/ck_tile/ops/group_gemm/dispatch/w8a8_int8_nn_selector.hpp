@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
+#include "ck_tile/ops/gemm/grouped_gemm_selector.hpp"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_dispatch.hpp"
 
 namespace ck_tile {
@@ -51,6 +52,13 @@ inline Int8NNInstanceId select_int8_nn_instance(int /*g*/, int m, int n, int k)
     if(m == 32 && n <= 2048 && k <= 768)
         return Id::wave32_vector_a;
     return Id::decode_bk64;
+}
+
+
+inline Int8NNInstanceId select_w8a8_nn_instance(GroupedGemmArch arch, int g, int m, int n, int k)
+{
+    (void)arch;
+    return select_int8_nn_instance(g, m, n, k);
 }
 
 } // namespace ck_tile

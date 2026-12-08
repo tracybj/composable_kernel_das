@@ -32,7 +32,8 @@ template <int Rows_,
           bool EarlyB_        = false,
           int BAddress_       = int8_nt_b_address::IndexedRecord,
           int ConsumerWaves_  = 8,
-          bool MaskInactiveN_ = false>
+          bool MaskInactiveN_ = false,
+          typename InDataType_ = int8_t>
 struct GroupedInt8NtWaspCoreProblem : GroupedInt8NtTileProblem<Rows_,
                                                                32 * ConsumerWaves_,
                                                                128,
@@ -44,7 +45,8 @@ struct GroupedInt8NtWaspCoreProblem : GroupedInt8NtTileProblem<Rows_,
                                                                false,
                                                                1,
                                                                true,
-                                                               Group_>
+                                                               Group_,
+                                                               InDataType_>
 {
     static constexpr bool Transpose = Transpose_;
     static constexpr index_t ProducerWaves  = (Rows_ <= 64 ? 1 : Rows_ / 64),
@@ -68,9 +70,11 @@ struct GroupedInt8NtWaspCoreProblem : GroupedInt8NtTileProblem<Rows_,
                                                               true,
                                                               false,
                                                               false>;
-    using PipelineProblem = UniversalGemmPipelineProblem<int8_t,
-                                                         int8_t,
-                                                         int32_t,
+    using AccDataType =
+        std::conditional_t<std::is_same_v<InDataType_, int8_t>, int32_t, float>;
+    using PipelineProblem = UniversalGemmPipelineProblem<InDataType_,
+                                                         InDataType_,
+                                                         AccDataType,
                                                          Shape,
                                                          Traits,
                                                          GemmPipelineScheduler::Intrawave,
@@ -124,7 +128,8 @@ template <bool Transpose_  = false,
           bool OneBarrier_ = true,
           int RecordCap_   = 0,
           bool EarlyB_     = false,
-          int BAddress_    = int8_nt_b_address::IndexedRecord>
+          int BAddress_    = int8_nt_b_address::IndexedRecord,
+          typename InDataType_ = int8_t>
 using GroupedInt8NtWaspCachedProblem = GroupedInt8NtWaspCoreProblem<256,
                                                                     Transpose_,
                                                                     Split_,
@@ -135,7 +140,9 @@ using GroupedInt8NtWaspCachedProblem = GroupedInt8NtWaspCoreProblem<256,
                                                                     RecordCap_,
                                                                     EarlyB_,
                                                                     BAddress_,
-                                                                    8>;
+                                                                    8,
+                                                                    false,
+                                                                    InDataType_>;
 
 // M128 Split-M Subtile WASP Problem
 template <bool Transpose_    = false,
@@ -147,7 +154,8 @@ template <bool Transpose_    = false,
           int RecordCap_     = 0,
           bool EarlyB_       = false,
           int BAddress_      = int8_nt_b_address::IndexedRecord,
-          int ConsumerWaves_ = 8>
+          int ConsumerWaves_ = 8,
+          typename InDataType_ = int8_t>
 using GroupedInt8NtWaspSplitMProblem = GroupedInt8NtWaspCoreProblem<128,
                                                                     Transpose_,
                                                                     Split_,
@@ -158,7 +166,9 @@ using GroupedInt8NtWaspSplitMProblem = GroupedInt8NtWaspCoreProblem<128,
                                                                     RecordCap_,
                                                                     EarlyB_,
                                                                     BAddress_,
-                                                                    ConsumerWaves_>;
+                                                                    ConsumerWaves_,
+                                                                    false,
+                                                                    InDataType_>;
 
 // M64 Small-M Subtile WASP Problem
 template <bool Transpose_    = false,
@@ -170,7 +180,8 @@ template <bool Transpose_    = false,
           int RecordCap_     = 0,
           bool EarlyB_       = false,
           int BAddress_      = int8_nt_b_address::IndexedRecord,
-          int ConsumerWaves_ = 8>
+          int ConsumerWaves_ = 8,
+          typename InDataType_ = int8_t>
 using GroupedInt8NtWaspSmallMProblem = GroupedInt8NtWaspCoreProblem<64,
                                                                     Transpose_,
                                                                     Split_,
@@ -181,7 +192,9 @@ using GroupedInt8NtWaspSmallMProblem = GroupedInt8NtWaspCoreProblem<64,
                                                                     RecordCap_,
                                                                     EarlyB_,
                                                                     BAddress_,
-                                                                    ConsumerWaves_>;
+                                                                    ConsumerWaves_,
+                                                                    false,
+                                                                    InDataType_>;
 
 // M32 Small-M Subtile WASP Problem
 template <bool Transpose_    = false,
@@ -193,7 +206,8 @@ template <bool Transpose_    = false,
           int RecordCap_     = 0,
           bool EarlyB_       = false,
           int BAddress_      = int8_nt_b_address::IndexedRecord,
-          int ConsumerWaves_ = 8>
+          int ConsumerWaves_ = 8,
+          typename InDataType_ = int8_t>
 using GroupedInt8NtWaspM32Problem = GroupedInt8NtWaspCoreProblem<32,
                                                                  Transpose_,
                                                                  Split_,
@@ -204,7 +218,9 @@ using GroupedInt8NtWaspM32Problem = GroupedInt8NtWaspCoreProblem<32,
                                                                  RecordCap_,
                                                                  EarlyB_,
                                                                  BAddress_,
-                                                                 ConsumerWaves_>;
+                                                                 ConsumerWaves_,
+                                                                 false,
+                                                                 InDataType_>;
 
 // Wide-N Tile WASP Problem
 template <bool Transpose_    = false,
@@ -216,7 +232,8 @@ template <bool Transpose_    = false,
           int RecordCap_     = 0,
           bool EarlyB_       = false,
           int BAddress_      = int8_nt_b_address::IndexedRecord,
-          int ConsumerWaves_ = 8>
+          int ConsumerWaves_ = 8,
+          typename InDataType_ = int8_t>
 using GroupedInt8NtWaspPublicWideNProblem = GroupedInt8NtWaspCoreProblem<256,
                                                                          Transpose_,
                                                                          Split_,
@@ -227,10 +244,12 @@ using GroupedInt8NtWaspPublicWideNProblem = GroupedInt8NtWaspCoreProblem<256,
                                                                          RecordCap_,
                                                                          EarlyB_,
                                                                          BAddress_,
-                                                                         ConsumerWaves_>;
+                                                                         ConsumerWaves_,
+                                                                         false,
+                                                                         InDataType_>;
 
 // Raw NT B, original NT direction (zero pre-packing, ByteOffset addressing + Cache Swizzle)
-template <int MGroup_>
+template <int MGroup_, typename InDataType_ = int8_t>
 using GroupedInt8NtWaspRawMaskedWideProblem = GroupedInt8NtWaspCoreProblem<256,
                                                                            false,
                                                                            12,
@@ -242,19 +261,22 @@ using GroupedInt8NtWaspRawMaskedWideProblem = GroupedInt8NtWaspCoreProblem<256,
                                                                            false,
                                                                            int8_nt_b_address::ByteOffset,
                                                                            12,
-                                                                           true>;
+                                                                           true,
+                                                                           InDataType_>;
 
 template <int MGroup_,
           bool PairEpi_      = false,
           bool OverlapA1_    = false,
           bool LdsEpi_       = false,
-          bool DisableSnake_ = false>
-struct GroupedInt8NtWaspRawMaskedPrefetchProblem : GroupedInt8NtWaspRawMaskedWideProblem<MGroup_>
+          bool DisableSnake_ = false,
+          typename InDataType_ = int8_t>
+struct GroupedInt8NtWaspRawMaskedPrefetchProblem
+    : GroupedInt8NtWaspRawMaskedWideProblem<MGroup_, InDataType_>
 {
     static constexpr bool PairEpi      = PairEpi_;
     static constexpr bool LdsEpi       = LdsEpi_;
     static constexpr bool DisableSnake = DisableSnake_;
-    using Base                    = GroupedInt8NtWaspRawMaskedWideProblem<MGroup_>;
+    using Base                    = GroupedInt8NtWaspRawMaskedWideProblem<MGroup_, InDataType_>;
     using Pipeline                = GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
                                                GemmPipelineAgBgCrCompV4DefaultPolicy,
                                                12,
@@ -271,7 +293,7 @@ struct GroupedInt8NtWaspRawMaskedPrefetchProblem : GroupedInt8NtWaspRawMaskedWid
     static_assert(Pipeline::BlockSize == Base::Threads && Pipeline::kWaspLdsBytes == 65536);
 };
 
-template <int MGroup_, bool OverlapA1_ = false, bool Snake_ = false>
+template <int MGroup_, bool OverlapA1_ = false, bool Snake_ = false, typename InDataType_ = int8_t>
 struct GroupedInt8NtWaspTransWideProblem
     : GroupedInt8NtWaspCoreProblem<256,
                                    true,
@@ -284,7 +306,8 @@ struct GroupedInt8NtWaspTransWideProblem
                                    false,
                                    int8_nt_b_address::ByteOffset,
                                    12,
-                                   true>
+                                   true,
+                                   InDataType_>
 {
     static constexpr bool TransposedSnake = Snake_;
     using Base = GroupedInt8NtWaspCoreProblem<256,
@@ -298,7 +321,8 @@ struct GroupedInt8NtWaspTransWideProblem
                                                false,
                                                int8_nt_b_address::ByteOffset,
                                                12,
-                                               true>;
+                                               true,
+                                               InDataType_>;
     using Pipeline = GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
                                                GemmPipelineAgBgCrCompV4DefaultPolicy,
                                                12,

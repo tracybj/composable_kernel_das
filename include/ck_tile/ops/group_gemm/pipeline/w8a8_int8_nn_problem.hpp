@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
+#include <type_traits>
 
 namespace ck_tile {
 
@@ -119,14 +120,17 @@ struct FullTileVectorAFirstWaveOptions : FullTileVectorAWaveOptions
 };
 
 // Configuration values shared by the launcher, partitioner and device code.
-template <class Shape, class Output, class Config>
+template <class Shape, class Output, class Config, class Input = signed char>
 struct Int8NNProblem
 {
     using Tile = Shape;
     using OutDataType = Output;
-    using ADataType = signed char;
-    using BDataType = signed char;
-    using AccDataType = int;
+    using ADataType = Input;
+    using BDataType = Input;
+    using AccDataType = std::conditional_t<
+        std::is_same_v<Input, signed char> || std::is_same_v<Input, int8_t>,
+        int,
+        float>;
     using Options = Config;
 };
 

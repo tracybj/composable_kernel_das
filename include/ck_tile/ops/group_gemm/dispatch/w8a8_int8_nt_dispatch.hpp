@@ -8,18 +8,20 @@
 
 namespace ck_tile {
 
-template <bool BF>
-int dispatch_w8a8_int8_nt_instance(unsigned instance,
-                                   const void* args,
-                                   const void* scales,
-                                   int g,
-                                   int m,
-                                   int n,
-                                   hipStream_t stream)
+template <typename InDataType, bool BF>
+int dispatch_w8a8_nt_instance(unsigned instance,
+                              const void* args,
+                              const void* scales,
+                              int g,
+                              int m,
+                              int n,
+                              hipStream_t stream)
 {
-    using namespace ck_tile::int8_nt_instances;
+    using Inst = W8a8NtInstances<InDataType>;
     switch(static_cast<Int8NtInstanceKey>(instance))
     {
+#define CK_NT_TYPE(name) typename Inst::name
+#define CK_NT_TMPL(...) typename Inst::template __VA_ARGS__
 #define CK_INT8_NT_LAUNCH_COOPERATIVE(name, ...)                       \
     case Int8NtInstanceKey::name:                                       \
         return launch_w8a8_int8_nt_cooperative<BF, __VA_ARGS__>(args, scales, g, m, n, stream);
@@ -32,7 +34,7 @@ int dispatch_w8a8_int8_nt_instance(unsigned instance,
             args, scales, g, m, n, stream);
 #define CK_INT8_NT_LAUNCH_K_PARALLEL(name, rows)                       \
     case Int8NtInstanceKey::name:                                       \
-        return launch_w8a8_int8_nt_k_parallel<BF, rows>(args, scales, g, n, stream);
+        return launch_w8a8_int8_nt_k_parallel<BF, rows, InDataType>(args, scales, g, n, stream);
 #define CK_INT8_NT_INSTANCE(name, value, kind, ...) CK_INT8_NT_LAUNCH_##kind(name, __VA_ARGS__)
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_list.inc"
 #undef CK_INT8_NT_INSTANCE
@@ -40,9 +42,23 @@ int dispatch_w8a8_int8_nt_instance(unsigned instance,
 #undef CK_INT8_NT_LAUNCH_PAIRED_WASP
 #undef CK_INT8_NT_LAUNCH_WASP
 #undef CK_INT8_NT_LAUNCH_COOPERATIVE
+#undef CK_NT_TMPL
+#undef CK_NT_TYPE
     case Int8NtInstanceKey::none:
     default: return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
     }
+}
+
+template <bool BF>
+int dispatch_w8a8_int8_nt_instance(unsigned instance,
+                                   const void* args,
+                                   const void* scales,
+                                   int g,
+                                   int m,
+                                   int n,
+                                   hipStream_t stream)
+{
+    return dispatch_w8a8_nt_instance<int8_t, BF>(instance, args, scales, g, m, n, stream);
 }
 
 } // namespace ck_tile

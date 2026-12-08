@@ -48,17 +48,19 @@ struct Int8NNTilePartitioner
     }
 };
 
-// Host-to-device kernel descriptor for uniform-shape scaled INT8 NN grouped GEMM.
-struct Int8NNDecodeArgs
+// Host-to-device kernel descriptor for uniform-shape scaled W8A8 NN grouped GEMM.
+template <typename InDataType = signed char>
+struct Int8NNDecodeArgsT
 {
-    const signed char* a;
-    const signed char* b;
+    const InDataType* a;
+    const InDataType* b;
     void* c;
     const float* scale_a;
     const float* scale_b;
     int m, n, k, sa, sb, sc;
 };
 
+using Int8NNDecodeArgs = Int8NNDecodeArgsT<signed char>;
 using Int8NNKernelArgs = Int8NNDecodeArgs;
 
 // Kernel wrapper mirroring ck_tile::GroupedGemmKernel: defines GridSize/BlockSize and invokes Pipeline.
@@ -77,21 +79,23 @@ struct Int8NNGemmKernel
 
     CK_TILE_HOST static dim3 BlockSize() { return dim3{kBlockSize}; }
 
-    CK_TILE_DEVICE void operator()(const Int8NNDecodeArgs* args) const { Pipeline{}(args); }
+    template <typename ArgPtr>
+    CK_TILE_DEVICE void operator()(const ArgPtr* args) const { Pipeline{}(args); }
 };
 
 // View the unchanged public GEMM argument array directly in the compute kernel.
 // No conversion kernel, staging allocation, descriptor upload or CPU readback.
-struct Int8NNDeviceArgsView
+template <typename InDataType = signed char>
+struct Int8NNDeviceArgsViewT
 {
     const GemmTransKernelArg* groups;
     const ck_tile_hcu_grouped_gemm_scales_v2* scales;
-    CK_TILE_DEVICE Int8NNDecodeArgs operator[](unsigned group) const
+    CK_TILE_DEVICE Int8NNDecodeArgsT<InDataType> operator[](unsigned group) const
     {
         const auto& d     = groups[group].group_karg;
         const auto& scale = scales[group];
-        return {static_cast<const signed char*>(d.as_ptr[0]),
-                static_cast<const signed char*>(d.bs_ptr[0]),
+        return {static_cast<const InDataType*>(d.as_ptr[0]),
+                static_cast<const InDataType*>(d.bs_ptr[0]),
                 d.e_ptr,
                 scale.scale_a,
                 scale.scale_b,
@@ -104,10 +108,13 @@ struct Int8NNDeviceArgsView
     }
 };
 
+using Int8NNDeviceArgsView = Int8NNDeviceArgsViewT<signed char>;
+
 template <class Pipeline>
 struct Int8NNDeviceArgsKernel
 {
-    CK_TILE_DEVICE void operator()(Int8NNDeviceArgsView args) const { Pipeline{}(args); }
+    template <typename View>
+    CK_TILE_DEVICE void operator()(View args) const { Pipeline{}(args); }
 };
 
 } // namespace ck_tile

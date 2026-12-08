@@ -46,30 +46,37 @@ constexpr const Int8NNInstance* find_int8_nn_instance(std::uint32_t id)
 
 // Shape guards inspect only this host-visible common summary. Tensor pointers
 // are not dereferenced here. Alignment/strides are declared by the v2 contract.
-struct Int8NNDeviceLaunch
+template <typename InDataType = signed char>
+struct Int8NNDeviceLaunchT
 {
-    Int8NNDecodeArgs summary{};
+    Int8NNDecodeArgsT<InDataType> summary{};
     int groups = 0;
-    Int8NNDeviceArgsView view{};
+    Int8NNDeviceArgsViewT<InDataType> view{};
     bool empty() const { return groups == 0; }
     int size() const { return groups; }
-    const Int8NNDecodeArgs& operator[](int) const { return summary; }
-    const Int8NNDecodeArgs* begin() const { return &summary; }
-    const Int8NNDecodeArgs* end() const { return &summary + 1; }
+    const Int8NNDecodeArgsT<InDataType>& operator[](int) const { return summary; }
+    const Int8NNDecodeArgsT<InDataType>* begin() const { return &summary; }
+    const Int8NNDecodeArgsT<InDataType>* end() const { return &summary + 1; }
 };
+using Int8NNDeviceLaunch = Int8NNDeviceLaunchT<signed char>;
 
-struct Int8NNInspectLaunch : Int8NNDeviceLaunch
+template <typename InDataType = signed char>
+struct Int8NNInspectLaunchT : Int8NNDeviceLaunchT<InDataType>
 {
     mutable Int8NNInstanceId resolved = Int8NNInstanceId::fallback;
     Int8NNInstanceId requested        = Int8NNInstanceId::fallback;
 };
+using Int8NNInspectLaunch = Int8NNInspectLaunchT<signed char>;
 
 // Resolve the existing configuration guards without launching a kernel.
-template <class Pipeline>
-inline float launch_int8_nn_grid(const Int8NNInspectLaunch& args, const stream_config&)
+template <class Pipeline, typename InDataType>
+inline float launch_int8_nn_grid(const Int8NNInspectLaunchT<InDataType>& args, const stream_config&)
 {
     using Fallback = Int8NNMmacPipeline<
-        Int8NNProblem<Int8NNTileShape<64, 64, 64, 2, 2>, typename Pipeline::OutDataType, void>>;
+        Int8NNProblem<Int8NNTileShape<64, 64, 64, 2, 2>,
+                      typename Pipeline::OutDataType,
+                      void,
+                      typename Pipeline::InDataType>>;
     args.resolved =
         std::is_same_v<Pipeline, Fallback> ? Int8NNInstanceId::fallback : args.requested;
     return 0;
@@ -86,8 +93,8 @@ struct Int8NNMinBlocksPerCu<P, std::void_t<decltype(P::kMinBlocksPerCu)>>
     static constexpr int value = P::kMinBlocksPerCu;
 };
 
-template <class Pipeline>
-inline float launch_int8_nn_grid(const Int8NNDeviceLaunch& args, const stream_config& stream)
+template <class Pipeline, typename InDataType>
+inline float launch_int8_nn_grid(const Int8NNDeviceLaunchT<InDataType>& args, const stream_config& stream)
 {
     using Grid = Int8NNGemmKernel<Pipeline>;
     return launch_kernel(stream,
@@ -135,25 +142,27 @@ inline float launch_int8_nn_grid(const std::vector<Int8NNDecodeArgs>& args, cons
 using Int8NNFallbackTile =
     Int8NNTileShape<CK_INT8_NN_BM, CK_INT8_NN_BN, CK_INT8_NN_BK, CK_INT8_NN_WM, CK_INT8_NN_WN>;
 
-template <typename OutDataType = bf16_t, class Args>
+template <typename OutDataType = bf16_t, typename InDataType = signed char, class Args = Int8NNDeviceLaunchT<InDataType>>
 inline float launch_int8_nn_mmac(const Args& args, const stream_config& s)
 {
-    using Problem = Int8NNProblem<Int8NNFallbackTile, OutDataType, void>;
+    using Problem = Int8NNProblem<Int8NNFallbackTile, OutDataType, void, InDataType>;
     return launch_int8_nn_grid<Int8NNMmacPipeline<Problem>>(args, s);
 }
 
 template <typename OutDataType, int BM, int BN, int WN, int LSU,
-          int Band, bool SlcB = false, class Options = DefaultWavePrivateOptions>
+          int Band, bool SlcB = false, class Options = DefaultWavePrivateOptions,
+          typename InDataType = signed char>
 using Int8NNWaveInstance = Int8NNWavePrivateLsuPipeline<
     Int8NNProblem<Int8NNTileShape<BM, BN, Int8NNNativeMmac::K, 1, WN, LSU>,
                   OutDataType,
-                  Int8NNWaveOptions<Band, SlcB, Options>>>;
+                  Int8NNWaveOptions<Band, SlcB, Options>,
+                  InDataType>>;
 
-template <typename OutDataType = bf16_t, class Options = ScaledPairDecodeOptions>
+template <typename OutDataType = bf16_t, class Options = ScaledPairDecodeOptions, typename InDataType = signed char>
 using Int8NNScaledPairDecode =
-    Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, true, Options>;
+    Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, true, Options, InDataType>;
 
-template <typename OutDataType = bf16_t, class Options = ScaledPairDecodeOptions, class Args>
+template <typename OutDataType = bf16_t, class Options = ScaledPairDecodeOptions, typename InDataType = signed char, class Args = Int8NNDeviceLaunchT<InDataType>>
 inline float launch_int8_nn_scaled_pair_decode(
     const Args& args, const stream_config& s)
 {
@@ -164,15 +173,15 @@ inline float launch_int8_nn_scaled_pair_decode(
             d.sa != d.k || d.sb != d.n || d.sc != d.n ||
             reinterpret_cast<uintptr_t>(d.a) % Int8NNNativeMmac::DirectLoadBytes || reinterpret_cast<uintptr_t>(d.b) % Int8NNNativeMmac::DirectLoadBytes ||
             reinterpret_cast<uintptr_t>(d.c) % 8)
-            return launch_int8_nn_grid<Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, true, DefaultWavePrivateOptions>>(args, s);
-    return launch_int8_nn_grid<Int8NNScaledPairDecode<OutDataType, Options>>(args, s);
+            return launch_int8_nn_grid<Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, true, DefaultWavePrivateOptions, InDataType>>(args, s);
+    return launch_int8_nn_grid<Int8NNScaledPairDecode<OutDataType, Options, InDataType>>(args, s);
 }
 
-template <bool SlcB = false, bool VectorA = true, bool PairK = false, typename OutDataType = bf16_t>
+template <bool SlcB = false, bool VectorA = true, bool PairK = false, typename OutDataType = bf16_t, typename InDataType = signed char>
 using Int8NNVectorADecode =
-    Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, SlcB, VectorADecodeOptions<VectorA, PairK>>;
+    Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, SlcB, VectorADecodeOptions<VectorA, PairK>, InDataType>;
 
-template <typename OutDataType = bf16_t, bool SlcB = false, bool VectorA = true, bool PairK = false, class Args>
+template <typename OutDataType = bf16_t, bool SlcB = false, bool VectorA = true, bool PairK = false, typename InDataType = signed char, class Args = Int8NNDeviceLaunchT<InDataType>>
 inline float launch_int8_nn_vector_a_decode(
     const Args& args, const stream_config& s)
 {
@@ -183,17 +192,18 @@ inline float launch_int8_nn_vector_a_decode(
             d.sa != d.k || d.sb != d.n || d.sc != d.n ||
             reinterpret_cast<uintptr_t>(d.a) % Int8NNNativeMmac::DirectLoadBytes || reinterpret_cast<uintptr_t>(d.b) % Int8NNNativeMmac::DirectLoadBytes ||
             reinterpret_cast<uintptr_t>(d.c) % 4)
-            return launch_int8_nn_grid<Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, SlcB, DefaultWavePrivateOptions>>(args, s);
-    return launch_int8_nn_grid<Int8NNVectorADecode<SlcB, VectorA, PairK, OutDataType>>(args, s);
+            return launch_int8_nn_grid<Int8NNWaveInstance<OutDataType, 32, 64, 1, 4, 1, SlcB, DefaultWavePrivateOptions, InDataType>>(args, s);
+    return launch_int8_nn_grid<Int8NNVectorADecode<SlcB, VectorA, PairK, OutDataType, InDataType>>(args, s);
 }
 
 template <class Problem, class Args>
 inline float launch_int8_nn_matrix(const Args& args,
                                    const stream_config& s)
 {
-    using Tile = typename Problem::Tile;
-    using Config = typename Problem::Options;
+    using Tile        = typename Problem::Tile;
+    using Config      = typename Problem::Options;
     using OutDataType = typename Problem::OutDataType;
+    using InDataType  = typename Problem::ADataType;
     if (args.empty())
         return -1;
     constexpr int kAlignment = Config::Pad ? Tile::kK / 2 : Tile::kK;
@@ -206,13 +216,13 @@ inline float launch_int8_nn_matrix(const Args& args,
     if constexpr (Config::LongKPolicy >= 10)
     {
         if (args[0].m % Tile::kM || args[0].k < 8 * Tile::kK || args[0].k % (4 * Tile::kK))
-            return launch_int8_nn_mmac<OutDataType>(args, s);
+            return launch_int8_nn_mmac<OutDataType, InDataType>(args, s);
     }
     else if constexpr (Config::V7Schedule)
     {
         if (args[0].m % Tile::kM || args[0].k < 8 * Tile::kK)
         {
-            using ShortProblem = Int8NNProblem<Tile, OutDataType, typename Config::Short>;
+            using ShortProblem = Int8NNProblem<Tile, OutDataType, typename Config::Short, InDataType>;
             return launch_int8_nn_matrix<ShortProblem>(args, s);
         }
     }
@@ -223,20 +233,21 @@ template <class Problem, class Args>
 inline float launch_int8_nn_decode_matrix64(const Args& args,
                                             const stream_config& s)
 {
-    using Tile = typename Problem::Tile;
-    using Config = typename Problem::Options;
+    using Tile        = typename Problem::Tile;
+    using Config      = typename Problem::Options;
     using OutDataType = typename Problem::OutDataType;
+    using InDataType  = typename Problem::ADataType;
     if (args.empty())
         return -1;
     for (const auto& d : args)
         if (d.k < 8 * Tile::kK || d.k % Tile::kK || d.n % Tile::kN || d.sa != d.k || d.sb != d.n ||
             reinterpret_cast<uintptr_t>(d.a) % Int8NNNativeMmac::DirectLoadBytes || reinterpret_cast<uintptr_t>(d.b) % Int8NNNativeMmac::DirectLoadBytes)
-            return launch_int8_nn_mmac<OutDataType>(args, s);
+            return launch_int8_nn_mmac<OutDataType, InDataType>(args, s);
     if constexpr (Config::StoreColumns == 4)
         for (const auto& d : args)
             if (d.sc % 4 || reinterpret_cast<uintptr_t>(d.c) % 8)
             {
-                using Fallback = Int8NNProblem<Tile, OutDataType, Int8NNDecode64Options<Config::Band, 0>>;
+                using Fallback = Int8NNProblem<Tile, OutDataType, Int8NNDecode64Options<Config::Band, 0>, InDataType>;
                 return launch_int8_nn_decode_matrix64<Fallback>(args, s);
             }
     return launch_int8_nn_grid<Int8NNDecodeMatrix64Pipeline<Problem>>(args, s);
@@ -252,7 +263,7 @@ inline float launch_int8_nn_wave_private_lsu(const Args& args,
     for (const auto& d : args)
         if (d.k < 2 * Tile::kK || d.k % (Tile::kK / 2) || d.n % Int8NNNativeMmac::DirectLoadBytes || d.sa != d.k || d.sb != d.n ||
             reinterpret_cast<uintptr_t>(d.a) % 8 || reinterpret_cast<uintptr_t>(d.b) % Int8NNNativeMmac::DirectLoadBytes)
-            return launch_int8_nn_mmac<typename Pipeline::OutDataType>(args, s);
+            return launch_int8_nn_mmac<typename Pipeline::OutDataType, typename Pipeline::InDataType>(args, s);
     return launch_int8_nn_grid<Pipeline>(args, s);
 }
 
@@ -264,7 +275,7 @@ inline float launch_int8_nn_full_tile_vector_wave(const Args& args, const stream
         if (arg.m != Tile::kM || arg.n % Tile::kN ||
             arg.k % (2 * Tile::kK * Tile::kWK) ||
             reinterpret_cast<uintptr_t>(arg.a) % Int8NNNativeMmac::DirectLoadBytes)
-            return launch_int8_nn_mmac<typename Pipeline::OutDataType>(args, s);
+            return launch_int8_nn_mmac<typename Pipeline::OutDataType, typename Pipeline::InDataType>(args, s);
     return launch_int8_nn_wave_private_lsu<Pipeline>(args, s);
 }
 
@@ -276,8 +287,8 @@ inline const char* int8_nn_instance_name(Int8NNInstanceId id)
     return instance ? instance->trace_name : "invalid";
 }
 
-template <typename OutDataType = bf16_t, class Args>
-inline float launch_int8_nn_instance(Int8NNInstanceId id, const Args& args, const stream_config& s)
+template <typename OutDataType = bf16_t, typename InDataType = signed char, class Args = Int8NNDeviceLaunchT<InDataType>>
+inline float launch_w8a8_nn_instance(Int8NNInstanceId id, const Args& args, const stream_config& s)
 {
     switch (id)
     {
@@ -286,7 +297,13 @@ inline float launch_int8_nn_instance(Int8NNInstanceId id, const Args& args, cons
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_instances.inc"
 #undef CK_TILE_INT8_NN_INSTANCE
     }
-    return launch_int8_nn_mmac<OutDataType>(args, s);
+    return launch_int8_nn_mmac<OutDataType, InDataType>(args, s);
+}
+
+template <typename OutDataType = bf16_t, class Args>
+inline float launch_int8_nn_instance(Int8NNInstanceId id, const Args& args, const stream_config& s)
+{
+    return launch_w8a8_nn_instance<OutDataType, signed char>(id, args, s);
 }
 
 } // namespace ck_tile

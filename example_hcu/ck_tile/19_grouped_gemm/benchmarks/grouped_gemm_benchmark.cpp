@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Standalone grouped GEMM verification & average-latency benchmark.
-// Supports --dtype=bf16|fp16|int8 and --layout=NN|NT, offline candidate
+// Supports --dtype=bf16|fp16|int8|fp8|fp8_e4m3|fp8_e5m2 and --layout=NN|NT, offline candidate
 // enumeration (--tune-enumerate=1), forced instance execution (--instance-id),
 // and offline tuning-table playback (--tuning-table=...).
 
@@ -763,12 +763,56 @@ __global__ void gpu_check_w16a16_kernel(const uint16_t* c,
 #endif
 
 #if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
-template <typename Output>
-__global__ void gpu_ref_int8_kernel(const signed char* a,
-                                    const signed char* b,
+template <typename InType>
+struct W8a8BenchTraits;
+
+template <>
+struct W8a8BenchTraits<signed char>
+{
+    static constexpr int32_t v2_dtype      = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+    static constexpr const char* label     = "int8";
+    static constexpr uint32_t nn_bf16_base = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2;
+    static constexpr uint32_t nn_fp16_base = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2;
+};
+
+template <>
+struct W8a8BenchTraits<ck_tile::fp8_t>
+{
+    static constexpr int32_t v2_dtype      = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E4M3_V2;
+    static constexpr const char* label     = "fp8_e4m3";
+    static constexpr uint32_t nn_bf16_base = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP8_E4M3_NN_BF16_BASE_V2;
+    static constexpr uint32_t nn_fp16_base = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP8_E4M3_NN_FP16_BASE_V2;
+};
+
+template <>
+struct W8a8BenchTraits<ck_tile::bf8_t>
+{
+    static constexpr int32_t v2_dtype      = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E5M2_V2;
+    static constexpr const char* label     = "fp8_e5m2";
+    static constexpr uint32_t nn_bf16_base = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP8_E5M2_NN_BF16_BASE_V2;
+    static constexpr uint32_t nn_fp16_base = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP8_E5M2_NN_FP16_BASE_V2;
+};
+
+template <typename InType>
+inline InType w8a8_init_value(size_t idx, int seed)
+{
+    if constexpr(std::is_same_v<InType, signed char>)
+    {
+        return static_cast<signed char>((idx + seed * 3) % 7 - 3);
+    }
+    else
+    {
+        static constexpr float kVals[7] = {-1.5f, -1.0f, -0.5f, 0.25f, 0.5f, 1.0f, 1.5f};
+        return ck_tile::type_convert<InType>(kVals[(idx + static_cast<size_t>(seed) * 3) % 7]);
+    }
+}
+
+template <typename InType, typename Output>
+__global__ void gpu_ref_w8a8_kernel(const InType* a,
+                                    const InType* b,
                                     const float* sa,
                                     const float* sb,
-                                    uint16_t* dref,
+                                    float* dref,
                                     size_t a_stride,
                                     size_t b_stride,
                                     size_t sa_stride,
@@ -789,16 +833,20 @@ __global__ void gpu_ref_int8_kernel(const signed char* a,
     const size_t group = index / mn;
     const size_t row   = (index / n) % m;
     const size_t col   = index % n;
-    const signed char* ag = a + group * a_stride + row * k;
-    const signed char* bg = b + group * b_stride;
+    const InType* ag   = a + group * a_stride + row * k;
+    const InType* bg   = b + group * b_stride;
 
-    int64_t partial = 0;
+    using AccT = std::conditional_t<std::is_same_v<InType, signed char>, int64_t, float>;
+    AccT partial = 0;
     for(int kk = threadIdx.x; kk < k; kk += blockDim.x)
     {
-        partial += static_cast<int64_t>(ag[kk]) *
-                   static_cast<int64_t>(bg[b_col ? col * k + kk : static_cast<size_t>(kk) * n + col]);
+        const InType bv = bg[b_col ? col * k + kk : static_cast<size_t>(kk) * n + col];
+        if constexpr(std::is_same_v<InType, signed char>)
+            partial += static_cast<int64_t>(ag[kk]) * static_cast<int64_t>(bv);
+        else
+            partial += static_cast<float>(ag[kk]) * static_cast<float>(bv);
     }
-    __shared__ int64_t sdata[256];
+    __shared__ AccT sdata[256];
     sdata[threadIdx.x] = partial;
     __syncthreads();
     for(unsigned s = blockDim.x >> 1; s > 0; s >>= 1)
@@ -809,17 +857,32 @@ __global__ void gpu_ref_int8_kernel(const signed char* a,
     }
     if(threadIdx.x == 0)
     {
-        const float value = static_cast<float>(static_cast<int32_t>(sdata[0])) *
-                            (sa[group * sa_stride + row] * sb[group * sb_stride + col]);
-        if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
-            dref[t] = ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
+        const float dot = [&] {
+            if constexpr(std::is_same_v<InType, signed char>)
+                return static_cast<float>(static_cast<int32_t>(sdata[0]));
+            else
+                return sdata[0];
+        }();
+        const float value = dot * (sa[group * sa_stride + row] * sb[group * sb_stride + col]);
+        if constexpr(std::is_same_v<InType, signed char>)
+        {
+            uint16_t bits = 0;
+            if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
+                bits = ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
+            else
+                bits = reference_fp16_rne(value);
+            dref[t] = ck_tile::bit_cast<float>(static_cast<uint32_t>(bits));
+        }
         else
-            dref[t] = reference_fp16_rne(value);
+        {
+            dref[t] = value;
+        }
     }
 }
 
-__global__ void gpu_check_int8_kernel(const uint16_t* c,
-                                      const uint16_t* dref,
+template <typename InType, typename Output>
+__global__ void gpu_check_w8a8_kernel(const uint16_t* c,
+                                      const float* dref,
                                       unsigned int* d_fail,
                                       size_t elements,
                                       size_t checks,
@@ -833,12 +896,25 @@ __global__ void gpu_check_int8_kernel(const uint16_t* c,
         return;
     const size_t index =
         checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
-    const size_t mn    = static_cast<size_t>(m) * n;
-    const size_t group = index / mn;
-    const size_t row   = (index / n) % m;
-    const size_t col   = index % n;
-    if(c[group * c_stride + guard + row * n + col] != dref[t])
-        atomicAdd(d_fail, 1u);
+    const size_t mn       = static_cast<size_t>(m) * n;
+    const size_t group    = index / mn;
+    const size_t row      = (index / n) % m;
+    const size_t col      = index % n;
+    const uint16_t got_u  = c[group * c_stride + guard + row * n + col];
+    if constexpr(std::is_same_v<InType, signed char>)
+    {
+        const uint16_t ref_u = static_cast<uint16_t>(ck_tile::bit_cast<uint32_t>(dref[t]));
+        if(got_u != ref_u)
+            atomicAdd(d_fail, 1u);
+    }
+    else
+    {
+        const float sum = dref[t];
+        const float got = ck_tile::type_convert<float>(ck_tile::bit_cast<Output>(got_u));
+        const float tol = fmaxf(1e-2f, fabsf(sum) * 2e-2f);
+        if(fabsf(got - sum) > tol)
+            atomicAdd(d_fail, 1u);
+    }
 }
 #endif
 
@@ -1337,10 +1413,11 @@ int run_fp16_v1(const BenchOptions& opts) { return run_w16a16_v1_impl<ck_tile::f
 // Implementation 2: W8A8 INT8 NN via v2 public device-args C ABI
 // ============================================================================
 #if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
+template <typename InType>
 __global__ void build_int8_v2_device_args(ck_tile::GemmTransKernelArg* args,
                                           ck_tile_hcu_grouped_gemm_scales_v2* scales,
-                                          const signed char* a,
-                                          const signed char* b,
+                                          const InType* a,
+                                          const InType* b,
                                           uint16_t* c,
                                           const float* scale_a,
                                           const float* scale_b,
@@ -1377,18 +1454,19 @@ __global__ void build_int8_v2_device_args(ck_tile::GemmTransKernelArg* args,
     scales[group]           = {scale_a + group * sa_stride, scale_b + group * sb_stride};
 }
 
-template <class Output>
-int run_w8a8_int8_nn_impl(const BenchOptions& opts)
+template <typename InType, class Output>
+int run_w8a8_nn_impl(const BenchOptions& opts)
 {
+    using Traits = W8a8BenchTraits<InType>;
     if(opts.scale != "rowcol")
-        throw std::runtime_error("INT8 v2 currently requires --scale=rowcol");
+        throw std::runtime_error("W8A8 v2 currently requires --scale=rowcol");
 
     const int g = opts.groups, m = opts.m, n = opts.n, k = opts.k;
     ck_tile_hcu_grouped_gemm_problem_v2 problem{};
     problem.struct_size   = sizeof(problem);
     problem.abi_version   = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
-    problem.a_data_type   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
-    problem.b_data_type   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+    problem.a_data_type   = Traits::v2_dtype;
+    problem.b_data_type   = Traits::v2_dtype;
     problem.c_data_type   = std::is_same_v<Output, ck_tile::bf16_t>
                                 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
                                 : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2;
@@ -1436,7 +1514,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
 
     const std::string out_label = std::is_same_v<Output, ck_tile::bf16_t> ? "bf16" : "fp16";
     const std::string arch_name = ck_tile::get_device_name();
-    TuningQueryKey tkey{arch_name, "int8", "int8", out_label, "NN", "rowcol", g, m, n, k, 1};
+    TuningQueryKey tkey{arch_name, Traits::label, Traits::label, out_label, "NN", "rowcol", g, m, n, k, 1};
     ResolvedPlan plan =
         resolve_execution_plan(opts, tkey, selection.instance_id, selection.instance_name, probe_v2, list_v2);
     if(opts.tune_enumerate)
@@ -1451,7 +1529,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     if(plan.instance_name.empty())
         plan.instance_name = info.canonical_name;
 
-    std::cout << "CONFIG arch=" << arch_name << " dtype=int8 layout=NN groups=" << g << " m=" << m
+    std::cout << "CONFIG arch=" << arch_name << " dtype=" << Traits::label << " layout=NN groups=" << g << " m=" << m
               << " n=" << n << " k=" << k << " output_dtype=" << out_label
               << " scale=" << opts.scale << " include_args_build=" << opts.include_args_build
               << " stream=caller_nondefault\n"
@@ -1469,7 +1547,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     const size_t sb_stride = rounded(static_cast<size_t>(n), 16);
     const size_t elements  = static_cast<size_t>(g) * m * n;
 
-    std::vector<signed char> a(g * a_stride), b(g * b_stride);
+    std::vector<InType> a(g * a_stride), b(g * b_stride);
     std::vector<float> sa(g * sa_stride), sb(g * sb_stride);
     const uint16_t sentinel = 0x5a5a;
     std::vector<uint16_t> c(g * c_stride, sentinel);
@@ -1483,11 +1561,11 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     constexpr unsigned Threads = 256;
     const unsigned blocks      = (static_cast<unsigned>(g) - 1) / Threads + 1;
     auto build_args            = [&] {
-        build_int8_v2_device_args<<<blocks, Threads, 0, stream.value>>>(
+        build_int8_v2_device_args<InType><<<blocks, Threads, 0, stream.value>>>(
             static_cast<ck_tile::GemmTransKernelArg*>(dargs.GetDeviceBuffer()),
             static_cast<ck_tile_hcu_grouped_gemm_scales_v2*>(dscales.GetDeviceBuffer()),
-            static_cast<const signed char*>(da.GetDeviceBuffer()),
-            static_cast<const signed char*>(db.GetDeviceBuffer()),
+            static_cast<const InType*>(da.GetDeviceBuffer()),
+            static_cast<const InType*>(db.GetDeviceBuffer()),
             static_cast<uint16_t*>(dc.GetDeviceBuffer()) + guard,
             static_cast<const float*>(dsa.GetDeviceBuffer()),
             static_cast<const float*>(dsb.GetDeviceBuffer()),
@@ -1526,9 +1604,9 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
 
     auto fill = [&](int seed) {
         for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? static_cast<signed char>((i + seed * 3) % 7 - 3) : 0;
+            a[i] = opts.validate ? w8a8_init_value<InType>(i, seed) : InType(0);
         for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? static_cast<signed char>((i * 3 + seed) % 7 - 3) : 0;
+            b[i] = opts.validate ? w8a8_init_value<InType>(i * 3, seed) : InType(0);
         for(size_t i = 0; i < sa.size(); ++i)
             sa[i] = 0.5f + 0.125f * ((i + seed) % 7);
         for(size_t i = 0; i < sb.size(); ++i)
@@ -1579,8 +1657,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
         if(null_sc_rc != -1)
             throw std::runtime_error("null scales rejection failed");
         int registered_instances = 0;
-        for(uint32_t base : {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2,
-                             CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2})
+        for(uint32_t base : {Traits::nn_bf16_base, Traits::nn_fp16_base})
         {
             for(const auto& instance : ck_tile::int8_nn_instances)
             {
@@ -1602,16 +1679,16 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
         const size_t checks = opts.validation_elements == 0
                                   ? elements
                                   : std::min(elements, static_cast<size_t>(opts.validation_elements));
-        ck_tile::DeviceMem dref(opts.validate && checks > 0 ? checks * sizeof(uint16_t) : 16);
+        ck_tile::DeviceMem dref(opts.validate && checks > 0 ? checks * sizeof(float) : 16);
         ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
         if(opts.validate && checks > 0)
         {
-            gpu_ref_int8_kernel<Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
-                static_cast<const signed char*>(da.GetDeviceBuffer()),
-                static_cast<const signed char*>(db.GetDeviceBuffer()),
+            gpu_ref_w8a8_kernel<InType, Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
+                static_cast<const InType*>(da.GetDeviceBuffer()),
+                static_cast<const InType*>(db.GetDeviceBuffer()),
                 static_cast<const float*>(dsa.GetDeviceBuffer()),
                 static_cast<const float*>(dsb.GetDeviceBuffer()),
-                static_cast<uint16_t*>(dref.GetDeviceBuffer()),
+                static_cast<float*>(dref.GetDeviceBuffer()),
                 a_stride,
                 b_stride,
                 sa_stride,
@@ -1648,9 +1725,9 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
             if(checks > 0)
             {
                 const unsigned grid = static_cast<unsigned>((checks + 255) / 256);
-                gpu_check_int8_kernel<<<grid, 256, 0, stream.value>>>(
+                gpu_check_w8a8_kernel<InType, Output><<<grid, 256, 0, stream.value>>>(
                     static_cast<const uint16_t*>(dc.GetDeviceBuffer()),
-                    static_cast<const uint16_t*>(dref.GetDeviceBuffer()),
+                    static_cast<const float*>(dref.GetDeviceBuffer()),
                     static_cast<unsigned int*>(dfail.GetDeviceBuffer()),
                     elements,
                     checks,
@@ -1717,19 +1794,45 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
             const size_t group = index / (static_cast<size_t>(m) * n);
             const size_t row   = (index / n) % m;
             const size_t col   = index % n;
-            int64_t sum        = 0;
-            for(int kk = 0; kk < k; ++kk)
-                sum += static_cast<int>(a[group * a_stride + row * k + kk]) *
-                       static_cast<int>(b[group * b_stride + static_cast<size_t>(kk) * n + col]);
-            const float value = static_cast<float>(static_cast<int32_t>(sum)) *
-                                (sa[group * sa_stride + row] * sb[group * sb_stride + col]);
-            const uint16_t expected = [&] {
-                if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
-                    return ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
+            const float value = [&] {
+                const float scale = sa[group * sa_stride + row] * sb[group * sb_stride + col];
+                if constexpr(std::is_same_v<InType, signed char>)
+                {
+                    int64_t sum = 0;
+                    for(int kk = 0; kk < k; ++kk)
+                        sum += static_cast<int>(a[group * a_stride + row * k + kk]) *
+                               static_cast<int>(
+                                   b[group * b_stride + static_cast<size_t>(kk) * n + col]);
+                    return static_cast<float>(static_cast<int32_t>(sum)) * scale;
+                }
                 else
-                    return reference_fp16_rne(value);
+                {
+                    float sum = 0.0f;
+                    for(int kk = 0; kk < k; ++kk)
+                        sum += static_cast<float>(a[group * a_stride + row * k + kk]) *
+                               static_cast<float>(
+                                   b[group * b_stride + static_cast<size_t>(kk) * n + col]);
+                    return sum * scale;
+                }
             }();
-            failed += c[group * c_stride + guard + row * n + col] != expected;
+            const uint16_t got_u = c[group * c_stride + guard + row * n + col];
+            if constexpr(std::is_same_v<InType, signed char>)
+            {
+                const uint16_t expected = [&] {
+                    if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
+                        return ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
+                    else
+                        return reference_fp16_rne(value);
+                }();
+                failed += got_u != expected;
+            }
+            else
+            {
+                const float got =
+                    ck_tile::type_convert<float>(ck_tile::bit_cast<Output>(got_u));
+                const float tol = std::max(1e-2f, std::fabs(value) * 2e-2f);
+                failed += std::fabs(got - value) > tol;
+            }
             ++checked;
         }
         size_t guard_failed = 0;
@@ -1758,23 +1861,25 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     return 0;
 }
 
-int run_w8a8_int8_nn(const BenchOptions& opts)
+template <typename InType>
+int run_w8a8_nn(const BenchOptions& opts)
 {
     if(opts.output_dtype == "bf16")
-        return run_w8a8_int8_nn_impl<ck_tile::bf16_t>(opts);
+        return run_w8a8_nn_impl<InType, ck_tile::bf16_t>(opts);
     if(opts.output_dtype == "fp16")
-        return run_w8a8_int8_nn_impl<ck_tile::fp16_t>(opts);
-    throw std::runtime_error("INT8 --output-dtype must be bf16 or fp16");
+        return run_w8a8_nn_impl<InType, ck_tile::fp16_t>(opts);
+    throw std::runtime_error("W8A8 --output-dtype must be bf16 or fp16");
 }
 
 // ============================================================================
 // Implementation 3: W8A8 INT8 NT via ext_v2 public device-args C ABI
 // ============================================================================
 
+template <typename InType>
 __global__ void build_int8_ext_v2_device_args(ck_tile::GemmTransKernelArg* args,
                                               ck_tile_hcu_grouped_gemm_int8_scale_v2* scales,
-                                              const signed char* a,
-                                              const signed char* b,
+                                              const InType* a,
+                                              const InType* b,
                                               void* c,
                                               const float* sa,
                                               const float* sb,
@@ -1817,11 +1922,12 @@ __global__ void build_int8_ext_v2_device_args(ck_tile::GemmTransKernelArg* args,
     scales[group].b_stride  = 1;
 }
 
-template <typename Output>
-int run_w8a8_int8_nt_impl(const BenchOptions& opts)
+template <typename InType, typename Output>
+int run_w8a8_nt_impl(const BenchOptions& opts)
 {
+    using Traits = W8a8BenchTraits<InType>;
     if(opts.scale != "rowcol")
-        throw std::runtime_error("INT8 ext_v2 currently requires --scale=rowcol");
+        throw std::runtime_error("W8A8 ext_v2 currently requires --scale=rowcol");
 
     const int g = opts.groups, m = opts.m, n = opts.n, k = opts.k;
     const int32_t out_ext_dtype = std::is_same_v<Output, ck_tile::bf16_t>
@@ -1831,8 +1937,8 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     ck_tile_hcu_grouped_gemm_problem_v2 problem{};
     problem.struct_size   = sizeof(problem);
     problem.abi_version   = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
-    problem.a_data_type   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
-    problem.b_data_type   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+    problem.a_data_type   = Traits::v2_dtype;
+    problem.b_data_type   = Traits::v2_dtype;
     problem.c_data_type   = out_ext_dtype;
     problem.layout        = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1;
     problem.quant_mode    = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2;
@@ -1878,7 +1984,7 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
 
     const std::string out_label = std::is_same_v<Output, ck_tile::bf16_t> ? "bf16" : "fp16";
     const std::string arch_name = ck_tile::get_device_name();
-    TuningQueryKey tkey{arch_name, "int8", "int8", out_label, "NT", "rowcol", g, m, n, k, 1};
+    TuningQueryKey tkey{arch_name, Traits::label, Traits::label, out_label, "NT", "rowcol", g, m, n, k, 1};
     ResolvedPlan plan =
         resolve_execution_plan(opts, tkey, selection.instance_id, selection.instance_name, probe_ext, list_ext);
     if(opts.tune_enumerate)
@@ -1905,7 +2011,7 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
             workspace_bytes = std::max(workspace_bytes, cp.workspace_bytes);
     }
 
-    std::cout << "CONFIG arch=" << arch_name << " dtype=int8 layout=NT groups=" << g << " m=" << m
+    std::cout << "CONFIG arch=" << arch_name << " dtype=" << Traits::label << " layout=NT groups=" << g << " m=" << m
               << " n=" << n << " k=" << k << " output_dtype=" << out_label << " scale=" << opts.scale
               << " include_args_build=" << opts.include_args_build << " stream=caller_nondefault\n"
               << "SELECT instance_id=" << plan.instance_id
@@ -1922,8 +2028,8 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     const size_t sa_stride = static_cast<size_t>(m);
     const size_t sb_stride = static_cast<size_t>(n);
 
-    std::vector<signed char> a(static_cast<size_t>(g) * a_stride);
-    std::vector<signed char> b(static_cast<size_t>(g) * b_stride);
+    std::vector<InType> a(static_cast<size_t>(g) * a_stride);
+    std::vector<InType> b(static_cast<size_t>(g) * b_stride);
     std::vector<uint16_t> c(static_cast<size_t>(g) * c_stride);
     std::vector<float> sa(static_cast<size_t>(g) * sa_stride);
     std::vector<float> sb(static_cast<size_t>(g) * sb_stride);
@@ -1943,11 +2049,11 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     auto build_args = [&] {
         constexpr int Threads = 64;
         const int blocks      = (g + Threads - 1) / Threads;
-        build_int8_ext_v2_device_args<<<blocks, Threads, 0, stream.value>>>(
+        build_int8_ext_v2_device_args<InType><<<blocks, Threads, 0, stream.value>>>(
             static_cast<ck_tile::GemmTransKernelArg*>(dargs.GetDeviceBuffer()),
             static_cast<ck_tile_hcu_grouped_gemm_int8_scale_v2*>(dscales.GetDeviceBuffer()),
-            static_cast<const signed char*>(da.GetDeviceBuffer()),
-            static_cast<const signed char*>(db.GetDeviceBuffer()),
+            static_cast<const InType*>(da.GetDeviceBuffer()),
+            static_cast<const InType*>(db.GetDeviceBuffer()),
             dc.GetDeviceBuffer(),
             static_cast<const float*>(dsa.GetDeviceBuffer()),
             static_cast<const float*>(dsb.GetDeviceBuffer()),
@@ -1990,9 +2096,9 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
 
     auto fill = [&](int seed) {
         for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? static_cast<signed char>((i + seed * 3) % 7 - 3) : 0;
+            a[i] = opts.validate ? w8a8_init_value<InType>(i, seed) : InType(0);
         for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? static_cast<signed char>((i * 3 + seed) % 7 - 3) : 0;
+            b[i] = opts.validate ? w8a8_init_value<InType>(i * 3, seed) : InType(0);
         for(size_t i = 0; i < sa.size(); ++i)
             sa[i] = 0.5f + 0.125f * ((i + seed) % 7);
         for(size_t i = 0; i < sb.size(); ++i)
@@ -2027,16 +2133,16 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
         const size_t checks = opts.validation_elements == 0
                                   ? elements
                                   : std::min(elements, static_cast<size_t>(opts.validation_elements));
-        ck_tile::DeviceMem dref(opts.validate && checks > 0 ? checks * sizeof(uint16_t) : 16);
+        ck_tile::DeviceMem dref(opts.validate && checks > 0 ? checks * sizeof(float) : 16);
         ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
         if(opts.validate && checks > 0)
         {
-            gpu_ref_int8_kernel<Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
-                static_cast<const signed char*>(da.GetDeviceBuffer()),
-                static_cast<const signed char*>(db.GetDeviceBuffer()),
+            gpu_ref_w8a8_kernel<InType, Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
+                static_cast<const InType*>(da.GetDeviceBuffer()),
+                static_cast<const InType*>(db.GetDeviceBuffer()),
                 static_cast<const float*>(dsa.GetDeviceBuffer()),
                 static_cast<const float*>(dsb.GetDeviceBuffer()),
-                static_cast<uint16_t*>(dref.GetDeviceBuffer()),
+                static_cast<float*>(dref.GetDeviceBuffer()),
                 a_stride,
                 b_stride,
                 sa_stride,
@@ -2073,9 +2179,9 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
             if(checks > 0)
             {
                 const unsigned grid = static_cast<unsigned>((checks + 255) / 256);
-                gpu_check_int8_kernel<<<grid, 256, 0, stream.value>>>(
+                gpu_check_w8a8_kernel<InType, Output><<<grid, 256, 0, stream.value>>>(
                     static_cast<const uint16_t*>(dc.GetDeviceBuffer()),
-                    static_cast<const uint16_t*>(dref.GetDeviceBuffer()),
+                    static_cast<const float*>(dref.GetDeviceBuffer()),
                     static_cast<unsigned int*>(dfail.GetDeviceBuffer()),
                     elements,
                     checks,
@@ -2145,19 +2251,45 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
             const size_t group = index / (static_cast<size_t>(m) * n);
             const size_t row   = (index / n) % m;
             const size_t col   = index % n;
-            int64_t sum        = 0;
-            for(int kk = 0; kk < k; ++kk)
-                sum += static_cast<int>(a[group * a_stride + row * k + kk]) *
-                       static_cast<int>(b[group * b_stride + col * k + kk]);
-            const float value = static_cast<float>(static_cast<int32_t>(sum)) *
-                                (sa[group * sa_stride + row] * sb[group * sb_stride + col]);
-            const uint16_t expected = [&] {
-                if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
-                    return ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
+            const float value = [&] {
+                const float scale = sa[group * sa_stride + row] * sb[group * sb_stride + col];
+                if constexpr(std::is_same_v<InType, signed char>)
+                {
+                    int64_t sum = 0;
+                    for(int kk = 0; kk < k; ++kk)
+                        sum += static_cast<int>(a[group * a_stride + row * k + kk]) *
+                               static_cast<int>(
+                                   b[group * b_stride + col * k + kk]);
+                    return static_cast<float>(static_cast<int32_t>(sum)) * scale;
+                }
                 else
-                    return reference_fp16_rne(value);
+                {
+                    float sum = 0.0f;
+                    for(int kk = 0; kk < k; ++kk)
+                        sum += static_cast<float>(a[group * a_stride + row * k + kk]) *
+                               static_cast<float>(
+                                   b[group * b_stride + col * k + kk]);
+                    return sum * scale;
+                }
             }();
-            failed += c[group * c_stride + guard + row * n + col] != expected;
+            const uint16_t got_u = c[group * c_stride + guard + row * n + col];
+            if constexpr(std::is_same_v<InType, signed char>)
+            {
+                const uint16_t expected = [&] {
+                    if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
+                        return ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
+                    else
+                        return reference_fp16_rne(value);
+                }();
+                failed += got_u != expected;
+            }
+            else
+            {
+                const float got =
+                    ck_tile::type_convert<float>(ck_tile::bit_cast<Output>(got_u));
+                const float tol = std::max(1e-2f, std::fabs(value) * 2e-2f);
+                failed += std::fabs(got - value) > tol;
+            }
             ++checked;
         }
         size_t guard_failed = 0;
@@ -2186,13 +2318,14 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     return 0;
 }
 
-int run_w8a8_int8_nt(const BenchOptions& opts)
+template <typename InType>
+int run_w8a8_nt(const BenchOptions& opts)
 {
     if(opts.output_dtype == "bf16")
-        return run_w8a8_int8_nt_impl<ck_tile::bf16_t>(opts);
+        return run_w8a8_nt_impl<InType, ck_tile::bf16_t>(opts);
     if(opts.output_dtype == "fp16")
-        return run_w8a8_int8_nt_impl<ck_tile::fp16_t>(opts);
-    throw std::runtime_error("INT8 --output-dtype must be bf16 or fp16");
+        return run_w8a8_nt_impl<InType, ck_tile::fp16_t>(opts);
+    throw std::runtime_error("W8A8 --output-dtype must be bf16 or fp16");
 }
 #endif
 
@@ -2209,8 +2342,14 @@ const std::map<ImplKey, ImplHandler>& get_dispatch_table()
         {{"bf16", "NT"}, run_bf16_v1},
 #endif
 #if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
-        {{"int8", "NN"}, run_w8a8_int8_nn},
-        {{"int8", "NT"}, run_w8a8_int8_nt},
+        {{"int8", "NN"}, run_w8a8_nn<signed char>},
+        {{"int8", "NT"}, run_w8a8_nt<signed char>},
+        {{"fp8", "NN"}, run_w8a8_nn<ck_tile::fp8_t>},
+        {{"fp8", "NT"}, run_w8a8_nt<ck_tile::fp8_t>},
+        {{"fp8_e4m3", "NN"}, run_w8a8_nn<ck_tile::fp8_t>},
+        {{"fp8_e4m3", "NT"}, run_w8a8_nt<ck_tile::fp8_t>},
+        {{"fp8_e5m2", "NN"}, run_w8a8_nn<ck_tile::bf8_t>},
+        {{"fp8_e5m2", "NT"}, run_w8a8_nt<ck_tile::bf8_t>},
 #endif
     };
     return table;
@@ -2262,7 +2401,7 @@ int main(int argc, char* argv[])
         {
             throw std::runtime_error("unsupported (dtype=" + opts.dtype +
                                      ", layout=" + opts.layout +
-                                     "); supported: fp16/NN, fp16/NT, bf16/NN, bf16/NT, int8/NN, int8/NT");
+                                     "); supported: fp16/NN, fp16/NT, bf16/NN, bf16/NT, int8/NN, int8/NT, fp8/NN, fp8/NT, fp8_e4m3/NN, fp8_e4m3/NT, fp8_e5m2/NN, fp8_e5m2/NT");
         }
         return it->second(opts);
     }

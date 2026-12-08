@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Hygon Info Technologies Ltd.
 // SPDX-License-Identifier: MIT
-// Unified v2 C ABI for INT8 NN and INT8 NT row/column scale grouped GEMM.
+// Unified v2 C ABI for W8A8 INT8 and FP8 (E4M3/E5M2) NN/NT row/column scale grouped GEMM.
 
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_selector.hpp"
@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,10 +26,32 @@ extern "C" int ck_tile_hcu_grouped_gemm_int8_nn_run_device_args(
     int, int, const void*, const ck_tile_hcu_grouped_gemm_scales_v2*, int, int, int, int, void*);
 #endif
 
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_FP8_NN)
+extern "C" int ck_tile_hcu_grouped_gemm_fp8_e4m3_nn_resolve_variant(int, int, int, int);
+extern "C" int ck_tile_hcu_grouped_gemm_fp8_e4m3_nn_probe_variant(int, int, int, int, int);
+extern "C" int ck_tile_hcu_grouped_gemm_fp8_e4m3_nn_run_device_args(
+    int, int, const void*, const ck_tile_hcu_grouped_gemm_scales_v2*, int, int, int, int, void*);
+extern "C" int ck_tile_hcu_grouped_gemm_fp8_e5m2_nn_resolve_variant(int, int, int, int);
+extern "C" int ck_tile_hcu_grouped_gemm_fp8_e5m2_nn_probe_variant(int, int, int, int, int);
+extern "C" int ck_tile_hcu_grouped_gemm_fp8_e5m2_nn_run_device_args(
+    int, int, const void*, const ck_tile_hcu_grouped_gemm_scales_v2*, int, int, int, int, void*);
+#endif
+
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
 extern "C" int ck_tile_w8a8_int8_nt_probe_private(
     unsigned, int, int, int, int, int, int, int, int, int);
 extern "C" int ck_tile_w8a8_int8_nt_launch_private(
+    unsigned, unsigned, const void*, const void*, int, int, int, hipStream_t);
+#endif
+
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_FP8_NT)
+extern "C" int ck_tile_w8a8_fp8_e4m3_nt_probe_private(
+    unsigned, int, int, int, int, int, int, int, int, int);
+extern "C" int ck_tile_w8a8_fp8_e4m3_nt_launch_private(
+    unsigned, unsigned, const void*, const void*, int, int, int, hipStream_t);
+extern "C" int ck_tile_w8a8_fp8_e5m2_nt_probe_private(
+    unsigned, int, int, int, int, int, int, int, int, int);
+extern "C" int ck_tile_w8a8_fp8_e5m2_nt_launch_private(
     unsigned, unsigned, const void*, const void*, int, int, int, hipStream_t);
 #endif
 
@@ -38,6 +61,7 @@ using Problem   = ck_tile_hcu_grouped_gemm_problem_v2;
 using Launch    = ck_tile_hcu_grouped_gemm_launch_v2;
 using Candidate = ck_tile_hcu_grouped_gemm_candidate_info_v2;
 using Selection = ck_tile_hcu_grouped_gemm_selection_v2;
+using W8a8Dtype = ck_tile::W8a8NtDataType;
 
 constexpr int UnsupportedArch = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_ARCH_V1;
 constexpr int Success         = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
@@ -51,6 +75,88 @@ bool dispatch_trace_enabled()
 {
     const char* value = std::getenv("CK_TILE_HCU_GROUPED_GEMM_DISPATCH_TRACE");
     return value != nullptr && value[0] != '0';
+}
+
+bool is_fp8_dtype_v2(int32_t dt)
+{
+    return dt == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E4M3_V2 ||
+           dt == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E5M2_V2;
+}
+
+bool is_w8a8_dtype_v2(int32_t dt)
+{
+    return dt == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 || is_fp8_dtype_v2(dt);
+}
+
+W8a8Dtype to_w8a8_dtype(int32_t dt)
+{
+    if(dt == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E4M3_V2)
+        return W8a8Dtype::fp8_e4m3;
+    if(dt == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E5M2_V2)
+        return W8a8Dtype::fp8_e5m2;
+    return W8a8Dtype::int8;
+}
+
+const char* dtype_label(W8a8Dtype dt)
+{
+    switch(dt)
+    {
+    case W8a8Dtype::fp8_e4m3: return "fp8_e4m3";
+    case W8a8Dtype::fp8_e5m2: return "fp8_e5m2";
+    case W8a8Dtype::int8:
+    default: return "int8";
+    }
+}
+
+const char* arch_label(W8a8Dtype dt)
+{
+    return dt == W8a8Dtype::int8 ? "gfx936" : "gfx938";
+}
+
+uint32_t arch_mask_for_dtype(W8a8Dtype dt)
+{
+    return dt == W8a8Dtype::int8
+               ? CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1
+               : (CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX938_V1 |
+                  CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX946_V1);
+}
+
+uint32_t dtype_mask_for_dtype(W8a8Dtype dt)
+{
+    switch(dt)
+    {
+    case W8a8Dtype::fp8_e4m3: return CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP8_E4M3_V2;
+    case W8a8Dtype::fp8_e5m2: return CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP8_E5M2_V2;
+    case W8a8Dtype::int8:
+    default: return CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
+    }
+}
+
+int check_target_for_dtype(W8a8Dtype dt, ck_tile::hcu_target_enum* out_target = nullptr)
+{
+    const auto target = ck_tile::get_hcu_target_enum();
+    if(out_target != nullptr)
+        *out_target = target;
+    if(dt == W8a8Dtype::int8)
+        return target == ck_tile::hcu_target_enum::gfx936 ? Success : UnsupportedArch;
+    return (target == ck_tile::hcu_target_enum::gfx938 ||
+            target == ck_tile::hcu_target_enum::gfx946)
+               ? Success
+               : UnsupportedArch;
+}
+
+ck_tile::GroupedGemmArch to_grouped_gemm_arch(ck_tile::hcu_target_enum target)
+{
+    switch(target)
+    {
+    case ck_tile::hcu_target_enum::gfx938: return ck_tile::GroupedGemmArch::gfx938;
+    case ck_tile::hcu_target_enum::gfx946: return ck_tile::GroupedGemmArch::gfx946;
+    case ck_tile::hcu_target_enum::gfx936:
+    case ck_tile::hcu_target_enum::gfx928:
+    case ck_tile::hcu_target_enum::gfx92a:
+    case ck_tile::hcu_target_enum::unk:
+    default: return ck_tile::GroupedGemmArch::gfx936;
+    }
 }
 
 template <typename T>
@@ -98,19 +204,169 @@ int validate_selection(Selection* out)
 }
 
 // ============================================================================
-// INT8 NN helpers
+// W8A8 NN helpers (INT8 / FP8)
 // ============================================================================
 
-void format_nn_name(char* dst, unsigned capacity, uint32_t id)
+struct NnIdMeta
 {
-    const bool fp16     = id >= CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2;
-    const unsigned base = fp16 ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2
-                               : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2;
+    W8a8Dtype dtype;
+    int32_t a_data_type;
+    int32_t c_data_type;
+    uint32_t base;
+};
+
+constexpr std::array<NnIdMeta, 6> NnIdTable = {{
+    {W8a8Dtype::int8,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2,
+     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2},
+    {W8a8Dtype::int8,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2,
+     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2},
+    {W8a8Dtype::fp8_e4m3,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E4M3_V2,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2,
+     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP8_E4M3_NN_BF16_BASE_V2},
+    {W8a8Dtype::fp8_e4m3,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E4M3_V2,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2,
+     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP8_E4M3_NN_FP16_BASE_V2},
+    {W8a8Dtype::fp8_e5m2,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E5M2_V2,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2,
+     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP8_E5M2_NN_BF16_BASE_V2},
+    {W8a8Dtype::fp8_e5m2,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E5M2_V2,
+     CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2,
+     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP8_E5M2_NN_FP16_BASE_V2},
+}};
+
+const NnIdMeta* find_nn_meta_by_id(uint32_t id)
+{
+    for(const auto& entry : NnIdTable)
+    {
+        if(id >= entry.base && (id - entry.base) < 1000u)
+            return &entry;
+    }
+    return nullptr;
+}
+
+const NnIdMeta* find_nn_meta_by_dtypes(int32_t a_dtype, int32_t c_dtype)
+{
+    for(const auto& entry : NnIdTable)
+    {
+        if(entry.a_data_type == a_dtype && entry.c_data_type == c_dtype)
+            return &entry;
+    }
+    return nullptr;
+}
+
+bool has_nn_provider(W8a8Dtype dt)
+{
+    if(dt == W8a8Dtype::int8)
+    {
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
+        return true;
+#else
+        return false;
+#endif
+    }
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_FP8_NN)
+    return true;
+#else
+    return false;
+#endif
+}
+
+int call_nn_resolve(W8a8Dtype dt, int g, int m, int n, int k)
+{
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
+    if(dt == W8a8Dtype::int8)
+        return ck_tile_hcu_grouped_gemm_int8_nn_resolve_variant(g, m, n, k);
+#endif
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_FP8_NN)
+    if(dt == W8a8Dtype::fp8_e4m3)
+        return ck_tile_hcu_grouped_gemm_fp8_e4m3_nn_resolve_variant(g, m, n, k);
+    if(dt == W8a8Dtype::fp8_e5m2)
+        return ck_tile_hcu_grouped_gemm_fp8_e5m2_nn_resolve_variant(g, m, n, k);
+#endif
+    (void)dt;
+    (void)g;
+    (void)m;
+    (void)n;
+    (void)k;
+    return -1;
+}
+
+int call_nn_probe(W8a8Dtype dt, int variant, int g, int m, int n, int k)
+{
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
+    if(dt == W8a8Dtype::int8)
+        return ck_tile_hcu_grouped_gemm_int8_nn_probe_variant(variant, g, m, n, k);
+#endif
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_FP8_NN)
+    if(dt == W8a8Dtype::fp8_e4m3)
+        return ck_tile_hcu_grouped_gemm_fp8_e4m3_nn_probe_variant(variant, g, m, n, k);
+    if(dt == W8a8Dtype::fp8_e5m2)
+        return ck_tile_hcu_grouped_gemm_fp8_e5m2_nn_probe_variant(variant, g, m, n, k);
+#endif
+    (void)dt;
+    (void)variant;
+    (void)g;
+    (void)m;
+    (void)n;
+    (void)k;
+    return 0;
+}
+
+int call_nn_run(W8a8Dtype dt,
+                int legacy_out_dtype,
+                int variant,
+                const void* device_args,
+                const ck_tile_hcu_grouped_gemm_scales_v2* device_scales,
+                int groups,
+                int m,
+                int n,
+                int k,
+                void* stream)
+{
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
+    if(dt == W8a8Dtype::int8)
+        return ck_tile_hcu_grouped_gemm_int8_nn_run_device_args(
+            legacy_out_dtype, variant, device_args, device_scales, groups, m, n, k, stream);
+#endif
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_FP8_NN)
+    if(dt == W8a8Dtype::fp8_e4m3)
+        return ck_tile_hcu_grouped_gemm_fp8_e4m3_nn_run_device_args(
+            legacy_out_dtype, variant, device_args, device_scales, groups, m, n, k, stream);
+    if(dt == W8a8Dtype::fp8_e5m2)
+        return ck_tile_hcu_grouped_gemm_fp8_e5m2_nn_run_device_args(
+            legacy_out_dtype, variant, device_args, device_scales, groups, m, n, k, stream);
+#endif
+    (void)dt;
+    (void)legacy_out_dtype;
+    (void)variant;
+    (void)device_args;
+    (void)device_scales;
+    (void)groups;
+    (void)m;
+    (void)n;
+    (void)k;
+    (void)stream;
+    return UnsupportedArch;
+}
+
+void format_nn_name(char* dst, unsigned capacity, uint32_t id, const NnIdMeta& meta)
+{
+    const bool fp16 = meta.c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2;
     std::snprintf(dst,
                   capacity,
-                  "ck.gg.gfx936.int8.NN.rowcol.%s.variant_%u",
+                  "ck.gg.%s.%s.NN.rowcol.%s.variant_%u",
+                  arch_label(meta.dtype),
+                  dtype_label(meta.dtype),
                   fp16 ? "fp16" : "bf16",
-                  id - base);
+                  id - meta.base);
 }
 
 int validate_nn_problem(const Problem* p)
@@ -135,9 +391,7 @@ int validate_nn_problem(const Problem* p)
        p->m.extent * p->n.extent > std::numeric_limits<int>::max())
         return Unsupported;
 
-    if(ck_tile::get_hcu_target_enum() != ck_tile::hcu_target_enum::gfx936)
-        return UnsupportedArch;
-    return Success;
+    return check_target_for_dtype(to_w8a8_dtype(p->a_data_type));
 }
 
 int select_nn_core(const Problem* p, uint32_t& out_id, int& out_variant)
@@ -146,49 +400,46 @@ int select_nn_core(const Problem* p, uint32_t& out_id, int& out_variant)
     if(status != Success)
         return status;
 
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
-    out_variant = ck_tile_hcu_grouped_gemm_int8_nn_resolve_variant(
-        p->group_count,
-        static_cast<int>(p->m.extent),
-        static_cast<int>(p->n.extent),
-        static_cast<int>(p->k.extent));
-    if(!ck_tile::find_int8_nn_instance(static_cast<uint32_t>(out_variant)))
+    const auto dt = to_w8a8_dtype(p->a_data_type);
+    if(!has_nn_provider(dt))
+        return UnsupportedArch;
+
+    out_variant = call_nn_resolve(dt,
+                                  p->group_count,
+                                  static_cast<int>(p->m.extent),
+                                  static_cast<int>(p->n.extent),
+                                  static_cast<int>(p->k.extent));
+    if(out_variant < 0 || !ck_tile::find_int8_nn_instance(static_cast<uint32_t>(out_variant)))
         return Unsupported;
-    const uint32_t base =
-        p->c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
-            ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2
-            : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2;
-    out_id = base + static_cast<uint32_t>(out_variant);
+    const auto* meta = find_nn_meta_by_dtypes(p->a_data_type, p->c_data_type);
+    if(meta == nullptr)
+        return Unsupported;
+    out_id = meta->base + static_cast<uint32_t>(out_variant);
     return Success;
-#else
-    (void)out_id;
-    (void)out_variant;
-    return UnsupportedArch;
-#endif
 }
 
 // ============================================================================
-// INT8 NT helpers
+// W8A8 NT helpers (INT8 / FP8)
 // ============================================================================
 
 struct NtInstance
 {
-    uint32_t id;
-    int32_t c_data_type;
-    unsigned key;
-    const char* name;
+    uint32_t id         = 0;
+    W8a8Dtype dtype     = W8a8Dtype::int8;
+    int32_t c_data_type = 0;
+    unsigned key        = 0;
+    const char* name    = nullptr;
 };
-
-constexpr auto NtBase = ck_tile::Int8NtInstanceBase;
 
 NtInstance find_nt_instance(uint32_t id)
 {
-    const auto key = ck_tile::int8_nt_instance_key(id);
+    const auto key   = ck_tile::w8a8_nt_instance_key(id);
     const char* name = ck_tile::int8_nt_instance_name(key);
     if(name == nullptr)
         return {};
     const bool is_fp16 = (id & ck_tile::Int8NtFp16Bit) != 0;
     return {id,
+            ck_tile::w8a8_nt_instance_dtype(id),
             is_fp16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2
                     : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2,
             static_cast<unsigned>(key),
@@ -200,9 +451,102 @@ void format_nt_name(char* out, const NtInstance& instance)
     const bool bf16 = instance.c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2;
     std::snprintf(out,
                   CK_TILE_HCU_GROUPED_GEMM_INSTANCE_NAME_CAPACITY,
-                  "gfx936_w8a8_int8_nt_%s_%s",
+                  "%s_w8a8_%s_nt_%s_%s",
+                  arch_label(instance.dtype),
+                  dtype_label(instance.dtype),
                   bf16 ? "bf16" : "fp16",
                   instance.name);
+}
+
+bool has_nt_provider(W8a8Dtype dt)
+{
+    if(dt == W8a8Dtype::int8)
+    {
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
+        return true;
+#else
+        return false;
+#endif
+    }
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_FP8_NT)
+    return true;
+#else
+    return false;
+#endif
+}
+
+int call_nt_probe(W8a8Dtype dt,
+                  unsigned key,
+                  int g,
+                  int m,
+                  int n,
+                  int k,
+                  int max_stride_a,
+                  int max_stride_b,
+                  int max_stride_c,
+                  int uniform,
+                  int dense)
+{
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
+    if(dt == W8a8Dtype::int8)
+        return ck_tile_w8a8_int8_nt_probe_private(
+            key, g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform, dense);
+#endif
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_FP8_NT)
+    if(dt == W8a8Dtype::fp8_e4m3)
+        return ck_tile_w8a8_fp8_e4m3_nt_probe_private(
+            key, g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform, dense);
+    if(dt == W8a8Dtype::fp8_e5m2)
+        return ck_tile_w8a8_fp8_e5m2_nt_probe_private(
+            key, g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform, dense);
+#endif
+    (void)dt;
+    (void)key;
+    (void)g;
+    (void)m;
+    (void)n;
+    (void)k;
+    (void)max_stride_a;
+    (void)max_stride_b;
+    (void)max_stride_c;
+    (void)uniform;
+    (void)dense;
+    return 0;
+}
+
+int call_nt_launch(W8a8Dtype dt,
+                   unsigned output_type,
+                   unsigned key,
+                   const void* device_args,
+                   const void* device_scales,
+                   int groups,
+                   int max_m,
+                   int n,
+                   hipStream_t stream)
+{
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
+    if(dt == W8a8Dtype::int8)
+        return ck_tile_w8a8_int8_nt_launch_private(
+            output_type, key, device_args, device_scales, groups, max_m, n, stream);
+#endif
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_FP8_NT)
+    if(dt == W8a8Dtype::fp8_e4m3)
+        return ck_tile_w8a8_fp8_e4m3_nt_launch_private(
+            output_type, key, device_args, device_scales, groups, max_m, n, stream);
+    if(dt == W8a8Dtype::fp8_e5m2)
+        return ck_tile_w8a8_fp8_e5m2_nt_launch_private(
+            output_type, key, device_args, device_scales, groups, max_m, n, stream);
+#endif
+    (void)dt;
+    (void)output_type;
+    (void)key;
+    (void)device_args;
+    (void)device_scales;
+    (void)groups;
+    (void)max_m;
+    (void)n;
+    (void)stream;
+    return UnsupportedArch;
 }
 
 struct NtProblemShape
@@ -212,6 +556,7 @@ struct NtProblemShape
     bool common;
     bool uniform;
     bool dense;
+    ck_tile::hcu_target_enum target;
 };
 
 int validate_nt_problem(const Problem* p, NtProblemShape& shape)
@@ -249,9 +594,12 @@ int validate_nt_problem(const Problem* p, NtProblemShape& shape)
        int64_t(p->max_m) * p->max_stride_c > MaxSpan || int64_t(n) * p->max_stride_b > MaxSpan)
         return Unsupported;
 
-    if(ck_tile::get_hcu_target_enum() != ck_tile::hcu_target_enum::gfx936)
-        return UnsupportedArch;
-    shape = {n, k, common, uniform, dense};
+    ck_tile::hcu_target_enum target{};
+    const int arch_status = check_target_for_dtype(to_w8a8_dtype(p->a_data_type), &target);
+    if(arch_status != Success)
+        return arch_status;
+
+    shape = {n, k, common, uniform, dense, target};
     return Success;
 }
 
@@ -262,26 +610,26 @@ int select_nt_core(const Problem* p, NtInstance& instance)
     if(status != Success)
         return status;
 
-#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
-    (void)instance;
-    return UnsupportedArch;
-#else
-    const auto [n, k, common, uniform, dense] = shape;
+    const auto dt = to_w8a8_dtype(p->a_data_type);
+    if(!has_nt_provider(dt))
+        return UnsupportedArch;
+
+    const auto [n, k, common, uniform, dense, target] = shape;
     constexpr auto MaxSpan = std::numeric_limits<std::int32_t>::max();
     ck_tile::GroupedGemmProblem summary{};
-    summary.arch                     = ck_tile::GroupedGemmArch::gfx936;
-    summary.layout                   = ck_tile::GroupedGemmLayout::nt;
-    summary.group_count              = p->group_count;
-    summary.m                        = common
-                                           ? ck_tile::GroupedGemmDimensionSummary::Common(p->m.extent)
-                                           : ck_tile::GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(p->m.extent);
-    summary.n                        = ck_tile::GroupedGemmDimensionSummary::Common(n);
-    summary.k                        = ck_tile::GroupedGemmDimensionSummary::Common(k);
+    summary.arch        = to_grouped_gemm_arch(target);
+    summary.layout      = ck_tile::GroupedGemmLayout::nt;
+    summary.group_count = p->group_count;
+    summary.m           = common
+                              ? ck_tile::GroupedGemmDimensionSummary::Common(p->m.extent)
+                              : ck_tile::GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(p->m.extent);
+    summary.n           = ck_tile::GroupedGemmDimensionSummary::Common(n);
+    summary.k           = ck_tile::GroupedGemmDimensionSummary::Common(k);
     summary.may_have_empty_groups =
         (p->problem_flags & CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1) != 0;
     summary.group_lengths_are_ragged =
         (p->problem_flags & CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1) != 0;
-    if(!ck_tile::is_valid_w8a8_int8_nt_problem(summary))
+    if(!ck_tile::is_valid_w8a8_nt_problem(summary, dt))
         return Unsupported;
 
     const auto m       = p->max_m;
@@ -290,17 +638,18 @@ int select_nt_core(const Problem* p, NtInstance& instance)
                         n % 256 == 0 && k % 128 == 0 && k < 16384 &&
                         int64_t(256) * p->max_stride_a <= MaxSpan;
     ck_tile::Int8NtSelectionDomain domain{};
-    domain.native_wasp          = native;
-    domain.uniform_nonempty     = uniform;
-    domain.raw_transposed       = p->max_stride_a < 16384;
-    domain.dense_scalar_a       = dense;
-    domain.fp16_output          = is_fp16;
-    domain.contiguous_operands  = p->max_stride_a == k && p->max_stride_b == k &&
-                                  p->max_stride_c == n;
-    const auto id = ck_tile::select_int8_nt_instance(summary, m, ck_tile::get_num_cu(), domain);
+    domain.native_wasp         = native;
+    domain.uniform_nonempty    = uniform;
+    domain.raw_transposed      = p->max_stride_a < 16384;
+    domain.dense_scalar_a      = dense;
+    domain.fp16_output         = is_fp16;
+    domain.contiguous_operands = p->max_stride_a == k && p->max_stride_b == k &&
+                                 p->max_stride_c == n;
+    domain.is_fp8_arch         = dt != W8a8Dtype::int8;
+    const auto id =
+        ck_tile::select_w8a8_nt_instance(summary, m, ck_tile::get_num_cu(), domain, dt);
     instance = find_nt_instance(id);
     return instance.id == 0 ? Unsupported : Success;
-#endif
 }
 
 // ============================================================================
@@ -310,8 +659,11 @@ int select_nt_core(const Problem* p, NtInstance& instance)
 struct SelectedPlan
 {
     bool is_nt         = false;
+    bool is_fp8        = false;
     uint32_t id        = 0;
     int nn_variant     = 0;
+    W8a8Dtype dtype    = W8a8Dtype::int8;
+    NnIdMeta nn_meta   = {};
     NtInstance nt_inst = {};
 };
 
@@ -345,8 +697,7 @@ int validate_problem_common_v2(const Problem* p)
         return Invalid;
 
     if((p->quant_flags & (Packed | Zp)) != 0 || p->k_batch != 1 ||
-       p->a_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 ||
-       p->b_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 ||
+       !is_w8a8_dtype_v2(p->a_data_type) || p->a_data_type != p->b_data_type ||
        (p->c_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2 &&
         p->c_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2) ||
        p->quant_mode != CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2)
@@ -365,16 +716,26 @@ int select_core(const Problem* p, SelectedPlan& plan)
     if(status != Success)
         return status;
 
+    plan.dtype  = to_w8a8_dtype(p->a_data_type);
+    plan.is_fp8 = plan.dtype != W8a8Dtype::int8;
+
     if(p->layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1)
     {
-        plan.is_nt = false;
-        return select_nn_core(p, plan.id, plan.nn_variant);
+        plan.is_nt     = false;
+        const int rc   = select_nn_core(p, plan.id, plan.nn_variant);
+        if(rc == Success)
+        {
+            const auto* meta = find_nn_meta_by_dtypes(p->a_data_type, p->c_data_type);
+            if(meta != nullptr)
+                plan.nn_meta = *meta;
+        }
+        return rc;
     }
     if(p->layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1)
     {
-        plan.is_nt     = true;
-        const int rc   = select_nt_core(p, plan.nt_inst);
-        plan.id        = plan.nt_inst.id;
+        plan.is_nt   = true;
+        const int rc = select_nt_core(p, plan.nt_inst);
+        plan.id      = plan.nt_inst.id;
         return rc;
     }
     return Unsupported;
@@ -390,126 +751,20 @@ int write_selection(const SelectedPlan& plan, Selection* out)
     out->struct_size        = out_size;
     out->abi_version        = V2Abi;
     out->instance_id        = plan.id;
-    out->reason             = plan.is_nt ? CK_TILE_HCU_GROUPED_GEMM_SELECTION_W8A8_INT8_NT_V2
-                                         : CK_TILE_HCU_GROUPED_GEMM_SELECTION_INT8_NN_V2;
     if(plan.is_nt)
+    {
+        out->reason = plan.is_fp8 ? CK_TILE_HCU_GROUPED_GEMM_SELECTION_W8A8_FP8_NT_V2
+                                  : CK_TILE_HCU_GROUPED_GEMM_SELECTION_W8A8_INT8_NT_V2;
         format_nt_name(out->instance_name, plan.nt_inst);
+    }
     else
-        format_nn_name(out->instance_name, sizeof(out->instance_name), plan.id);
+    {
+        out->reason = plan.is_fp8 ? CK_TILE_HCU_GROUPED_GEMM_SELECTION_FP8_NN_V2
+                                  : CK_TILE_HCU_GROUPED_GEMM_SELECTION_INT8_NN_V2;
+        format_nn_name(out->instance_name, sizeof(out->instance_name), plan.id, plan.nn_meta);
+    }
     return Success;
 }
-
-} // namespace
-
-extern "C" int ck_tile_hcu_grouped_gemm_select_device_args_v2(const Problem* problem,
-                                                              Selection* selection)
-{
-    try
-    {
-        SelectedPlan plan{};
-        const int status = select_core(problem, plan);
-        return status == Success ? write_selection(plan, selection) : status;
-    }
-    catch(...)
-    {
-        return InternalError;
-    }
-}
-
-extern "C" int ck_tile_hcu_grouped_gemm_query_instance_v2(uint32_t id, Candidate* out)
-{
-    try
-    {
-        const int status = validate(out, V2Abi);
-        if(status != Success)
-            return status;
-
-        if((id & NtBase) != 0)
-        {
-#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
-            (void)id;
-            return UnsupportedArch;
-#else
-            const auto instance = find_nt_instance(id);
-            if(instance.id == 0)
-                return Unsupported;
-            const uint32_t out_size = out->struct_size;
-            *out                    = {};
-            out->struct_size        = out_size;
-            out->abi_version        = V2Abi;
-            out->instance_id        = id;
-            out->architecture_mask  = CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1;
-            out->a_data_type_mask   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
-            out->b_data_type_mask   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
-            out->c_data_type_mask =
-                instance.c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
-                    ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2
-                    : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V2;
-            out->layout_mask     = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1;
-            out->quant_mode_mask = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_ROW_COL_V2;
-            out->contract_flags  = 0u;
-            out->workspace_bytes = 0u;
-            format_nt_name(out->canonical_name, instance);
-            return Success;
-#endif
-        }
-
-        const bool fp16     = id >= CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2;
-        const unsigned base = fp16 ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2
-                                   : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2;
-        if(id < base || !ck_tile::find_int8_nn_instance(id - base))
-            return Unsupported;
-#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
-        return UnsupportedArch;
-#else
-        const uint32_t out_size = out->struct_size;
-        *out                    = {};
-        out->struct_size        = out_size;
-        out->abi_version        = V2Abi;
-        out->instance_id        = id;
-        out->architecture_mask  = CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1;
-        out->a_data_type_mask   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
-        out->b_data_type_mask   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
-        out->c_data_type_mask   = fp16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V2
-                                       : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2;
-        out->layout_mask        = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1;
-        out->quant_mode_mask    = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_ROW_COL_V2;
-        out->contract_flags     = CK_TILE_HCU_GROUPED_GEMM_CONTRACT_ROWCOL_SCALE_V2 |
-                              CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT8_ALIGNED_V2 |
-                              (fp16 ? CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_FP16_V2
-                                    : CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_BF16_V2);
-        out->workspace_bytes = 0u;
-        format_nn_name(out->canonical_name, sizeof(out->canonical_name), id);
-        return Success;
-#endif
-    }
-    catch(...)
-    {
-        return InternalError;
-    }
-}
-
-extern "C" int ck_tile_hcu_grouped_gemm_workspace_size_v2(const Problem* problem,
-                                                          std::size_t* workspace_bytes)
-{
-    try
-    {
-        if(workspace_bytes == nullptr)
-            return Invalid;
-        SelectedPlan plan{};
-        const int status = select_core(problem, plan);
-        if(status != Success)
-            return status;
-        *workspace_bytes = 0u;
-        return Success;
-    }
-    catch(...)
-    {
-        return InternalError;
-    }
-}
-
-namespace {
 
 int probe_nn_core(const Problem* p, uint32_t req_id, SelectedPlan& plan)
 {
@@ -517,34 +772,33 @@ int probe_nn_core(const Problem* p, uint32_t req_id, SelectedPlan& plan)
     if(status != Success)
         return status;
 
-    if((req_id & NtBase) != 0)
+    if((req_id & ck_tile::W8a8NtBaseMask) != 0)
         return Unsupported;
-    const bool fp16 = req_id >= CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2;
-    const unsigned base = fp16 ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2
-                               : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2;
-    if(req_id < base || (req_id - base) >= 1000u)
+    const NnIdMeta* meta = find_nn_meta_by_id(req_id);
+    if(meta == nullptr)
         return Unsupported;
-    const uint32_t variant_u32 = req_id - base;
+    const uint32_t variant_u32 = req_id - meta->base;
     if(!ck_tile::find_int8_nn_instance(variant_u32))
         return Unsupported;
-    const int32_t expected_c = fp16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2
-                                    : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2;
-    if(p->c_data_type != expected_c)
+    if(p->a_data_type != meta->a_data_type || p->b_data_type != meta->a_data_type ||
+       p->c_data_type != meta->c_data_type)
         return Unsupported;
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
-    if(!ck_tile_hcu_grouped_gemm_int8_nn_probe_variant(static_cast<int>(variant_u32),
-                                                        p->group_count,
-                                                        static_cast<int>(p->m.extent),
-                                                        static_cast<int>(p->n.extent),
-                                                        static_cast<int>(p->k.extent)))
+    if(!has_nn_provider(meta->dtype))
+        return UnsupportedArch;
+    if(!call_nn_probe(meta->dtype,
+                      static_cast<int>(variant_u32),
+                      p->group_count,
+                      static_cast<int>(p->m.extent),
+                      static_cast<int>(p->n.extent),
+                      static_cast<int>(p->k.extent)))
         return Unsupported;
     plan.is_nt      = false;
+    plan.is_fp8     = meta->dtype != W8a8Dtype::int8;
+    plan.dtype      = meta->dtype;
     plan.id         = req_id;
     plan.nn_variant = static_cast<int>(variant_u32);
+    plan.nn_meta    = *meta;
     return Success;
-#else
-    return UnsupportedArch;
-#endif
 }
 
 int probe_nt_core(const Problem* p, uint32_t req_id, SelectedPlan& plan)
@@ -554,31 +808,31 @@ int probe_nt_core(const Problem* p, uint32_t req_id, SelectedPlan& plan)
     if(status != Success)
         return status;
 
-#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
-    (void)req_id;
-    (void)plan;
-    return UnsupportedArch;
-#else
     const NtInstance inst = find_nt_instance(req_id);
-    if(inst.id == 0 || inst.c_data_type != p->c_data_type)
+    if(inst.id == 0 || inst.c_data_type != p->c_data_type ||
+       inst.dtype != to_w8a8_dtype(p->a_data_type))
         return Unsupported;
-    const int ok = ck_tile_w8a8_int8_nt_probe_private(inst.key,
-                                                      p->group_count,
-                                                      static_cast<int>(p->max_m),
-                                                      shape.n,
-                                                      shape.k,
-                                                      p->max_stride_a,
-                                                      p->max_stride_b,
-                                                      p->max_stride_c,
-                                                      shape.uniform ? 1 : 0,
-                                                      shape.dense ? 1 : 0);
+    if(!has_nt_provider(inst.dtype))
+        return UnsupportedArch;
+    const int ok = call_nt_probe(inst.dtype,
+                                 inst.key,
+                                 p->group_count,
+                                 static_cast<int>(p->max_m),
+                                 shape.n,
+                                 shape.k,
+                                 p->max_stride_a,
+                                 p->max_stride_b,
+                                 p->max_stride_c,
+                                 shape.uniform ? 1 : 0,
+                                 shape.dense ? 1 : 0);
     if(!ok)
         return Unsupported;
     plan.is_nt   = true;
+    plan.is_fp8  = inst.dtype != W8a8Dtype::int8;
+    plan.dtype   = inst.dtype;
     plan.id      = inst.id;
     plan.nt_inst = inst;
     return Success;
-#endif
 }
 
 int probe_validated_plan(const Problem* p, uint32_t req_id, SelectedPlan& plan)
@@ -610,12 +864,14 @@ int run_plan_core(const Problem* problem,
                    alignof(ck_tile_hcu_grouped_gemm_scales_v2) !=
                0)
             return Invalid;
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
+        if(!has_nn_provider(plan.dtype))
+            return UnsupportedArch;
         const int legacy_out_dtype =
             problem->c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
                 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1
                 : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1;
-        return ck_tile_hcu_grouped_gemm_int8_nn_run_device_args(
+        return call_nn_run(
+            plan.dtype,
             legacy_out_dtype,
             plan.nn_variant,
             launch->device_args,
@@ -625,41 +881,38 @@ int run_plan_core(const Problem* problem,
             static_cast<int>(problem->n.extent),
             static_cast<int>(problem->k.extent),
             launch->stream);
-#else
-        return UnsupportedArch;
-#endif
     }
 
-#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
-    (void)problem;
-    return UnsupportedArch;
-#else
+    if(!has_nt_provider(plan.nt_inst.dtype))
+        return UnsupportedArch;
     const auto output_type =
         plan.nt_inst.c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
             ? ck_tile::int8_output_types::Bf16
             : ck_tile::int8_output_types::Fp16;
     const auto n = static_cast<int32_t>(problem->n.extent);
     const auto k = static_cast<int32_t>(problem->k.extent);
-    int status   = ck_tile_w8a8_int8_nt_launch_private(output_type,
-                                                 plan.nt_inst.key,
-                                                 launch->device_args,
-                                                 launch->device_scales,
-                                                 problem->group_count,
-                                                 problem->max_m,
-                                                 n,
-                                                 static_cast<hipStream_t>(launch->stream));
+    int status   = call_nt_launch(plan.nt_inst.dtype,
+                                output_type,
+                                plan.nt_inst.key,
+                                launch->device_args,
+                                launch->device_scales,
+                                problem->group_count,
+                                problem->max_m,
+                                n,
+                                static_cast<hipStream_t>(launch->stream));
     status       = status == 0 ? Success : InternalError;
     if(dispatch_trace_enabled() || status != Success)
     {
         char instance_name_buf[CK_TILE_HCU_GROUPED_GEMM_INSTANCE_NAME_CAPACITY];
         format_nt_name(instance_name_buf, plan.nt_inst);
         std::fprintf(stderr,
-                     "CK_W8A8_INT8_NT_GROUPED_GEMM_DISPATCH status=%d instance_id=%u "
-                     "instance_name=%s c_data_type=%d group_count=%d max_m=%d n=%d k=%d "
+                     "CK_W8A8_NT_GROUPED_GEMM_DISPATCH status=%d instance_id=%u "
+                     "instance_name=%s dtype=%s c_data_type=%d group_count=%d max_m=%d n=%d k=%d "
                      "quant_flags=%u\n",
                      status,
                      plan.id,
                      instance_name_buf,
+                     dtype_label(plan.nt_inst.dtype),
                      problem->c_data_type,
                      problem->group_count,
                      problem->max_m,
@@ -668,10 +921,126 @@ int run_plan_core(const Problem* problem,
                      problem->quant_flags);
     }
     return status;
-#endif
+}
+
+template <typename MetadataOut>
+bool fill_candidate_metadata(uint32_t id, MetadataOut* out, int& missing_arch_status)
+{
+    missing_arch_status = Unsupported;
+    if((id & ck_tile::W8a8NtBaseMask) != 0)
+    {
+        const NtInstance info_inst = find_nt_instance(id);
+        if(info_inst.id == 0)
+            return false;
+        if(!has_nt_provider(info_inst.dtype))
+        {
+            missing_arch_status = UnsupportedArch;
+            return false;
+        }
+        const uint32_t out_size = out->struct_size;
+        *out                    = {};
+        out->struct_size        = out_size;
+        out->abi_version        = V2Abi;
+        out->instance_id        = id;
+        out->architecture_mask  = arch_mask_for_dtype(info_inst.dtype);
+        out->a_data_type_mask   = dtype_mask_for_dtype(info_inst.dtype);
+        out->b_data_type_mask   = dtype_mask_for_dtype(info_inst.dtype);
+        out->c_data_type_mask =
+            info_inst.c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
+                ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2
+                : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V2;
+        out->layout_mask     = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1;
+        out->quant_mode_mask = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_ROW_COL_V2;
+        out->contract_flags  = 0u;
+        out->workspace_bytes = 0u;
+        format_nt_name(out->canonical_name, info_inst);
+        return true;
+    }
+
+    const NnIdMeta* meta = find_nn_meta_by_id(id);
+    if(meta == nullptr || !ck_tile::find_int8_nn_instance(id - meta->base))
+        return false;
+    if(!has_nn_provider(meta->dtype))
+    {
+        missing_arch_status = UnsupportedArch;
+        return false;
+    }
+    const bool fp16         = meta->c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2;
+    const uint32_t out_size = out->struct_size;
+    *out                    = {};
+    out->struct_size        = out_size;
+    out->abi_version        = V2Abi;
+    out->instance_id        = id;
+    out->architecture_mask  = arch_mask_for_dtype(meta->dtype);
+    out->a_data_type_mask   = dtype_mask_for_dtype(meta->dtype);
+    out->b_data_type_mask   = dtype_mask_for_dtype(meta->dtype);
+    out->c_data_type_mask   = fp16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V2
+                                   : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2;
+    out->layout_mask        = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1;
+    out->quant_mode_mask    = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_ROW_COL_V2;
+    out->contract_flags     = CK_TILE_HCU_GROUPED_GEMM_CONTRACT_ROWCOL_SCALE_V2 |
+                              CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT8_ALIGNED_V2 |
+                              (fp16 ? CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_FP16_V2
+                                    : CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_BF16_V2);
+    out->workspace_bytes = 0u;
+    format_nn_name(out->canonical_name, sizeof(out->canonical_name), id, *meta);
+    return true;
 }
 
 } // namespace
+
+extern "C" int ck_tile_hcu_grouped_gemm_select_device_args_v2(const Problem* problem,
+                                                              Selection* selection)
+{
+    try
+    {
+        SelectedPlan plan{};
+        const int status = select_core(problem, plan);
+        return status == Success ? write_selection(plan, selection) : status;
+    }
+    catch(...)
+    {
+        return InternalError;
+    }
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_query_instance_v2(uint32_t id, Candidate* out)
+{
+    try
+    {
+        const int status = validate(out, V2Abi);
+        if(status != Success)
+            return status;
+        int missing_status = Unsupported;
+        if(!fill_candidate_metadata(id, out, missing_status))
+            return missing_status;
+        return Success;
+    }
+    catch(...)
+    {
+        return InternalError;
+    }
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_workspace_size_v2(const Problem* problem,
+                                                          std::size_t* workspace_bytes)
+{
+    try
+    {
+        if(workspace_bytes == nullptr)
+            return Invalid;
+        SelectedPlan plan{};
+        const int status = select_core(problem, plan);
+        if(status != Success)
+            return status;
+        *workspace_bytes = 0u;
+        return Success;
+    }
+    catch(...)
+    {
+        return InternalError;
+    }
+}
 
 extern "C" int ck_tile_hcu_grouped_gemm_run_device_args_v2(const Problem* problem,
                                                           const Launch* launch,
@@ -698,7 +1067,9 @@ extern "C" int ck_tile_hcu_grouped_gemm_run_device_args_v2(const Problem* proble
 extern "C" std::size_t ck_tile_hcu_grouped_gemm_device_args_size_v2()
 {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT) || \
-    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
+    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN) ||      \
+    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_FP8_NT) ||  \
+    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_FP8_NN)
     return sizeof(ck_tile::GemmTransKernelArg);
 #else
     return 0;
@@ -718,21 +1089,23 @@ extern "C" int ck_tile_hcu_grouped_gemm_list_candidates_v2(
                 instance_ids[total] = id;
             ++total;
         };
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
-        for(const auto& inst : ck_tile::int8_nn_instances)
+        for(const auto& meta : NnIdTable)
         {
-            const uint32_t v = static_cast<uint32_t>(inst.id);
-            emit_id(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2 + v);
-            emit_id(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2 + v);
+            if(!has_nn_provider(meta.dtype))
+                continue;
+            for(const auto& inst : ck_tile::int8_nn_instances)
+                emit_id(meta.base + static_cast<uint32_t>(inst.id));
         }
-#endif
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
-        for(auto key : ck_tile::int8_nt_instance_keys)
+        for(const W8a8Dtype dt : {W8a8Dtype::int8, W8a8Dtype::fp8_e4m3, W8a8Dtype::fp8_e5m2})
         {
-            emit_id(ck_tile::int8_nt_public_id(key, false));
-            emit_id(ck_tile::int8_nt_public_id(key, true));
+            if(!has_nt_provider(dt))
+                continue;
+            for(auto key : ck_tile::int8_nt_instance_keys)
+            {
+                emit_id(ck_tile::w8a8_nt_public_id(key, dt, false));
+                emit_id(ck_tile::w8a8_nt_public_id(key, dt, true));
+            }
         }
-#endif
         *count = total;
         return Success;
     }
@@ -761,55 +1134,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_probe_instance_v2(
         probe->instance_id      = req_id;
         probe->support_status   = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
 
-        bool found_meta = false;
-        if((req_id & NtBase) != 0)
-        {
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
-            const NtInstance info_inst = find_nt_instance(req_id);
-            if(info_inst.id != 0)
-            {
-                found_meta               = true;
-                probe->architecture_mask = CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1;
-                probe->a_data_type_mask  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
-                probe->b_data_type_mask  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
-                probe->c_data_type_mask =
-                    info_inst.c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2
-                        ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2
-                        : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V2;
-                probe->layout_mask     = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1;
-                probe->quant_mode_mask = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_ROW_COL_V2;
-                probe->contract_flags  = 0u;
-                probe->workspace_bytes = 0u;
-                format_nt_name(probe->canonical_name, info_inst);
-            }
-#endif
-        }
-        else
-        {
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
-            const bool fp16 = req_id >= CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2;
-            const unsigned base = fp16 ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2
-                                       : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2;
-            if(req_id >= base && (req_id - base) < 1000u &&
-               ck_tile::find_int8_nn_instance(req_id - base) != nullptr)
-            {
-                found_meta               = true;
-                probe->architecture_mask = CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1;
-                probe->a_data_type_mask  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
-                probe->b_data_type_mask  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
-                probe->c_data_type_mask  = fp16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V2
-                                                : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2;
-                probe->layout_mask     = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1;
-                probe->quant_mode_mask = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_ROW_COL_V2;
-                probe->contract_flags  = CK_TILE_HCU_GROUPED_GEMM_CONTRACT_ROWCOL_SCALE_V2 |
-                                        CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT8_ALIGNED_V2 |
-                                        (fp16 ? CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_FP16_V2
-                                              : CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_BF16_V2);
-                probe->workspace_bytes = 0u;
-                format_nn_name(probe->canonical_name, sizeof(probe->canonical_name), req_id);
-            }
-#endif
-        }
+        int missing_status    = Unsupported;
+        const bool found_meta = fill_candidate_metadata(req_id, probe, missing_status);
 
         const int vstat = validate_problem_common_v2(problem);
         if(vstat == Invalid ||
@@ -821,7 +1147,9 @@ extern "C" int ck_tile_hcu_grouped_gemm_probe_instance_v2(
         }
         if(vstat != Success || !found_meta)
         {
-            probe->support_status = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+            probe->support_status = missing_status == UnsupportedArch
+                                        ? CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_ARCH_V1
+                                        : CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
             return Success;
         }
 

@@ -13,6 +13,9 @@ struct Int8NNWavePrivateLsuPipeline
 {
     using Tile = typename Problem::Tile;
     using OutDataType = typename Problem::OutDataType;
+    using InDataType  = typename Problem::ADataType;
+    using AccScalar   = typename Problem::AccDataType;
+    using AccVec      = ext_vector_t<AccScalar, 4>;
     static constexpr int BM = Tile::kM, BN = Tile::kN, BK = Tile::kK;
     static constexpr int WM = Tile::kWM, WN = Tile::kWN;
     static constexpr int Threads = Tile::Threads;
@@ -87,7 +90,7 @@ struct Int8NNWavePrivateLsuPipeline
     }
 
     template <int RN_Val, int RM_Val>
-    CK_TILE_DEVICE static void do_compute_slot(V4 (&acc)[RM_Val][RN_Val],
+    CK_TILE_DEVICE static void do_compute_slot(AccVec (&acc)[RM_Val][RN_Val],
                                                const V2 (&a_pipe_slot)[RM_Val],
                                                const V4& q0,
                                                const V4& q1)
@@ -100,7 +103,7 @@ struct Int8NNWavePrivateLsuPipeline
             {
 #pragma unroll
                 for (int c = 0; c < 4; ++c)
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(
+                    w8a8_nn_mmac<InDataType, true>(
                         acc[r][c], a_pipe_slot[r], bv[c]);
             }
         }
@@ -112,7 +115,7 @@ struct Int8NNWavePrivateLsuPipeline
             {
 #pragma unroll
                 for (int c = 0; c < 2; ++c)
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(
+                    w8a8_nn_mmac<InDataType, true>(
                         acc[r][c], a_pipe_slot[r], bv[c]);
             }
         }
@@ -165,7 +168,7 @@ struct Int8NNWavePrivateLsuPipeline
 
         const auto ar = resource(d.a, static_cast<unsigned>(static_cast<long long>(d.m) * d.sa));
         const auto br = resource(d.b, static_cast<unsigned>(static_cast<long long>(d.k) * d.sb));
-        V4 acc[RM][RN]{};
+        AccVec acc[RM][RN]{};
 
         const int kl = (lane / Tile::kWarpM) * Int8NNNativeMmac::ABytesPerLane;
         unsigned a_vaddr[RM];
@@ -305,16 +308,16 @@ struct Int8NNWavePrivateLsuPipeline
 #pragma unroll
                     for (int r = 0; r < RM; ++r)
                     {
-                        WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][0], av[r], bv0[0]);
-                        WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][1], av[r], bv0[1]);
+                        w8a8_nn_mmac<InDataType, true>(acc[r][0], av[r], bv0[0]);
+                        w8a8_nn_mmac<InDataType, true>(acc[r][1], av[r], bv0[1]);
                     }
                     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                     V2 bv1[2] = {V2{q1[0], q1[1]}, V2{q1[2], q1[3]}};
 #pragma unroll
                     for (int r = 0; r < RM; ++r)
                     {
-                        WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][2], av[r], bv1[0]);
-                        WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][3], av[r], bv1[1]);
+                        w8a8_nn_mmac<InDataType, true>(acc[r][2], av[r], bv1[0]);
+                        w8a8_nn_mmac<InDataType, true>(acc[r][3], av[r], bv1[1]);
                     }
                 }
                 else
@@ -332,16 +335,16 @@ struct Int8NNWavePrivateLsuPipeline
 #pragma unroll
                 for (int r = 0; r < RM; ++r)
                 {
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][0], a_pipe[S][r], bv0[0]);
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][1], a_pipe[S][r], bv0[1]);
+                    w8a8_nn_mmac<InDataType, true>(acc[r][0], a_pipe[S][r], bv0[0]);
+                    w8a8_nn_mmac<InDataType, true>(acc[r][1], a_pipe[S][r], bv0[1]);
                 }
                 asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                 V2 bv1[2] = {V2{q1[0], q1[1]}, V2{q1[2], q1[3]}};
 #pragma unroll
                 for (int r = 0; r < RM; ++r)
                 {
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][2], a_pipe[S][r], bv1[0]);
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][3], a_pipe[S][r], bv1[1]);
+                    w8a8_nn_mmac<InDataType, true>(acc[r][2], a_pipe[S][r], bv1[0]);
+                    w8a8_nn_mmac<InDataType, true>(acc[r][3], a_pipe[S][r], bv1[1]);
                 }
             }
             else
@@ -547,7 +550,7 @@ struct Int8NNWavePrivateLsuPipeline
             __builtin_amdgcn_sched_barrier(0);
             asm volatile("s_barrier" ::: "memory");
             __builtin_amdgcn_sched_barrier(0);
-            auto* red_lds          = reinterpret_cast<int*>(storage);
+            auto* red_lds          = reinterpret_cast<AccScalar*>(storage);
             const int slice_base   = lk * (BM * ReductionStride);
             const int n_local_base = wn * WaveColumns + (lane % Tile::kWarpN);
 #pragma unroll
@@ -578,13 +581,13 @@ struct Int8NNWavePrivateLsuPipeline
                 const int row_local = p * RowsPerPass + row_base;
                 const float sa      = sa_arr[p];
                 const int idx       = row_local * ReductionStride + col_local;
-                V4 sum0{}, sum1{};
+                AccVec sum0{}, sum1{};
                 __builtin_memcpy(&sum0, &red_lds[idx], sizeof(sum0));
                 __builtin_memcpy(&sum1, &red_lds[idx + 4], sizeof(sum1));
 #pragma unroll
                 for (int s = 1; s < LSU; ++s)
                 {
-                    V4 term0{}, term1{};
+                    AccVec term0{}, term1{};
                     __builtin_memcpy(&term0, &red_lds[s * (BM * ReductionStride) + idx], sizeof(term0));
                     __builtin_memcpy(&term1, &red_lds[s * (BM * ReductionStride) + idx + 4], sizeof(term1));
 #pragma unroll
@@ -641,7 +644,7 @@ struct Int8NNWavePrivateLsuPipeline
             __builtin_amdgcn_sched_barrier(0);
             asm volatile("s_barrier" ::: "memory");
             __builtin_amdgcn_sched_barrier(0);
-            auto* red_lds          = reinterpret_cast<int*>(storage);
+            auto* red_lds          = reinterpret_cast<AccScalar*>(storage);
             const int slice_base   = lk * (BM * ReductionStride);
             const int n_local_base = wn * WaveColumns + (lane % Tile::kWarpN);
             if constexpr (Options::PairReductionStores)
@@ -728,12 +731,12 @@ struct Int8NNWavePrivateLsuPipeline
                             continue;
                         const int lds_col = col_local ^ ((row_local & ReductionSwizzleRowMask) * ReductionColumnsPerLane);
                         const int idx = row_local * ReductionStride + lds_col;
-                        V4 sum        = *reinterpret_cast<const V4*>(&red_lds[idx]);
+                        AccVec sum    = *reinterpret_cast<const AccVec*>(&red_lds[idx]);
                         {
 #pragma unroll
                             for (int s = 1; s < LSU; ++s)
                             {
-                                const V4 term = *reinterpret_cast<const V4*>(&red_lds[s * (BM * ReductionStride) + idx]);
+                                const AccVec term = *reinterpret_cast<const AccVec*>(&red_lds[s * (BM * ReductionStride) + idx]);
                                 sum[0] += term[0];
                                 sum[1] += term[1];
                                 sum[2] += term[2];

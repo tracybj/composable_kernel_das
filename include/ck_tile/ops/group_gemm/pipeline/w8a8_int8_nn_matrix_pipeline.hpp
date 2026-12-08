@@ -16,6 +16,9 @@ struct Int8NNMatrixPipeline
 {
     using Tile = typename Problem::Tile;
     using OutDataType = typename Problem::OutDataType;
+    using InDataType  = typename Problem::ADataType;
+    using AccScalar   = typename Problem::AccDataType;
+    using AccVec      = ext_vector_t<AccScalar, 4>;
     static constexpr int BM = Tile::kM, BN = Tile::kN, BK = Tile::kK;
     static constexpr int WM = Tile::kWM, WN = Tile::kWN;
     static constexpr int Threads = Tile::Threads;
@@ -379,7 +382,7 @@ struct Int8NNMatrixPipeline
         auto ar_indexed = ar;
         if constexpr (V7Schedule)
             ar_indexed[1] |= static_cast<int>((a_stride_desc << 16) | (1u << 30));
-        V4 acc[RM][RN]{};
+        AccVec acc[RM][RN]{};
         if constexpr (Ring4Deep)
         {
 
@@ -452,7 +455,7 @@ struct Int8NNMatrixPipeline
                 for (int r = 0; r < RM; ++r)
 #pragma unroll
                     for (int c = 0; c < RN; ++c)
-                        WarpGemmAttributeMmacImplI8I8I32M16N16K32{}(acc[r][c], av[r], bv[c]);
+                        w8a8_nn_mmac<InDataType, false>(acc[r][c], av[r], bv[c]);
                 if constexpr (Config::RaisePriority)
                     asm volatile("s_setprio 0" ::: "memory");
             };
@@ -629,9 +632,10 @@ struct Int8NNMatrixPipeline
                             {
                                 U4 v{};
                                 if (mb + row < d.m)
-                                    v = *reinterpret_cast<const U4*>(
-                                        d.a + static_cast<long long>(mb + row) * d.sa + stage * BK +
-                                        k);
+                                    __builtin_memcpy(&v,
+                                                     d.a + static_cast<long long>(mb + row) * d.sa +
+                                                         stage * BK + k,
+                                                     sizeof(v));
                                 *reinterpret_cast<U4*>(as + linear) = v;
                             }
                         }
@@ -664,8 +668,11 @@ struct Int8NNMatrixPipeline
                             }
                             else
                             {
-                                U4 v = *reinterpret_cast<const U4*>(
-                                    d.b + static_cast<long long>(stage * BK + k) * d.sb + nb + n);
+                                U4 v;
+                                __builtin_memcpy(&v,
+                                                 d.b + static_cast<long long>(stage * BK + k) * d.sb +
+                                                     nb + n,
+                                                 sizeof(v));
                                 *reinterpret_cast<U4*>(bs + linear) = v;
                             }
                         }
@@ -722,7 +729,7 @@ struct Int8NNMatrixPipeline
                     {
 #pragma unroll
                         for (int r = 0; r < RM; ++r)
-                            WarpGemmAttributeMmacImplI8I8I32M16N16K32{}(acc[r][c], av[r], bv[c]);
+                            w8a8_nn_mmac<InDataType, false>(acc[r][c], av[r], bv[c]);
                     }
                 }
                 else
@@ -732,7 +739,7 @@ struct Int8NNMatrixPipeline
                     {
 #pragma unroll
                         for (int c = 0; c < RN; ++c)
-                            WarpGemmAttributeMmacImplI8I8I32M16N16K32{}(acc[r][c], av[r], bv[c]);
+                            w8a8_nn_mmac<InDataType, false>(acc[r][c], av[r], bv[c]);
                     }
                 }
                 if constexpr (V7Schedule)
@@ -816,7 +823,7 @@ struct Int8NNMatrixPipeline
                 {
 #pragma unroll
                     for (int r = 0; r < RM; ++r)
-                        WarpGemmAttributeMmacImplI8I8I32M16N16K32{}(acc[r][c], av[r], bv[c]);
+                        w8a8_nn_mmac<InDataType, false>(acc[r][c], av[r], bv[c]);
                 }
                 if constexpr (!StickyPriority || Half == 1)
                     asm volatile("s_setprio 1" ::: "memory");
@@ -939,7 +946,7 @@ struct Int8NNMatrixPipeline
 
 
                     // Retain the validated wave-local C shuffle and 16B global stores.
-                    auto* epi = reinterpret_cast<int*>(storage) + wave * EpiWaveInts;
+                    auto* epi = reinterpret_cast<AccScalar*>(storage) + wave * EpiWaveInts;
                     using F4 = ext_vector_t<float, 4>;
                     F4 scale_b4[RN / LegacyEpiFragments];
 #pragma unroll
@@ -978,7 +985,7 @@ struct Int8NNMatrixPipeline
                                 const int linear = lane * EpiStoreElements + q * Tile::WaveSize * EpiStoreElements;
                                 const int row = linear / LegacyEpiColumns;
                                 const int col = linear % LegacyEpiColumns;
-                                V4 v;
+                                AccVec v;
                                 __builtin_memcpy(&v, epi + row * EpiPitch + col, sizeof(v));
                                 const int m = mb + wm * RM * Tile::kWarpM + r * Tile::kWarpM + row,
                                           n = nb + wn * RN * Tile::kWarpN + c0 * Tile::kWarpN + col;
@@ -1012,7 +1019,7 @@ struct Int8NNMatrixPipeline
             else
             {
                 // Retain the validated wave-local C shuffle and 16B global stores.
-                auto* epi = reinterpret_cast<int*>(storage) + wave * EpiWaveInts;
+                auto* epi = reinterpret_cast<AccScalar*>(storage) + wave * EpiWaveInts;
                 using F4 = ext_vector_t<float, 4>;
                 F4 scale_b_cached[RN / EpiTiles][EpiTiles];
 #pragma unroll
@@ -1060,7 +1067,7 @@ struct Int8NNMatrixPipeline
                             const int linear = lane * EpiStoreElements + q * Tile::WaveSize * EpiStoreElements;
                             const int row = linear / (EpiTiles * Tile::kWarpN);
                             const int col = linear % (EpiTiles * Tile::kWarpN);
-                            V4 v;
+                            AccVec v;
                             __builtin_memcpy(&v,
                                              epi + row * EpiPitch +
                                                  (col ^ (EpiSwizzle ? (row & 7) * 4 : 0)),
@@ -1104,6 +1111,9 @@ struct Int8NNDecodeMatrix64Pipeline
 {
     using Tile = typename Problem::Tile;
     using OutDataType = typename Problem::OutDataType;
+    using InDataType  = typename Problem::ADataType;
+    using AccScalar   = typename Problem::AccDataType;
+    using AccVec      = ext_vector_t<AccScalar, 4>;
     static constexpr int BM = Tile::kM, BN = Tile::kN, BK = Tile::kK;
     static constexpr int WM = Tile::kWM, WN = Tile::kWN;
     static constexpr int Threads = Tile::Threads;
@@ -1158,7 +1168,7 @@ struct Int8NNDecodeMatrix64Pipeline
         const int mb = mi * BM, nb = ni * BN;
         const auto ar = resource(d.a, static_cast<unsigned>(static_cast<long long>(d.m) * d.sa));
         const auto br = resource(d.b, static_cast<unsigned>(static_cast<long long>(d.k) * d.sb));
-        V4 acc[RM][RN]{};
+        AccVec acc[RM][RN]{};
 
         unsigned a_vaddr[ALoads];
 #pragma unroll
@@ -1254,14 +1264,14 @@ struct Int8NNDecodeMatrix64Pipeline
             {
 #pragma unroll
                 for (int c = 0; c < RN; ++c)
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][c], av0[r], bv0[c]);
+                    w8a8_nn_mmac<InDataType, true>(acc[r][c], av0[r], bv0[c]);
             }
 #pragma unroll
             for (int r = 0; r < RM; ++r)
             {
 #pragma unroll
                 for (int c = 0; c < RN; ++c)
-                    WarpGemmAttributeMmacImplI8I8I32M16N16K32TransC{}(acc[r][c], av1[r], bv1[c]);
+                    w8a8_nn_mmac<InDataType, true>(acc[r][c], av1[r], bv1[c]);
             }
             if constexpr (Config::SetPriority)
                 asm volatile("s_setprio 0" ::: "memory");

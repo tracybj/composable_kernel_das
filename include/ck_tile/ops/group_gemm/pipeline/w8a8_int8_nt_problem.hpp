@@ -18,10 +18,21 @@ template <index_t BM_,
           bool BatchedEpi_   = false,
           index_t MinBlocks_ = 1,
           bool CopyArg_      = false,
-          index_t MGroup_    = 0>
+          index_t MGroup_    = 0,
+          typename InDataType_ = int8_t>
 struct GroupedInt8NtTileProblem
 {
-    using Mmac                                = WarpGemmAttributeMmacImplI8I8I32M16N16K32;
+    using ADataType = InDataType_;
+    using BDataType = InDataType_;
+    using AccDataType =
+        std::conditional_t<std::is_same_v<InDataType_, int8_t>, int32_t, float>;
+    using Mmac = std::conditional_t<
+        std::is_same_v<InDataType_, int8_t>,
+        WarpGemmAttributeMmacImplI8I8I32M16N16K32,
+        std::conditional_t<std::is_same_v<InDataType_, fp8_t>,
+                           WarpGemmAttributeMmacImpl_f32_16x16x32_fp8_fp8,
+                           WarpGemmAttributeMmacImpl_f32_16x16x32_bf8_bf8>>;
+    using AccCopyVector = ext_vector_t<AccDataType, 4>;
     using CopyVector                          = ext_vector_t<int32_t, 4>;
     static constexpr index_t WaveSize         = 64;
     static constexpr index_t MmacRows         = Mmac::kM;

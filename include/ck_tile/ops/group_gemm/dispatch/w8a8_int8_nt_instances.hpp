@@ -3,191 +3,190 @@
 
 #include "ck_tile/ops/group_gemm/pipeline/w8a8_int8_nt_wasp_problem.hpp"
 
-namespace ck_tile::int8_nt_instances {
+namespace ck_tile {
 
-// Kernel problem types used by the INT8 NT instance list.
-using RawAlignedM16N32K512 = GroupedInt8NtTileProblem<
-    /* BlockM = */ 16,
-    /* BlockN = */ 32,
-    /* BlockK = */ 512,
-    /* WavesM = */ 1,
-    /* WavesN = */ 2,
-    /* MFirst = */ false,
-    /* Aligned = */ true,
-    /* PeelKLoop = */ true,
-    /* BatchedEpilogue = */ true,
-    /* MinBlocks = */ 2,
-    /* CopyArgs = */ true>;
-using RawM32N64K256W4 = GroupedInt8NtTileProblem<
-    /* BlockM = */ 32,
-    /* BlockN = */ 64,
-    /* BlockK = */ 256,
-    /* WavesM = */ 2,
-    /* WavesN = */ 2,
-    /* MFirst = */ false,
-    /* Aligned = */ true,
-    /* PeelKLoop = */ true,
-    /* BatchedEpilogue = */ true,
-    /* MinBlocks = */ 2,
-    /* CopyArgs = */ true>;
-// Stable route handles identify precompiled geometry/policy, never workload IDs.
-using RawTransposeM256N256 = GroupedInt8NtWaspCachedProblem<
-    /* Transpose = */ true,
-    /* ConsumerSplit = */ 8,
-    /* MGroup = */ 4,
-    /* AReadBatch = */ 4,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset>;
-using RawTransposeM256N256Record1024 = GroupedInt8NtWaspCachedProblem<
-    /* Transpose = */ true,
-    /* ConsumerSplit = */ 8,
-    /* MGroup = */ 4,
-    /* AReadBatch = */ 4,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 1024,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset>;
-// Original NT weights with byte-offset addressing and cache swizzle.
-using RawM256N256 = GroupedInt8NtWaspCachedProblem<
-    /* Transpose = */ false,
-    /* ConsumerSplit = */ 8,
-    /* MGroup = */ 4,
-    /* AReadBatch = */ 4,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset>;
+template <typename InDataType_ = int8_t>
+struct W8a8NtInstances
+{
+    template <index_t BM_,
+              index_t BN_,
+              index_t BK_        = 64,
+              index_t WM_        = 2,
+              index_t WN_        = 2,
+              bool MFirst_       = false,
+              bool Aligned_      = false,
+              bool Peeled_       = false,
+              bool BatchedEpi_   = false,
+              index_t MinBlocks_ = 1,
+              bool CopyArg_      = false,
+              index_t MGroup_    = 0>
+    using TileProblem = GroupedInt8NtTileProblem<BM_,
+                                                 BN_,
+                                                 BK_,
+                                                 WM_,
+                                                 WN_,
+                                                 MFirst_,
+                                                 Aligned_,
+                                                 Peeled_,
+                                                 BatchedEpi_,
+                                                 MinBlocks_,
+                                                 CopyArg_,
+                                                 MGroup_,
+                                                 InDataType_>;
 
-using RawM128N256 = GroupedInt8NtWaspSplitMProblem<
-    /* Transpose = */ false,
-    /* ConsumerSplit = */ 8,
-    /* MGroup = */ 4,
-    /* AReadBatch = */ 2,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset,
-    /* ConsumerWaves = */ 8>;
+    template <int Rows_,
+              bool Transpose_     = false,
+              int Split_          = 8,
+              int Group_          = 4,
+              int Batch_          = 4,
+              bool Prefetch_      = true,
+              bool OneBarrier_    = true,
+              int RecordCap_      = 0,
+              bool EarlyB_        = false,
+              int BAddress_       = int8_nt_b_address::IndexedRecord,
+              int ConsumerWaves_  = 8,
+              bool MaskInactiveN_ = false>
+    using WaspCoreProblem = GroupedInt8NtWaspCoreProblem<Rows_,
+                                                         Transpose_,
+                                                         Split_,
+                                                         Group_,
+                                                         Batch_,
+                                                         Prefetch_,
+                                                         OneBarrier_,
+                                                         RecordCap_,
+                                                         EarlyB_,
+                                                         BAddress_,
+                                                         ConsumerWaves_,
+                                                         MaskInactiveN_,
+                                                         InDataType_>;
 
-using RawM128N128 = GroupedInt8NtWaspSplitMProblem<
-    /* Transpose = */ false,
-    /* ConsumerSplit = */ 4,
-    /* MGroup = */ 1,
-    /* AReadBatch = */ 4,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset,
-    /* ConsumerWaves = */ 4>;
+    template <index_t BM_,
+              index_t BN_,
+              index_t BK_        = 64,
+              index_t WM_        = 2,
+              index_t WN_        = 2,
+              bool MFirst_       = false,
+              bool Aligned_      = false,
+              bool Peeled_       = false,
+              bool BatchedEpi_   = false,
+              index_t MinBlocks_ = 1,
+              bool CopyArg_      = false,
+              index_t MGroup_    = 0>
+    using GroupedInt8NtTileProblem = TileProblem<BM_,
+                                                 BN_,
+                                                 BK_,
+                                                 WM_,
+                                                 WN_,
+                                                 MFirst_,
+                                                 Aligned_,
+                                                 Peeled_,
+                                                 BatchedEpi_,
+                                                 MinBlocks_,
+                                                 CopyArg_,
+                                                 MGroup_>;
 
-using RawM64N256 = GroupedInt8NtWaspSmallMProblem<
-    /* Transpose = */ false,
-    /* ConsumerSplit = */ 8,
-    /* MGroup = */ 1,
-    /* AReadBatch = */ 2,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset,
-    /* ConsumerWaves = */ 8>;
+    template <int Rows_,
+              bool Transpose_     = false,
+              int Split_          = 8,
+              int Group_          = 4,
+              int Batch_          = 4,
+              bool Prefetch_      = true,
+              bool OneBarrier_    = true,
+              int RecordCap_      = 0,
+              bool EarlyB_        = false,
+              int BAddress_       = int8_nt_b_address::IndexedRecord,
+              int ConsumerWaves_  = 8,
+              bool MaskInactiveN_ = false>
+    using GroupedInt8NtWaspCoreProblem = WaspCoreProblem<Rows_,
+                                                         Transpose_,
+                                                         Split_,
+                                                         Group_,
+                                                         Batch_,
+                                                         Prefetch_,
+                                                         OneBarrier_,
+                                                         RecordCap_,
+                                                         EarlyB_,
+                                                         BAddress_,
+                                                         ConsumerWaves_,
+                                                         MaskInactiveN_>;
 
-using RawM64N64 = GroupedInt8NtWaspSmallMProblem<
-    /* Transpose = */ false,
-    /* ConsumerSplit = */ 2,
-    /* MGroup = */ 1,
-    /* AReadBatch = */ 2,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset,
-    /* ConsumerWaves = */ 2>;
+    using RawAlignedM16N32K512 =
+        TileProblem<16, 32, 512, 1, 2, false, true, true, true, 2, true>;
+    using RawM32N64K256W4 =
+        TileProblem<32, 64, 256, 2, 2, false, true, true, true, 2, true>;
+    using RawTransposeM256N256 = GroupedInt8NtWaspCachedProblem<
+        true, 8, 4, 4, true, true, 0, false, int8_nt_b_address::ByteOffset, InDataType_>;
+    using RawTransposeM256N256Record1024 = GroupedInt8NtWaspCachedProblem<
+        true, 8, 4, 4, true, true, 1024, false, int8_nt_b_address::ByteOffset, InDataType_>;
+    using RawM256N256 = GroupedInt8NtWaspCachedProblem<
+        false, 8, 4, 4, true, true, 0, false, int8_nt_b_address::ByteOffset, InDataType_>;
+    using RawM128N256 = GroupedInt8NtWaspSplitMProblem<
+        false, 8, 4, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 8, InDataType_>;
+    using RawM128N128 = GroupedInt8NtWaspSplitMProblem<
+        false, 4, 1, 4, true, true, 0, false, int8_nt_b_address::ByteOffset, 4, InDataType_>;
+    using RawM64N256 = GroupedInt8NtWaspSmallMProblem<
+        false, 8, 1, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 8, InDataType_>;
+    using RawM64N64 = GroupedInt8NtWaspSmallMProblem<
+        false, 2, 1, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 2, InDataType_>;
+    using RawM32N256 = GroupedInt8NtWaspM32Problem<
+        false, 8, 1, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 8, InDataType_>;
+    using RawM32N64 = GroupedInt8NtWaspM32Problem<
+        false, 2, 1, 1, true, true, 0, false, int8_nt_b_address::ByteOffset, 2, InDataType_>;
+    using RawM256N384 = GroupedInt8NtWaspPublicWideNProblem<
+        false, 12, 4, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 12, InDataType_>;
 
-using RawM32N256 = GroupedInt8NtWaspM32Problem<
-    /* Transpose = */ false,
-    /* ConsumerSplit = */ 8,
-    /* MGroup = */ 1,
-    /* AReadBatch = */ 2,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset,
-    /* ConsumerWaves = */ 8>;
+    template <bool BFloat>
+    using RawPairedM256N384Problem = std::conditional_t<
+        BFloat,
+        GroupedInt8NtWaspRawMaskedPrefetchProblem<2, false, false, false, false, InDataType_>,
+        RawM256N384>;
 
-using RawM32N64 = GroupedInt8NtWaspM32Problem<
-    /* Transpose = */ false,
-    /* ConsumerSplit = */ 2,
-    /* MGroup = */ 1,
-    /* AReadBatch = */ 1,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset,
-    /* ConsumerWaves = */ 2>;
+    using ScaledRawM256N384MaskedM4 =
+        GroupedInt8NtWaspRawMaskedPrefetchProblem<4, false, false, false, false, InDataType_>;
+    using ScaledRawM256N384MaskedM4Lds =
+        GroupedInt8NtWaspRawMaskedPrefetchProblem<4, false, false, true, false, InDataType_>;
+    using ScaledRawM256N384MaskedM8 =
+        GroupedInt8NtWaspRawMaskedPrefetchProblem<8, true, true, false, false, InDataType_>;
+    using ScaledRawM256N384MaskedM16 =
+        GroupedInt8NtWaspRawMaskedPrefetchProblem<8, false, false, true, false, InDataType_>;
+    using ScaledRawM256N384MaskedM4NoSnake =
+        GroupedInt8NtWaspRawMaskedPrefetchProblem<4, false, false, true, true, InDataType_>;
+    using RawTransM384N256 =
+        GroupedInt8NtWaspTransWideProblem<8, true, false, InDataType_>;
+    using RawTransM384N256Snake =
+        GroupedInt8NtWaspTransWideProblem<8, true, true, InDataType_>;
 
-using RawM256N384 = GroupedInt8NtWaspPublicWideNProblem<
-    /* Transpose = */ false,
-    /* ConsumerSplit = */ 12,
-    /* MGroup = */ 4,
-    /* AReadBatch = */ 2,
-    /* APrefetch = */ true,
-    /* OneBarrier = */ true,
-    /* RecordCap = */ 0,
-    /* EarlyB = */ false,
-    /* BAddress = */ int8_nt_b_address::ByteOffset,
-    /* ConsumerWaves = */ 12>;
+    using DefaultFallbackTileProblem =
+        TileProblem<16, 64, 128, 1, 2, false, false, true, true, 2, true>;
+    using DirectSmallMTileProblem =
+        TileProblem<16, 32, 512, 1, 2, false, false, true, true, 2, true>;
+};
 
+namespace int8_nt_instances {
+using DefaultInt8                    = W8a8NtInstances<int8_t>;
+using RawAlignedM16N32K512           = DefaultInt8::RawAlignedM16N32K512;
+using RawM32N64K256W4                = DefaultInt8::RawM32N64K256W4;
+using RawTransposeM256N256           = DefaultInt8::RawTransposeM256N256;
+using RawTransposeM256N256Record1024 = DefaultInt8::RawTransposeM256N256Record1024;
+using RawM256N256                    = DefaultInt8::RawM256N256;
+using RawM128N256                    = DefaultInt8::RawM128N256;
+using RawM128N128                    = DefaultInt8::RawM128N128;
+using RawM64N256                     = DefaultInt8::RawM64N256;
+using RawM64N64                      = DefaultInt8::RawM64N64;
+using RawM32N256                     = DefaultInt8::RawM32N256;
+using RawM32N64                      = DefaultInt8::RawM32N64;
+using RawM256N384                    = DefaultInt8::RawM256N384;
 template <bool BFloat>
-using RawPairedM256N384Problem =
-    std::conditional_t<BFloat,
-                       GroupedInt8NtWaspRawMaskedPrefetchProblem<2, false, false, false>,
-                       RawM256N384>;
+using RawPairedM256N384Problem       = DefaultInt8::RawPairedM256N384Problem<BFloat>;
+using ScaledRawM256N384MaskedM4      = DefaultInt8::ScaledRawM256N384MaskedM4;
+using ScaledRawM256N384MaskedM4Lds   = DefaultInt8::ScaledRawM256N384MaskedM4Lds;
+using ScaledRawM256N384MaskedM8      = DefaultInt8::ScaledRawM256N384MaskedM8;
+using ScaledRawM256N384MaskedM16     = DefaultInt8::ScaledRawM256N384MaskedM16;
+using ScaledRawM256N384MaskedM4NoSnake = DefaultInt8::ScaledRawM256N384MaskedM4NoSnake;
+using RawTransM384N256               = DefaultInt8::RawTransM384N256;
+using RawTransM384N256Snake          = DefaultInt8::RawTransM384N256Snake;
+using DefaultFallbackTileProblem     = DefaultInt8::DefaultFallbackTileProblem;
+using DirectSmallMTileProblem        = DefaultInt8::DirectSmallMTileProblem;
+} // namespace int8_nt_instances
 
-using ScaledRawM256N384MaskedM4 = GroupedInt8NtWaspRawMaskedPrefetchProblem<4, false, false>;
-using ScaledRawM256N384MaskedM4Lds = GroupedInt8NtWaspRawMaskedPrefetchProblem<4, false, false, true>;
-using ScaledRawM256N384MaskedM8 = GroupedInt8NtWaspRawMaskedPrefetchProblem<8, true, true>;
-using ScaledRawM256N384MaskedM16 = GroupedInt8NtWaspRawMaskedPrefetchProblem<8, false, false, true>;
-using ScaledRawM256N384MaskedM4NoSnake =
-    GroupedInt8NtWaspRawMaskedPrefetchProblem<4, false, false, true, true>;
-using RawTransM384N256 = GroupedInt8NtWaspTransWideProblem<8, true>;
-using RawTransM384N256Snake = GroupedInt8NtWaspTransWideProblem<8, true, true>;
-
-// -----------------------------------------------------------------------------
-// 2. Shared tile instance definitions
-// -----------------------------------------------------------------------------
-using DefaultFallbackTileProblem = GroupedInt8NtTileProblem<
-    /* BlockM = */ 16,
-    /* BlockN = */ 64,
-    /* BlockK = */ 128,
-    /* WavesM = */ 1,
-    /* WavesN = */ 2,
-    /* MFirst = */ false,
-    /* Aligned = */ false,
-    /* PeelKLoop = */ true,
-    /* BatchedEpilogue = */ true,
-    /* MinBlocks = */ 2,
-    /* CopyArgs = */ true>;
-using DirectSmallMTileProblem = GroupedInt8NtTileProblem<
-    /* BlockM = */ 16,
-    /* BlockN = */ 32,
-    /* BlockK = */ 512,
-    /* WavesM = */ 1,
-    /* WavesN = */ 2,
-    /* MFirst = */ false,
-    /* Aligned = */ false,
-    /* PeelKLoop = */ true,
-    /* BatchedEpilogue = */ true,
-    /* MinBlocks = */ 2,
-    /* CopyArgs = */ true>;
-
-} // namespace ck_tile::int8_nt_instances
+} // namespace ck_tile

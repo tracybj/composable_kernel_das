@@ -10,13 +10,13 @@
 
 namespace ck_tile {
 
-template <index_t Rows>
+template <index_t Rows, typename AccScalar = int32_t>
 struct Int8WaspAccTileCore
 {
     static constexpr index_t kMIters = Rows / 16;
     static constexpr index_t kNIters = 2;
 
-    using acc_vec_t = int32_t __attribute__((ext_vector_type(4)));
+    using acc_vec_t = AccScalar __attribute__((ext_vector_type(4)));
     acc_vec_t v[kMIters * kNIters];
 };
 
@@ -79,6 +79,40 @@ CK_TILE_DEVICE frag_c_t mmac_i8(const frag_a_t& a, const frag_a_t& b, const frag
     frag_c_t out = c;
     asm volatile("v_mmac_i32_16x16x32_i8 %0, %1, %2, %0" : "+v"(out) : "v"(a), "v"(b) : "memory");
     return out;
+}
+
+template <typename InDataType, typename AccVec>
+CK_TILE_DEVICE AccVec mmac_w8a8(const frag_a_t& a, const frag_a_t& b, const AccVec& c)
+{
+    if constexpr(std::is_same_v<InDataType, int8_t>)
+    {
+        return mmac_i8(a, b, c);
+    }
+    else
+    {
+#if defined(__gfx938__) || defined(__gfx92a__) || defined(__gfx946__)
+        if constexpr(std::is_same_v<InDataType, fp8_t>)
+        {
+#if defined(__gfx938__)
+            return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a, b, c, false, false);
+#else
+            return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a, b, c);
+#endif
+        }
+        else
+        {
+#if defined(__gfx938__)
+            return __builtin_hcu_mmac_f32_16x16x32_bf8_bf8_lit_lts(a, b, c, false, false);
+#else
+            return __builtin_hcu_mmac_f32_16x16x32_bf8_bf8(a, b, c);
+#endif
+        }
+#else
+        (void)a;
+        (void)b;
+        return c;
+#endif
+    }
 }
 
 CK_TILE_DEVICE dword4_t global_load_b128(const void* p)
@@ -329,6 +363,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     using BlockGemmShape = remove_cvref_t<typename Problem::BlockGemmShape>;
     using ADataType      = remove_cvref_t<typename Problem::ADataType>;
     using BDataType      = remove_cvref_t<typename Problem::BDataType>;
+    using AccDataType    = remove_cvref_t<typename Problem::CDataType>;
 
     static constexpr index_t kNumProducerWaves =
         BlockGemmShape::kM <= 64 ? 1 : BlockGemmShape::kM / 64;
@@ -371,7 +406,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
 
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return kWaspLdsBytes; }
 
-    using AccTile = Int8WaspAccTileCore<BlockGemmShape::kM>;
+    using AccTile = Int8WaspAccTileCore<BlockGemmShape::kM, AccDataType>;
 
     static constexpr bool IsWaspPipeline = true;
     static constexpr bool MasksInactiveN = MaskInactiveN;
@@ -548,7 +583,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                         static_for<0, 2, 1>{}([&](auto nn) {
                             constexpr int n = decltype(nn)::value;
                             acc.v[(base_m + i) * 2 + n] =
-                                mmac_i8(a[i].frag[k], b[n].frag[k], acc.v[(base_m + i) * 2 + n]);
+                                mmac_w8a8<ADataType>(a[i].frag[k], b[n].frag[k], acc.v[(base_m + i) * 2 + n]);
                         });
                     });
                 });
@@ -581,7 +616,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                         constexpr int i = decltype(rr)::value;
                         static_for<0, 2, 1>{}([&](auto nn) {
                             constexpr int n             = decltype(nn)::value;
-                            acc.v[(base_m + i) * 2 + n] = mmac_i8(
+                            acc.v[(base_m + i) * 2 + n] = mmac_w8a8<ADataType>(
                                 a[slot][i].frag[k], b[n].frag[k], acc.v[(base_m + i) * 2 + n]);
                         });
                     });
@@ -719,9 +754,9 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                         constexpr int i = decltype(rr)::value;
                         static_for<0, 2, 1>{}([&](auto nn) {
                             constexpr int N             = decltype(nn)::value;
-                            acc.v[(base_m + i) * 2 + N] = mmac_i8(a[slot][i].frag[K],
-                                                                  b[CUR][H][N].frag[K],
-                                                                  acc.v[(base_m + i) * 2 + N]);
+                            acc.v[(base_m + i) * 2 + N] = mmac_w8a8<ADataType>(a[slot][i].frag[K],
+                                                                               b[CUR][H][N].frag[K],
+                                                                               acc.v[(base_m + i) * 2 + N]);
                         });
                     });
                 });

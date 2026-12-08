@@ -25,8 +25,8 @@ struct Int8NNRing4Epilogue
     // One batch of LDS writes may remain outstanding while reading the other.
     static constexpr int PendingWrites = NFragmentsPerBatch * Tile::AccElementsPerLane;
 
-    template <class AccArray>
-    CK_TILE_DEVICE static void run(const Int8NNDecodeArgs& d,
+    template <typename InDataType, class AccArray>
+    CK_TILE_DEVICE static void run(const Int8NNDecodeArgsT<InDataType>& d,
                                    unsigned char* storage,
                                    AccArray& acc,
                                    int mb,
@@ -140,8 +140,8 @@ struct Int8NNDecode64Epilogue
     static constexpr int PackedStoreElements = sizeof(uint64_t) / OutputBytes;
     static constexpr int StoreLanesPerRow = Tile::kWarpN / PackedStoreElements;
 
-    template <class AccArray>
-    CK_TILE_DEVICE static void run(const Int8NNDecodeArgs& d,
+    template <typename InDataType, class AccArray>
+    CK_TILE_DEVICE static void run(const Int8NNDecodeArgsT<InDataType>& d,
                                    unsigned char* storage,
                                    AccArray& acc,
                                    int mb,

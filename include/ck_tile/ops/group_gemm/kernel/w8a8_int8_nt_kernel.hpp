@@ -40,7 +40,8 @@ struct GroupedInt8NtTileKernel
             if(a.M <= 0 || a.N <= 0 || a.K <= 0 || mb >= a.M || nb >= a.N)
                 return;
         using Policy = GroupedInt8NtTilePolicy<P>;
-        __shared__ __align__(16) int8_t smem[Policy::SmemBytes];
+        using InDataType = typename P::ADataType;
+        __shared__ __align__(16) InDataType smem[Policy::SmemBytes];
         typename P::Mmac::CVecType c[P::MR][P::NR]{};
         GroupedInt8NtTilePipeline<P>{}(a, mb, nb, smem, c);
         epi_fn(a, mb, nb, smem, c);
@@ -50,8 +51,9 @@ struct GroupedInt8NtTileKernel
     CK_TILE_DEVICE void operator()(const GemmTransKernelArg* args,
                                    const Int8NtScaleArgs* scales) const
     {
+        using InDataType = typename P::ADataType;
         run_tile(
-            args, [scales](const auto& a, index_t mb, index_t nb, int8_t* smem, const auto& c) {
+            args, [scales](const auto& a, index_t mb, index_t nb, InDataType* smem, const auto& c) {
                 Epilogue{}(a, mb, nb, smem, c, scales[blockIdx.z]);
             });
     }

@@ -22,7 +22,8 @@ constexpr uint32_t Bf16QuietNanBit        = 0x40U;
 template <bool BFloat>
 struct Int8NtDequantConvert
 {
-    CK_TILE_DEVICE static uint16_t run(int32_t value, float combined_scale)
+    template <typename AccScalar>
+    CK_TILE_DEVICE static uint16_t run(AccScalar value, float combined_scale)
     {
         float result = static_cast<float>(value) * combined_scale;
         asm volatile("" : "+v"(result));
@@ -46,7 +47,8 @@ template <bool BFloat>
 struct Int8NtDequantStore
 {
     Int8NtScaleArgs scale;
-    CK_TILE_DEVICE uint16_t convert(int32_t value, index_t row, index_t col) const
+    template <typename AccScalar>
+    CK_TILE_DEVICE uint16_t convert(AccScalar value, index_t row, index_t col) const
     {
         const float sa = scale.a ? scale.a[row * scale.a_stride] : 1.0f;
         const float sb = scale.b ? scale.b[col * scale.b_stride] : 1.0f;
@@ -54,19 +56,21 @@ struct Int8NtDequantStore
         // scales before applying it to the converted integer accumulator.
         return Int8NtDequantConvert<BFloat>::run(value, sa * sb);
     }
+    template <typename AccScalar>
     CK_TILE_DEVICE void
-    one(const UniversalGemmKernelArgs<>& a, index_t row, index_t col, int32_t value) const
+    one(const UniversalGemmKernelArgs<>& a, index_t row, index_t col, AccScalar value) const
     {
         static_cast<uint16_t*>(a.e_ptr)[static_cast<long long>(row) * a.stride_E + col] =
             convert(value, row, col);
     }
+    template <typename AccScalar>
     CK_TILE_DEVICE void four(const UniversalGemmKernelArgs<>& a,
                              index_t row,
                              index_t col,
-                             int32_t r0,
-                             int32_t r1,
-                             int32_t r2,
-                             int32_t r3) const
+                             AccScalar r0,
+                             AccScalar r1,
+                             AccScalar r2,
+                             AccScalar r3) const
     {
         using V        = uint16_t __attribute__((ext_vector_type(4)));
         const float sa =
@@ -103,22 +107,29 @@ struct Int8NtDequantStore
     }
 };
 // Transpose the 4x4 (lane-K-group, accumulator-component) matrix in registers.
-CK_TILE_DEVICE void
-transpose_mmac_4x4(index_t lane, index_t h, int32_t& r0, int32_t& r1, int32_t& r2, int32_t& r3)
+template <typename AccScalar>
+CK_TILE_DEVICE void transpose_mmac_4x4(
+    index_t lane, index_t h, AccScalar& r0, AccScalar& r1, AccScalar& r2, AccScalar& r3)
 {
     const bool b0 = (h & 1) != 0, b1 = (h & 2) != 0;
-    int32_t t0 = __builtin_amdgcn_ds_bpermute((lane ^ 16) * 4, b0 ? r0 : r1),
-            t1 = __builtin_amdgcn_ds_bpermute((lane ^ 16) * 4, b0 ? r2 : r3);
-    r0         = b0 ? t0 : r0;
-    r1         = b0 ? r1 : t0;
-    r2         = b0 ? t1 : r2;
-    r3         = b0 ? r3 : t1;
-    t0         = __builtin_amdgcn_ds_bpermute((lane ^ 32) * 4, b1 ? r0 : r2);
-    t1         = __builtin_amdgcn_ds_bpermute((lane ^ 32) * 4, b1 ? r1 : r3);
-    r0         = b1 ? t0 : r0;
-    r2         = b1 ? r2 : t0;
-    r1         = b1 ? t1 : r1;
-    r3         = b1 ? r3 : t1;
+    int32_t i0 = bit_cast<int32_t>(r0), i1 = bit_cast<int32_t>(r1),
+            i2 = bit_cast<int32_t>(r2), i3 = bit_cast<int32_t>(r3);
+    int32_t t0 = __builtin_amdgcn_ds_bpermute((lane ^ 16) * 4, b0 ? i0 : i1),
+            t1 = __builtin_amdgcn_ds_bpermute((lane ^ 16) * 4, b0 ? i2 : i3);
+    i0         = b0 ? t0 : i0;
+    i1         = b0 ? i1 : t0;
+    i2         = b0 ? t1 : i2;
+    i3         = b0 ? i3 : t1;
+    t0         = __builtin_amdgcn_ds_bpermute((lane ^ 32) * 4, b1 ? i0 : i2);
+    t1         = __builtin_amdgcn_ds_bpermute((lane ^ 32) * 4, b1 ? i1 : i3);
+    i0         = b1 ? t0 : i0;
+    i2         = b1 ? i2 : t0;
+    i1         = b1 ? t1 : i1;
+    i3         = b1 ? i3 : t1;
+    r0         = bit_cast<AccScalar>(i0);
+    r1         = bit_cast<AccScalar>(i1);
+    r2         = bit_cast<AccScalar>(i2);
+    r3         = bit_cast<AccScalar>(i3);
 }
 
 namespace int8_nt_paired_fast {
@@ -346,7 +357,7 @@ struct GroupedInt8NtScaledTileEpilogue
     CK_TILE_DEVICE void operator()(const UniversalGemmKernelArgs<>& a,
                                    index_t mb,
                                    index_t nb,
-                                   int8_t* smem,
+                                   typename P::ADataType* smem,
                                    const Acc (&c)[P::MR][P::NR],
                                    Int8NtScaleArgs scale) const
     {
@@ -419,7 +430,7 @@ struct GroupedInt8NtScaledTileEpilogue
                 return;
             }
         }
-        auto* tmp = reinterpret_cast<int32_t*>(smem);
+        auto* tmp = reinterpret_cast<typename P::AccDataType*>(smem);
         const Int8NtDequantStore<BFloat> store{scale};
         if constexpr(Policy::OperandAllocation > 0)
             block_sync_lds();
@@ -449,7 +460,7 @@ struct GroupedInt8NtScaledTileEpilogue
                     if(P::Aligned ||
                        (output_row < a.M && nb + col + Policy::CVectorElements <= a.N))
                     {
-                        const auto v = *reinterpret_cast<const typename P::CopyVector*>(
+                        const auto v = *reinterpret_cast<const typename P::AccCopyVector*>(
                             tmp + lds_row * Policy::CPitch +
                             (col ^ ((lds_row % Policy::CSwizzleRows) * Policy::CVectorElements)));
                         store.four(a, output_row, nb + col, v[0], v[1], v[2], v[3]);
@@ -483,7 +494,7 @@ struct GroupedInt8NtScaledTileEpilogue
                         if(P::Aligned ||
                            (output_row < a.M && nb + col + Policy::CVectorElements <= a.N))
                         {
-                            const auto v = *reinterpret_cast<const typename P::CopyVector*>(
+                            const auto v = *reinterpret_cast<const typename P::AccCopyVector*>(
                                 tmp + lds_row * Policy::CPitch + col);
                             store.four(a, output_row, nb + col, v[0], v[1], v[2], v[3]);
                         }
@@ -748,7 +759,7 @@ struct GroupedInt8NtScaledWaspEpilogue
                             if(base + 4 <= original.N)
                             {
                                 const auto v = tile.v[decltype(i)::value * 2 + decltype(j)::value];
-                                int32_t r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
+                                typename P::AccDataType r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
                                 transpose_mmac_4x4(lane, h, r0, r1, r2, r3);
                                 const auto* sb = sb_vals[decltype(j)::value];
                                 const V out{Int8NtDequantConvert<BFloat>::run(r0, sa * sb[0]),
@@ -815,8 +826,8 @@ CK_TILE_DEVICE uint16_t convert(float result)
         return bit_cast<uint16_t>(type_convert<half_t>(result));
 }
 
-template <bool BFloat>
-CK_TILE_DEVICE uint32_t scale_pair(int32_t first, int32_t second, FloatPair factors)
+template <bool BFloat, typename AccScalar>
+CK_TILE_DEVICE uint32_t scale_pair(AccScalar first, AccScalar second, FloatPair factors)
 {
     const FloatPair values{static_cast<float>(first), static_cast<float>(second)};
     const FloatPair result = multiply(values, factors);
@@ -889,7 +900,7 @@ struct GroupedInt8NtPairedStoreEpilogue
                                    index_t nb,
                                    const Tile& tile,
                                    Int8NtScaleArgs scale,
-                                   int8_t* smem = nullptr) const
+                                   typename Problem::ADataType* smem = nullptr) const
     {
         using namespace int8_nt_paired_store;
         static_assert(!Problem::Transpose);

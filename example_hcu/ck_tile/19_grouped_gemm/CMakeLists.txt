@@ -476,6 +476,24 @@ if(GPU_TARGETS MATCHES "gfx936")
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN=1)
 endif()
 
+if(GPU_TARGETS MATCHES "gfx938|gfx946")
+    set(HCU_GROUPED_GEMM_W8A8_FP8_NN_PROVIDER_MANIFEST
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_w8a8_fp8_nn_device_args_provider_sources.txt)
+    file(STRINGS ${HCU_GROUPED_GEMM_W8A8_FP8_NN_PROVIDER_MANIFEST}
+        HCU_GROUPED_GEMM_W8A8_FP8_NN_PROVIDER_SOURCES REGEX "^[^#].+")
+    add_library(ck_tile_hcu_grouped_gemm_w8a8_fp8_nn STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_W8A8_FP8_NN_PROVIDER_SOURCES})
+    set_target_properties(ck_tile_hcu_grouped_gemm_w8a8_fp8_nn
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(NOT HCU_GROUPED_GEMM_RDC_BUILD)
+        target_compile_options(ck_tile_hcu_grouped_gemm_w8a8_fp8_nn PRIVATE "-fno-gpu-rdc")
+    endif()
+    target_link_libraries(ck_tile_hcu_grouped_gemm_int8
+        PUBLIC ck_tile_hcu_grouped_gemm_w8a8_fp8_nn)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_int8
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_FP8_NN=1)
+endif()
+
 if(GPU_TARGETS MATCHES "gfx936")
     set(HCU_GROUPED_GEMM_W8A8_INT8_NT_PROVIDER_MANIFEST
         ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_w8a8_int8_nt_device_args_provider_sources.txt)
@@ -504,6 +522,37 @@ if(GPU_TARGETS MATCHES "gfx936")
         PUBLIC ck_tile_hcu_grouped_gemm_w8a8_int8_nt)
     target_compile_definitions(ck_tile_hcu_grouped_gemm_int8
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT=1)
+endif()
+
+
+if(GPU_TARGETS MATCHES "gfx938|gfx946")
+    set(HCU_GROUPED_GEMM_W8A8_FP8_NT_PROVIDER_MANIFEST
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_w8a8_fp8_nt_device_args_provider_sources.txt)
+    file(STRINGS ${HCU_GROUPED_GEMM_W8A8_FP8_NT_PROVIDER_MANIFEST}
+        HCU_GROUPED_GEMM_W8A8_FP8_NT_PROVIDER_SOURCES REGEX "^[^#].+")
+    set_source_files_properties(${HCU_GROUPED_GEMM_W8A8_FP8_NT_PROVIDER_SOURCES}
+        PROPERTIES LANGUAGE CXX)
+    add_library(ck_tile_hcu_grouped_gemm_w8a8_fp8_nt STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_W8A8_FP8_NT_PROVIDER_SOURCES})
+    target_include_directories(ck_tile_hcu_grouped_gemm_w8a8_fp8_nt
+        PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_w8a8_fp8_nt
+        PRIVATE CK_ENABLE_INT8 CK_EXPERIMENTAL_BIT_INT_EXTENSION)
+    target_compile_options(ck_tile_hcu_grouped_gemm_w8a8_fp8_nt
+        PRIVATE
+            -Wno-global-constructors
+            -Wno-switch-enum
+            -Wno-undefined-reinterpret-cast
+            -Wno-sign-compare
+            -Wno-unused-parameter
+            "SHELL: -mllvm -support-768-vgprs=true")
+    ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_w8a8_fp8_nt)
+    set_target_properties(ck_tile_hcu_grouped_gemm_w8a8_fp8_nt
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(ck_tile_hcu_grouped_gemm_int8
+        PUBLIC ck_tile_hcu_grouped_gemm_w8a8_fp8_nt)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_int8
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_FP8_NT=1)
 endif()
 
 add_library(ck_tile_hcu_grouped_gemm INTERFACE)
@@ -730,6 +779,29 @@ add_test(NAME tile_example_grouped_gemm_w8a8_int8_nt_selector_test
     COMMAND $<TARGET_FILE:tile_example_grouped_gemm_w8a8_int8_nt_selector_test>)
 set_tests_properties(tile_example_grouped_gemm_w8a8_int8_nt_selector_test
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;w8a8_int8_nt;selector")
+add_executable(tile_example_grouped_gemm_w8a8_fp8_selector_test EXCLUDE_FROM_ALL
+    tests/grouped_gemm_w8a8_fp8_selector_test.cpp)
+add_test(NAME tile_example_grouped_gemm_w8a8_fp8_selector_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_w8a8_fp8_selector_test>)
+set_tests_properties(tile_example_grouped_gemm_w8a8_fp8_selector_test
+    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;w8a8_fp8;selector")
+
+add_executable(tile_example_grouped_gemm_w8a8_fp8_capi_test EXCLUDE_FROM_ALL
+    tests/grouped_gemm_w8a8_fp8_capi_test.cpp)
+target_link_libraries(tile_example_grouped_gemm_w8a8_fp8_capi_test
+    PRIVATE ck_tile_hcu_grouped_gemm_int8)
+if(TARGET ck_tile_hcu_grouped_gemm_w8a8_fp8_nn)
+    target_compile_definitions(tile_example_grouped_gemm_w8a8_fp8_capi_test
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_FP8_NN=1)
+endif()
+if(TARGET ck_tile_hcu_grouped_gemm_w8a8_fp8_nt)
+    target_compile_definitions(tile_example_grouped_gemm_w8a8_fp8_capi_test
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_FP8_NT=1)
+endif()
+add_test(NAME tile_example_grouped_gemm_w8a8_fp8_capi_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_w8a8_fp8_capi_test>)
+set_tests_properties(tile_example_grouped_gemm_w8a8_fp8_capi_test
+    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;w8a8_fp8;capi;selector")
 
 add_executable(tile_example_grouped_gemm_benchmark EXCLUDE_FROM_ALL
     benchmarks/grouped_gemm_benchmark.cpp)

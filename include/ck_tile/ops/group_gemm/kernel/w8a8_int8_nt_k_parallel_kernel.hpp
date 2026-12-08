@@ -3,10 +3,11 @@
 #include "ck_tile/ops/group_gemm/pipeline/w8a8_int8_nt_problem.hpp"
 #include "ck_tile/ops/group_gemm/epilogue/w8a8_int8_nt_epilogue.hpp"
 namespace ck_tile {
-struct Int8NtKParallelArgs
+template <typename InDataType = int8_t>
+struct Int8NtKParallelArgsT
 {
-    const int8_t* a;
-    const int8_t* b;
+    const InDataType* a;
+    const InDataType* b;
     void* c;
     const float* scale_a;
     const float* scale_b;
@@ -14,13 +15,22 @@ struct Int8NtKParallelArgs
     int stride_a, stride_b, stride_c;
     int scale_a_stride, scale_b_stride;
 };
+using Int8NtKParallelArgs = Int8NtKParallelArgsT<int8_t>;
 } // namespace ck_tile
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
 namespace ck_tile {
-template <int Waves_, int Cols_>
+template <int Waves_, int Cols_, typename InDataType_ = int8_t>
 struct Int8NtKParallelProblem
 {
-    using Mmac                            = WarpGemmAttributeMmacImplI8I8I32M16N16K32;
+    using InDataType = InDataType_;
+    using AccScalar =
+        std::conditional_t<std::is_same_v<InDataType_, int8_t>, int32_t, float>;
+    using Mmac = std::conditional_t<
+        std::is_same_v<InDataType_, int8_t>,
+        WarpGemmAttributeMmacImplI8I8I32M16N16K32,
+        std::conditional_t<std::is_same_v<InDataType_, fp8_t>,
+                           WarpGemmAttributeMmacImpl_f32_16x16x32_fp8_fp8,
+                           WarpGemmAttributeMmacImpl_f32_16x16x32_bf8_bf8>>;
     using InputVector                     = ext_vector_t<int32_t, 4>;
     static constexpr int WaveSize         = 64;
     static constexpr int InputVectorBytes = sizeof(InputVector);
@@ -39,7 +49,7 @@ struct Int8NtKParallelPipeline
     using H   = typename P::Mmac::AVecType;
     using Acc = typename P::Mmac::CVecType;
     CK_TILE_DEVICE void
-    operator()(const Int8NtKParallelArgs& a, int nb, Acc (&c)[Rows][P::Cols]) const
+    operator()(const Int8NtKParallelArgsT<typename P::InDataType>& a, int nb, Acc (&c)[Rows][P::Cols]) const
     {
         int tid = get_thread_id();
         for(int kb = 0; kb < a.k; kb += P::KSpan)
@@ -72,15 +82,16 @@ template <class P, int Rows, bool BFloat>
 struct Int8NtKParallelEpilogue
 {
     using Acc = typename P::Mmac::CVecType;
-    CK_TILE_DEVICE void operator()(const Int8NtKParallelArgs& a,
+    using AccScalar = typename P::AccScalar;
+    CK_TILE_DEVICE void operator()(const Int8NtKParallelArgsT<typename P::InDataType>& a,
                                    int nb,
                                    const Acc (&c)[Rows][P::Cols],
-                                   int32_t* partial) const
+                                   AccScalar* partial) const
     {
         const int tid = get_thread_id(), lane = tid % P::WaveSize, wave = tid / P::WaveSize;
         static_for<0, Rows, 1>{}([&](auto r) {
             static_for<0, P::Cols, 1>{}([&](auto j) {
-                int32_t sum = 0;
+                AccScalar sum = 0;
                 static_for<0, P::AccElements, 1>{}([&](auto v) {
                     constexpr int vi = decltype(v)::value;
                     if(lane % P::MmacRows == lane / P::MmacRows + vi * P::AccElements)
@@ -96,7 +107,7 @@ struct Int8NtKParallelEpilogue
         if(tid < Rows * P::Cols)
         {
             const int r = tid / P::Cols, col = nb + tid % P::Cols;
-            int32_t sum = 0;
+            AccScalar sum = 0;
             for(int w = 0; w < P::Waves; ++w)
                 sum += partial[tid * P::Waves + w];
             if(col < a.n)
@@ -109,15 +120,16 @@ struct Int8NtKParallelEpilogue
         }
     }
 };
-template <int Rows, bool BFloat>
+template <int Rows, bool BFloat, typename InDataType = int8_t>
 struct GroupedInt8NtScaledKParallelKernel
 {
-    CK_TILE_DEVICE static void run_group(Int8NtKParallelArgs a)
+    CK_TILE_DEVICE static void run_group(Int8NtKParallelArgsT<InDataType> a)
     {
-        using P      = Int8NtKParallelProblem<8, 4>;
-        const int nb = blockIdx.x * P::Cols;
+        using P         = Int8NtKParallelProblem<8, 4, InDataType>;
+        using AccScalar = typename P::AccScalar;
+        const int nb    = blockIdx.x * P::Cols;
         typename P::Mmac::CVecType c[Rows][P::Cols]{};
-        __shared__ int32_t partial[Rows * P::Cols * P::Waves];
+        __shared__ AccScalar partial[Rows * P::Cols * P::Waves];
         Int8NtKParallelPipeline<P, Rows>{}(a, nb, c);
         Int8NtKParallelEpilogue<P, Rows, BFloat>{}(a, nb, c, partial);
     }
@@ -127,8 +139,8 @@ struct GroupedInt8NtScaledKParallelKernel
     {
         const auto& arg   = args[blockIdx.z].group_karg;
         const auto& scale = scales[blockIdx.z];
-        const Int8NtKParallelArgs group{static_cast<const int8_t*>(arg.as_ptr[0]),
-                                        static_cast<const int8_t*>(arg.bs_ptr[0]),
+        const Int8NtKParallelArgsT<InDataType> group{static_cast<const InDataType*>(arg.as_ptr[0]),
+                                                   static_cast<const InDataType*>(arg.bs_ptr[0]),
                                         arg.e_ptr,
                                         scale.a,
                                         scale.b,

@@ -6,6 +6,7 @@ template <class P, class Policy = GroupedInt8NtTilePolicy<P>>
 struct GroupedInt8NtTilePipeline
 {
     using Mmac = typename P::Mmac;
+    using InDataType = typename P::ADataType;
     using Copy = typename P::CopyVector;
     using Acc  = typename Mmac::CVecType;
     using Rsrc = int32_t __attribute__((ext_vector_type(4)));
@@ -68,7 +69,7 @@ struct GroupedInt8NtTilePipeline
             if(row < P::BM &&
                (P::Aligned || (mb + row < arg.M && kb + ko + P::InputVectorBytes <= arg.K)))
                 v.a[j] = *reinterpret_cast<const Copy*>(
-                    static_cast<const int8_t*>(arg.as_ptr[0]) +
+                    static_cast<const InDataType*>(arg.as_ptr[0]) +
                     static_cast<long long>(mb + row) * arg.stride_As[0] + kb + ko);
         });
         static_for<0, Policy::BVectors, 1>{}([&](auto i) {
@@ -78,13 +79,13 @@ struct GroupedInt8NtTilePipeline
             if(row < P::BN &&
                (P::Aligned || (nb + row < arg.N && kb + ko + P::InputVectorBytes <= arg.K)))
                 v.b[j] = *reinterpret_cast<const Copy*>(
-                    static_cast<const int8_t*>(arg.bs_ptr[0]) +
+                    static_cast<const InDataType*>(arg.bs_ptr[0]) +
                     static_cast<long long>(nb + row) * arg.stride_Bs[0] + kb + ko);
         });
         return v;
     }
 
-    CK_TILE_DEVICE void Stage(const GlobalTile& v, int8_t* smem) const
+    CK_TILE_DEVICE void Stage(const GlobalTile& v, InDataType* smem) const
     {
         const index_t tid = get_thread_id();
         static_for<0, Policy::AVectors, 1>{}([&](auto i) {
@@ -108,7 +109,7 @@ struct GroupedInt8NtTilePipeline
         });
     }
 
-    CK_TILE_DEVICE void StageFast(const GlobalTile& v, int8_t* smem) const
+    CK_TILE_DEVICE void StageFast(const GlobalTile& v, InDataType* smem) const
     {
         const uint32_t tid   = static_cast<uint32_t>(get_thread_id());
         const uint32_t row0  = tid / VecsPerRow;
@@ -116,7 +117,7 @@ struct GroupedInt8NtTilePipeline
         if constexpr(FastXorSwizzle && (RowsPerStep % 8 == 0))
         {
             const uint32_t ko_swz = (col16 ^ (row0 & 7u)) * P::InputVectorBytes;
-            int8_t* const sbase   = smem + row0 * SwzPitch + ko_swz;
+            InDataType* const sbase   = smem + row0 * SwzPitch + ko_swz;
             static_for<0, ActiveALoads, 1>{}([&](auto i) {
                 constexpr index_t j   = decltype(i)::value;
                 constexpr index_t rem = TotalFastLoads - 1 - j;
@@ -138,9 +139,9 @@ struct GroupedInt8NtTilePipeline
         }
         else if constexpr(FastXorSwizzle && (RowsPerStep == 4))
         {
-            int8_t* const sbase0 =
+            InDataType* const sbase0 =
                 smem + row0 * SwzPitch + ((col16 ^ (row0 & 7u)) * P::InputVectorBytes);
-            int8_t* const sbase1 =
+            InDataType* const sbase1 =
                 smem + row0 * SwzPitch + ((col16 ^ ((row0 + 4u) & 7u)) * P::InputVectorBytes);
             static_for<0, ActiveALoads, 1>{}([&](auto i) {
                 constexpr index_t j   = decltype(i)::value;
@@ -149,7 +150,7 @@ struct GroupedInt8NtTilePipeline
                     asm volatile("s_waitcnt vmcnt(%0)" : : "n"(rem) : "memory");
                 else
                     asm volatile("s_waitcnt vmcnt(15)" ::: "memory");
-                int8_t* const sb = (j & 1) ? sbase1 : sbase0;
+                InDataType* const sb = (j & 1) ? sbase1 : sbase0;
                 *reinterpret_cast<Copy*>(sb + j * RowsPerStep * SwzPitch) = v.a[j];
             });
             static_for<0, ActiveBLoads, 1>{}([&](auto i) {
@@ -159,14 +160,14 @@ struct GroupedInt8NtTilePipeline
                     asm volatile("s_waitcnt vmcnt(%0)" : : "n"(rem) : "memory");
                 else
                     asm volatile("s_waitcnt vmcnt(15)" ::: "memory");
-                int8_t* const sb = (j & 1) ? sbase1 : sbase0;
+                InDataType* const sb = (j & 1) ? sbase1 : sbase0;
                 *reinterpret_cast<Copy*>(sb + SwzBOffset + j * RowsPerStep * SwzPitch) = v.b[j];
             });
         }
         else
         {
             const uint32_t ko   = col16 * P::InputVectorBytes;
-            int8_t* const sbase = smem + row0 * Policy::OperandPitch + ko;
+            InDataType* const sbase = smem + row0 * Policy::OperandPitch + ko;
             static_for<0, ActiveALoads, 1>{}([&](auto i) {
                 constexpr index_t j   = decltype(i)::value;
                 constexpr index_t rem = TotalFastLoads - 1 - j;
@@ -189,7 +190,7 @@ struct GroupedInt8NtTilePipeline
         }
     }
 
-    CK_TILE_DEVICE void ComputeFast(const int8_t* smem, Acc (&c)[P::MR][P::NR]) const
+    CK_TILE_DEVICE void ComputeFast(const InDataType* smem, Acc (&c)[P::MR][P::NR]) const
     {
         if constexpr(!FastXorSwizzle)
         {
@@ -207,16 +208,16 @@ struct GroupedInt8NtTilePipeline
         const uint32_t ko1         = ((q + 4u) ^ r7) * P::InputVectorBytes;
         const uint32_t a_row0      = wm * (P::BM / P::WM) + (lane % P::MmacRows);
         const uint32_t b_row0      = wn * (P::BN / P::WN) + (lane % P::MmacCols);
-        const int8_t* const a_sm0  = smem + a_row0 * SwzPitch + ko0;
-        const int8_t* const a_sm1  = smem + a_row0 * SwzPitch + ko1;
-        const int8_t* const b_sm0  = smem + SwzBOffset + b_row0 * SwzPitch + ko0;
-        const int8_t* const b_sm1  = smem + SwzBOffset + b_row0 * SwzPitch + ko1;
+        const InDataType* const a_sm0  = smem + a_row0 * SwzPitch + ko0;
+        const InDataType* const a_sm1  = smem + a_row0 * SwzPitch + ko1;
+        const InDataType* const b_sm0  = smem + SwzBOffset + b_row0 * SwzPitch + ko0;
+        const InDataType* const b_sm1  = smem + SwzBOffset + b_row0 * SwzPitch + ko1;
         static_for<0, P::BK, 2 * P::MmacK>{}([&](auto kk) {
             constexpr index_t k_base   = decltype(kk)::value;
             constexpr index_t k_high   = k_base & ~index_t(127);
             constexpr bool odd_half    = ((k_base / 64) & 1) != 0;
-            const int8_t* const a_smem = odd_half ? a_sm1 : a_sm0;
-            const int8_t* const b_smem = odd_half ? b_sm1 : b_sm0;
+            const InDataType* const a_smem = odd_half ? a_sm1 : a_sm0;
+            const InDataType* const b_smem = odd_half ? b_sm1 : b_sm0;
             OperandPair av[P::MR];
             OperandPair bv[P::NR];
             static_for<0, P::MR, 1>{}([&](auto i) {
@@ -242,15 +243,15 @@ struct GroupedInt8NtTilePipeline
         });
     }
 
-    CK_TILE_DEVICE void Compute(const int8_t* smem, Acc (&c)[P::MR][P::NR]) const
+    CK_TILE_DEVICE void Compute(const InDataType* smem, Acc (&c)[P::MR][P::NR]) const
     {
         const index_t lane = get_thread_id() % P::WaveSize, wave = get_thread_id() / P::WaveSize;
         const index_t wm = wave / P::WN, wn = wave % P::WN,
                       ko = (lane / P::MmacRows) * P::InputVectorBytes;
         const uint32_t a_row0      = static_cast<uint32_t>(wm * (P::BM / P::WM) + lane % P::MmacRows);
         const uint32_t b_row0      = static_cast<uint32_t>(wn * (P::BN / P::WN) + lane % P::MmacCols);
-        const int8_t* const a_smem = smem + a_row0 * Policy::OperandPitch + ko;
-        const int8_t* const b_smem = smem + Policy::BPitchOffset + b_row0 * Policy::OperandPitch + ko;
+        const InDataType* const a_smem = smem + a_row0 * Policy::OperandPitch + ko;
+        const InDataType* const b_smem = smem + Policy::BPitchOffset + b_row0 * Policy::OperandPitch + ko;
         static_for<0, P::BK, 2 * P::MmacK>{}([&](auto kk) {
             constexpr index_t k_base = decltype(kk)::value;
             OperandPair av[P::MR];
@@ -281,7 +282,7 @@ struct GroupedInt8NtTilePipeline
     CK_TILE_DEVICE void operator()(const UniversalGemmKernelArgs<>& arg,
                                    index_t mb,
                                    index_t nb,
-                                   int8_t* smem,
+                                   InDataType* smem,
                                    Acc (&c)[P::MR][P::NR]) const
     {
         if constexpr(P::Peeled && P::Aligned && (P::Threads % VecsPerRow == 0) &&
@@ -297,10 +298,10 @@ struct GroupedInt8NtTilePipeline
                 const uint32_t ko   = (tid % VecsPerRow) * P::InputVectorBytes;
                 const uint32_t as   = static_cast<uint32_t>(arg.stride_As[0]);
                 const uint32_t bs   = static_cast<uint32_t>(arg.stride_Bs[0]);
-                const Rsrc a_rsrc   = make_rsrc(static_cast<const int8_t*>(arg.as_ptr[0]) +
+                const Rsrc a_rsrc   = make_rsrc(static_cast<const InDataType*>(arg.as_ptr[0]) +
                                                   static_cast<long long>(mb) * arg.stride_As[0],
                                               static_cast<uint32_t>(a_bytes));
-                const Rsrc b_rsrc   = make_rsrc(static_cast<const int8_t*>(arg.bs_ptr[0]) +
+                const Rsrc b_rsrc   = make_rsrc(static_cast<const InDataType*>(arg.bs_ptr[0]) +
                                                   static_cast<long long>(nb) * arg.stride_Bs[0],
                                               static_cast<uint32_t>(b_bytes));
                 uint32_t a_off[ActiveALoads];
@@ -370,11 +371,11 @@ struct GroupedInt8NtTilePipeline
                 GlobalTile next{};
                 if(kb + P::BK < arg.K)
                     next = Load(arg, mb, nb, kb + P::BK);
-                int8_t* current_smem = smem;
+                InDataType* current_smem = smem;
                 Compute(current_smem, c);
                 if(kb + P::BK < arg.K)
                 {
-                    int8_t* next_smem = smem;
+                    InDataType* next_smem = smem;
                     block_sync_lds();
                     Stage(next, next_smem);
                     block_sync_lds();
@@ -383,6 +384,6 @@ struct GroupedInt8NtTilePipeline
         }
     }
 
-    CK_TILE_DEVICE static int8_t* next_smem_alias(int8_t* smem) { return smem; }
+    CK_TILE_DEVICE static InDataType* next_smem_alias(InDataType* smem) { return smem; }
 };
 } // namespace ck_tile
