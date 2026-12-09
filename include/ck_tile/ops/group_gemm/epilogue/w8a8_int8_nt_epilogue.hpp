@@ -606,6 +606,14 @@ struct GroupedInt8NtScaledWaspEpilogue
             }
 
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#pragma unroll
+            for(int i = 0; i < P::BM / 16; ++i)
+                asm volatile("" : "+v"(b_s[i]) :: "memory");
+#pragma unroll
+            for(int j = 0; j < 2; ++j)
+#pragma unroll
+                for(int k = 0; k < 4; ++k)
+                    asm volatile("" : "+v"(a_s[j][k]) :: "memory");
 
             if(__builtin_expect(full_m && full_n, 1))
             {
@@ -724,6 +732,14 @@ struct GroupedInt8NtScaledWaspEpilogue
             }
 
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#pragma unroll
+            for(int i = 0; i < P::BM / 16; ++i)
+                asm volatile("" : "+v"(sa_vals[i]) :: "memory");
+#pragma unroll
+            for(int j = 0; j < 2; ++j)
+#pragma unroll
+                for(int k = 0; k < 4; ++k)
+                    asm volatile("" : "+v"(sb_vals[j][k]) :: "memory");
 
             using V = uint16_t __attribute__((ext_vector_type(4)));
             if(__builtin_expect(full_m && full_n, 1))
@@ -735,7 +751,7 @@ struct GroupedInt8NtScaledWaspEpilogue
                     static_for<0, 2, 1>{}([&](auto j) {
                         const index_t base = nb + consumer * 32 + decltype(j)::value * 16 + h * 4;
                         const auto v       = tile.v[decltype(i)::value * 2 + decltype(j)::value];
-                        int32_t r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
+                        typename P::AccDataType r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
                         transpose_mmac_4x4(lane, h, r0, r1, r2, r3);
                         const auto* sb = sb_vals[decltype(j)::value];
                         const V out{Int8NtDequantConvert<BFloat>::run(r0, sa * sb[0]),
@@ -976,6 +992,14 @@ struct GroupedInt8NtPairedStoreEpilogue
                 });
             }
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#pragma unroll
+            for(int i = 0; i < Problem::BM / 16; ++i)
+                asm volatile("" : "+v"(a_tokens[i]) :: "memory");
+#pragma unroll
+            for(int p = 0; p < 4; ++p)
+            {
+                asm volatile("" : "+v"(left[p]), "+v"(right[p]) :: "memory");
+            }
 
             auto make_block_factors = [&](int blk_idx, FloatPair (&out_factors)[4])
                 __attribute__((always_inline)) {

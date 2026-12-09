@@ -778,7 +778,7 @@ CK_TILE_HOST_DEVICE float bf8_to_float_raw(bf8_raw_t x)
 #if CK_TILE_FP8_CVT_DEVICE
     float fval;
     uint32_t i32val = static_cast<uint32_t>(x);
-    fval = __builtin_hcu_cvt_f32_bf8(i32val, true, 0, 0);
+    fval = __builtin_hcu_cvt_f32_bf8(i32val, false, 0, 0);
     // fval            = __builtin_amdgcn_cvt_f32_bf8(i32val, 0);
     // asm volatile("v_cvt_f32_bf8 %0, %1 src0_sel:BYTE_0" : "=v"(fval) : "v"(i32val));
     return fval;

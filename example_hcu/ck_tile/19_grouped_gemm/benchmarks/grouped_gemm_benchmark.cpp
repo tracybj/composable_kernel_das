@@ -844,7 +844,7 @@ __global__ void gpu_ref_w8a8_kernel(const InType* a,
         if constexpr(std::is_same_v<InType, signed char>)
             partial += static_cast<int64_t>(ag[kk]) * static_cast<int64_t>(bv);
         else
-            partial += static_cast<float>(ag[kk]) * static_cast<float>(bv);
+            partial += ck_tile::type_convert<float>(ag[kk]) * ck_tile::type_convert<float>(bv);
     }
     __shared__ AccT sdata[256];
     sdata[threadIdx.x] = partial;
@@ -1809,8 +1809,8 @@ int run_w8a8_nn_impl(const BenchOptions& opts)
                 {
                     float sum = 0.0f;
                     for(int kk = 0; kk < k; ++kk)
-                        sum += static_cast<float>(a[group * a_stride + row * k + kk]) *
-                               static_cast<float>(
+                        sum += ck_tile::type_convert<float>(a[group * a_stride + row * k + kk]) *
+                               ck_tile::type_convert<float>(
                                    b[group * b_stride + static_cast<size_t>(kk) * n + col]);
                     return sum * scale;
                 }
@@ -2266,8 +2266,8 @@ int run_w8a8_nt_impl(const BenchOptions& opts)
                 {
                     float sum = 0.0f;
                     for(int kk = 0; kk < k; ++kk)
-                        sum += static_cast<float>(a[group * a_stride + row * k + kk]) *
-                               static_cast<float>(
+                        sum += ck_tile::type_convert<float>(a[group * a_stride + row * k + kk]) *
+                               ck_tile::type_convert<float>(
                                    b[group * b_stride + col * k + kk]);
                     return sum * scale;
                 }

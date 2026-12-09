@@ -74,7 +74,11 @@ struct GroupedInt8NtWaspKernel
             for(index_t k = 0; k < a.K; ++k)
             {
                 const long long bo = static_cast<long long>(col) * a.stride_Bs[0] + k;
-                sum += static_cast<AccScalar>(ap[k]) * static_cast<AccScalar>(bp[bo]);
+                if constexpr(std::is_same_v<InDataType, int8_t> ||
+                             std::is_same_v<InDataType, signed char>)
+                    sum += static_cast<AccScalar>(ap[k]) * static_cast<AccScalar>(bp[bo]);
+                else
+                    sum += type_convert<AccScalar>(ap[k]) * type_convert<AccScalar>(bp[bo]);
             }
             store_fn(row, col, sum);
         }

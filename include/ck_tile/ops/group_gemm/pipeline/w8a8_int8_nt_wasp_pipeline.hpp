@@ -81,6 +81,16 @@ CK_TILE_DEVICE frag_c_t mmac_i8(const frag_a_t& a, const frag_a_t& b, const frag
     return out;
 }
 
+template <int N>
+CK_TILE_DEVICE void wasp_mark_stage_ready(stage16_t (&arr)[N])
+{
+#pragma unroll
+    for(int i = 0; i < N; ++i)
+    {
+        asm volatile("" : "+v"(arr[i].d4) :: "memory");
+    }
+}
+
 template <typename InDataType, typename AccVec>
 CK_TILE_DEVICE AccVec mmac_w8a8(const frag_a_t& a, const frag_a_t& b, const AccVec& c)
 {
@@ -91,22 +101,28 @@ CK_TILE_DEVICE AccVec mmac_w8a8(const frag_a_t& a, const frag_a_t& b, const AccV
     else
     {
 #if defined(__gfx938__) || defined(__gfx92a__) || defined(__gfx946__)
+        frag_a_t op0 = a;
+        frag_a_t op1 = b;
+        AccVec acc   = c;
+        asm volatile("" : "+v"(op0), "+v"(op1), "+v"(acc) :: "memory");
         if constexpr(std::is_same_v<InDataType, fp8_t>)
         {
 #if defined(__gfx938__)
-            return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a, b, c, false, false);
+            acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(op0, op1, acc, false, false);
 #else
-            return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a, b, c);
+            acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(op0, op1, acc);
 #endif
         }
         else
         {
 #if defined(__gfx938__)
-            return __builtin_hcu_mmac_f32_16x16x32_bf8_bf8_lit_lts(a, b, c, false, false);
+            acc = __builtin_hcu_mmac_f32_16x16x32_bf8_bf8_lit_lts(op0, op1, acc, false, false);
 #else
-            return __builtin_hcu_mmac_f32_16x16x32_bf8_bf8(a, b, c);
+            acc = __builtin_hcu_mmac_f32_16x16x32_bf8_bf8(op0, op1, acc);
 #endif
         }
+        asm volatile("" : "+v"(acc) :: "memory");
+        return acc;
 #else
         (void)a;
         (void)b;
@@ -576,6 +592,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 });
                 // Consume this LDS batch only after its reads complete.
                 asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                wasp_mark_stage_ready(a);
                 static_for<0, 2, 1>{}([&](auto kk) {
                     constexpr int k = decltype(kk)::value;
                     static_for<0, AReadBatch, 1>{}([&](auto rr) {
@@ -602,6 +619,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                               base_m = group * AReadBatch;
                 // Consume this LDS batch only after its reads complete.
                 asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                wasp_mark_stage_ready(a[slot]);
                 if constexpr(group + 1 < AccTile::kMIters / AReadBatch)
                 {
                     static_for<0, AReadBatch, 1>{}([&](auto rr) {
@@ -644,6 +662,8 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         constexpr index_t BSlot = SingleB ? 0 : CUR;
 
         grouped_int8_nt_wasp_core_detail::wasp_wait_vmcnt0(vmem_diag, k_stage);
+        wasp_mark_stage_ready(b_regs[BSlot][0]);
+        wasp_mark_stage_ready(b_regs[BSlot][1]);
         // The opposite B register slot is free after the previous stage. Issue
         // the next read before low+high MMAC instead of before high alone.
         if constexpr(EarlyB && !SingleB)
@@ -710,12 +730,14 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             });
         }
         asm volatile("s_waitcnt vmcnt(2)" ::: "memory");
+        wasp_mark_stage_ready(b[CUR][0]);
         static_for<0, 2, 1>{}([&](auto hh) {
             constexpr int H = decltype(hh)::value;
             // low fragments are dead, high current-B remains live until wasp_wait_vmcnt0.
             if constexpr(H == 1)
             {
                 wasp_wait_vmcnt0(diag, k_stage);
+                wasp_mark_stage_ready(b[CUR][1]);
                 if(k_stage + 1 < num_loop)
                     load_B_stage(b_rsrc, b_pairs, k_stage + 1, b[CUR ^ 1], diag);
             }
@@ -734,6 +756,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                         });
                     }
                     asm volatile("s_waitcnt lgkmcnt(%0)" : : "n"(AReadBatch) : "memory");
+                    wasp_mark_stage_ready(a[slot]);
                 }
                 else if constexpr(H == 0)
                 {
@@ -743,10 +766,12 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                                                                            a[slot ^ 1][i].d4);
                     });
                     asm volatile("s_waitcnt lgkmcnt(%0)" : : "n"(AReadBatch) : "memory");
+                    wasp_mark_stage_ready(a[slot]);
                 }
                 else
                 {
                     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    wasp_mark_stage_ready(a[slot]);
                 }
                 static_for<0, 2, 1>{}([&](auto kk) {
                     constexpr int K = decltype(kk)::value;

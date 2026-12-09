@@ -51,8 +51,9 @@ CK_TILE_DEVICE void w8a8_nn_mmac(AccVec& acc, const FragVec& av, const FragVec& 
     else
     {
 #if defined(__gfx938__) || defined(__gfx92a__) || defined(__gfx946__)
-        const auto& op0 = TransC ? bv : av;
-        const auto& op1 = TransC ? av : bv;
+        auto op0 = TransC ? bv : av;
+        auto op1 = TransC ? av : bv;
+        asm volatile("" : "+v"(op0), "+v"(op1), "+v"(acc) :: "memory");
         if constexpr(std::is_same_v<InDataType, fp8_t>)
         {
 #if defined(__gfx938__)
@@ -69,6 +70,7 @@ CK_TILE_DEVICE void w8a8_nn_mmac(AccVec& acc, const FragVec& av, const FragVec& 
             acc = __builtin_hcu_mmac_f32_16x16x32_bf8_bf8(op0, op1, acc);
 #endif
         }
+        asm volatile("" : "+v"(acc) :: "memory");
 #else
         (void)acc; (void)av; (void)bv;
 #endif
