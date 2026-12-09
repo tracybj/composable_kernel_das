@@ -3,6 +3,7 @@
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 #include "ck_tile/ops/gemm/kernel/gemm_tile_partitioner.hpp"
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
+#include "grouped_gemm_reference.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -40,10 +41,7 @@ template <typename C>
 C reference_convert(float value)
 {
     if constexpr(std::is_same_v<C, ck_tile::half_t>)
-    {
-        // CK's host float-to-half conversion truncates, while the DCU rounds to nearest.
-        return ck_tile::bit_cast<C>(static_cast<ck_tile::fp16_hip_t>(value));
-    }
+        return ck_tile::bit_cast<C>(grouped_gemm_float_to_half_bits(value));
     else
         return ck_tile::type_convert<C>(value);
 }
