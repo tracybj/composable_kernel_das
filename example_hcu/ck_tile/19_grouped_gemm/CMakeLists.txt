@@ -452,7 +452,7 @@ if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
         PRIVATE ${HCU_GROUPED_GEMM_PREFILL_DEFINITION})
 endif()
 
-# Unified INT8 NN/NT row/column scale device-args v2 integration.
+# Unified W8A8 NN/NT and W4A8 NT row/column scale device-args v2 integration.
 add_library(ck_tile_hcu_grouped_gemm_int8 STATIC EXCLUDE_FROM_ALL
     grouped_gemm_w8a8_int8_device_args.cpp
 )
@@ -504,6 +504,14 @@ if(GPU_TARGETS MATCHES "gfx936")
         PUBLIC ck_tile_hcu_grouped_gemm_w8a8_int8_nt)
     target_compile_definitions(ck_tile_hcu_grouped_gemm_int8
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT=1)
+endif()
+
+if(GPU_TARGETS MATCHES "gfx936")
+    set(w4a8_nt_provider providers/grouped_gemm_w4a8_int8_nt.cu)
+    set_source_files_properties(${w4a8_nt_provider} PROPERTIES LANGUAGE CXX)
+    target_sources(ck_tile_hcu_grouped_gemm_int8 PRIVATE ${w4a8_nt_provider})
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_int8
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT=1)
 endif()
 
 add_library(ck_tile_hcu_grouped_gemm INTERFACE)
@@ -722,6 +730,17 @@ endif()
 if(CK_GROUPED_GEMM_HIPBLASLT_ROOT)
     target_include_directories(tile_example_grouped_gemm_device_args_benchmark SYSTEM
         PRIVATE "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/include")
+endif()
+
+if(GPU_TARGETS MATCHES "gfx936")
+    add_executable(tile_example_grouped_gemm_w4a8_int8_nt_smoke EXCLUDE_FROM_ALL
+        tests/grouped_gemm_w4a8_int8_nt_smoke.cpp)
+    target_link_libraries(tile_example_grouped_gemm_w4a8_int8_nt_smoke
+        PRIVATE ck_tile_hcu_grouped_gemm_int8)
+    add_test(NAME tile_example_grouped_gemm_w4a8_int8_nt_smoke
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_w4a8_int8_nt_smoke>)
+    set_tests_properties(tile_example_grouped_gemm_w4a8_int8_nt_smoke
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;w4a8_int8_nt;correctness;smoke")
 endif()
 
 add_executable(tile_example_grouped_gemm_w8a8_int8_nt_selector_test EXCLUDE_FROM_ALL

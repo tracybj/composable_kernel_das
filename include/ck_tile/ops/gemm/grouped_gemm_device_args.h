@@ -318,14 +318,16 @@ int ck_tile_hcu_grouped_gemm_query_instance_v1(
     ck_tile_hcu_grouped_gemm_candidate_info_v1* candidate);
 
 // Compatible extension: v1 structures and meanings remain unchanged.
-// v2 provides the unified C ABI for gfx936 INT8 NN and INT8 NT row/token and
-// column/channel FP32 scales, with BF16/FP16 output. Float-input callers
-// continue to use v1.
+// v2 provides the unified C ABI for gfx936 W8A8 NN/NT and W4A8 NT with FP32
+// scales and BF16/FP16 output. Float-input callers continue to use v1.
 #define CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2 2u
 #define CK_TILE_HCU_GROUPED_GEMM_SCALE_ROWCOL_V2 1u
 #define CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_INT8_NN_V2 5
 #define CK_TILE_HCU_GROUPED_GEMM_SELECTION_INT8_NN_V2 8
 #define CK_TILE_HCU_GROUPED_GEMM_SELECTION_W8A8_INT8_NT_V2 20
+#define CK_TILE_HCU_GROUPED_GEMM_SELECTION_W4A8_INT8_NT_V2 22
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_BF16_V2 0x08000001u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_FP16_V2 0x08000002u
 #define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2 10000u
 #define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2 11000u
 
@@ -409,7 +411,7 @@ typedef struct ck_tile_hcu_grouped_gemm_scales_v2
     const float* scale_b; // N entries for this group
 } ck_tile_hcu_grouped_gemm_scales_v2;
 
-// INT8 NT per-group scale entry in GPU memory. Strides are 0 for scalar and 1 for
+// W8A8 and W4A8 NT scale entry in GPU memory. Strides are 0 for scalar and 1 for
 // per-row A or per-column B. A null pointer represents unit scale.
 typedef struct ck_tile_hcu_grouped_gemm_int8_scale_v2
 {
@@ -419,8 +421,11 @@ typedef struct ck_tile_hcu_grouped_gemm_int8_scale_v2
     int32_t b_stride;
 } ck_tile_hcu_grouped_gemm_int8_scale_v2;
 
-// Unified v2 problem summary supporting INT8 NN/NT and future quantized
-// dtype/layout combinations without reading GPU group lengths on the selector path.
+// Unified v2 problem summary without reading GPU group lengths on the selector path.
+// W4A8 NT B stores two signed two's-complement INT4 values per byte. For logical
+// K indices 2*i and 2*i+1 use the high and low nibble of byte i, respectively.
+// B is [N, ceil(K/2)] per group. max_stride_b and each stride_Bs[0] count bytes.
+// For DENSE_CHANNEL_SCALE, the W4A8 NT dense strides are K/ceil(K/2)/N.
 typedef struct ck_tile_hcu_grouped_gemm_problem_v2
 {
     uint32_t struct_size;
@@ -455,7 +460,8 @@ typedef struct ck_tile_hcu_grouped_gemm_launch_v2
     const void* device_args;
     // GPU per-group scale array:
     // - INT8 NN: ck_tile_hcu_grouped_gemm_scales_v2[group_count]
-    // - INT8 NT: ck_tile_hcu_grouped_gemm_int8_scale_v2[group_count]
+    // - W8A8/W4A8 NT: ck_tile_hcu_grouped_gemm_int8_scale_v2[group_count]
+    //   For W4A8, pass the original weight scale, with no nibble-position adjustment.
     const void* device_scales;
     // Optional auxiliary quant descriptor (e.g. groupwise scales/zero-points); must be NULL
     // when not required by the selected instance.
@@ -489,7 +495,7 @@ typedef struct ck_tile_hcu_grouped_gemm_candidate_info_v2
     uint64_t reserved[4];
 } ck_tile_hcu_grouped_gemm_candidate_info_v2;
 
-// Unified v2 public C ABI for INT8 NN and INT8 NT: select -> query -> build device args -> run.
+// Unified v2 public C ABI: select -> query -> build device args -> run.
 int ck_tile_hcu_grouped_gemm_select_device_args_v2(
     const ck_tile_hcu_grouped_gemm_problem_v2* problem,
     ck_tile_hcu_grouped_gemm_selection_v2* selection);
@@ -511,7 +517,7 @@ int ck_tile_hcu_grouped_gemm_run_device_args_v2(
 size_t ck_tile_hcu_grouped_gemm_device_args_size_v2(void);
 
 // Offline candidate enumeration, per-problem compatibility probing, and explicit
-// instance execution across v1 (FP16/BF16) and unified v2 (INT8 NN/NT).
+// instance execution across v1 (FP16/BF16) and unified v2.
 typedef enum ck_tile_hcu_grouped_gemm_candidate_support_status_v1
 {
     CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1        = 0,

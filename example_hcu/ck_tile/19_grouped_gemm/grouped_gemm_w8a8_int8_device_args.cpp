@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Hygon Info Technologies Ltd.
 // SPDX-License-Identifier: MIT
-// Unified v2 C ABI for INT8 NN and INT8 NT row/column scale grouped GEMM.
+// Unified v2 C ABI for W8A8 NN/NT and W4A8 NT row/column scale grouped GEMM.
 
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_selector.hpp"
@@ -30,6 +30,11 @@ extern "C" int ck_tile_w8a8_int8_nt_probe_private(
     unsigned, int, int, int, int, int, int, int, int, int);
 extern "C" int ck_tile_w8a8_int8_nt_launch_private(
     unsigned, unsigned, const void*, const void*, int, int, int, hipStream_t);
+#endif
+
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT)
+extern "C" int ck_tile_w4a8_int8_nt_launch_private(
+    bool, const void*, const ck_tile_hcu_grouped_gemm_int8_scale_v2*, int, int, int, int, hipStream_t);
 #endif
 
 namespace {
@@ -307,6 +312,87 @@ int select_nt_core(const Problem* p, NtInstance& instance)
 // Unified dispatch
 // ============================================================================
 
+constexpr uint32_t W4a8Bf16 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_BF16_V2;
+constexpr uint32_t W4a8Fp16 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_FP16_V2;
+
+bool is_w4a8_instance(uint32_t id)
+{
+    return id == W4a8Bf16 || id == W4a8Fp16;
+}
+
+bool is_w4a8_problem(const Problem* p)
+{
+    return p->b_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT4_V2;
+}
+
+const char* w4a8_name(uint32_t id)
+{
+    return id == W4a8Fp16 ? "ck.gg.gfx936.w4a8.NT.rowcol.fp16"
+                         : "ck.gg.gfx936.w4a8.NT.rowcol.bf16";
+}
+
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT)
+template <typename Info>
+void write_w4a8_metadata(uint32_t id, Info* out)
+{
+    const bool fp16 = id == W4a8Fp16;
+    out->architecture_mask = CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1;
+    out->a_data_type_mask   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT8_V2;
+    out->b_data_type_mask   = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT4_V2;
+    out->c_data_type_mask   = fp16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V2
+                                   : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2;
+    out->layout_mask       = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1;
+    out->quant_mode_mask   = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_ROW_COL_V2;
+    out->contract_flags    = CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT4_NIBBLE_K_PACKED_V2 |
+                          CK_TILE_HCU_GROUPED_GEMM_CONTRACT_PACKED_B_V2 |
+                          CK_TILE_HCU_GROUPED_GEMM_CONTRACT_ROWCOL_SCALE_V2 |
+                          (fp16 ? CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_FP16_V2
+                                : CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_BF16_V2);
+    std::snprintf(out->canonical_name, sizeof(out->canonical_name), "%s", w4a8_name(id));
+}
+#endif
+
+int select_w4a8_nt(const Problem* p, uint32_t& id)
+{
+#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT)
+    (void)p;
+    (void)id;
+    return UnsupportedArch;
+#else
+    constexpr auto Common        = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;
+    constexpr auto DeviceLengths = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_DEVICE_LENGTHS_WITH_CAPACITY_V1;
+    constexpr auto Ragged        = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+    constexpr auto Dense         = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_DENSE_CHANNEL_SCALE_V2;
+    constexpr auto MaxIndex      = std::numeric_limits<int32_t>::max();
+    // In the worst case both MMAC operands are -128 after nibble expansion.
+    constexpr auto MaxK = MaxIndex / (128 * 128);
+    // The launch uses grid.y for 16-row tiles and grid.z for groups.
+    constexpr int MaxGridYZ = 65535;
+    // 256 threads per block and 64 output columns per block.
+    constexpr int64_t MaxN = (std::numeric_limits<uint32_t>::max() / 256) * 64;
+    if(p->n.kind != Common || p->k.kind != Common ||
+       (p->m.kind != Common && p->m.kind != DeviceLengths) ||
+       p->group_count > MaxGridYZ || p->max_m > 16 * MaxGridYZ ||
+       p->n.extent <= 0 || p->n.extent > MaxN || p->k.extent <= 0 || p->k.extent > MaxK)
+        return Unsupported;
+
+    const auto packed_k = (p->k.extent + 1) / 2;
+    if(p->max_m <= 0 || p->max_m > p->m.extent ||
+       (p->m.kind == Common && (p->max_m != p->m.extent || (p->problem_flags & Ragged))) ||
+       p->max_stride_a < p->k.extent || p->max_stride_b < packed_k ||
+       p->max_stride_c < p->n.extent)
+        return Invalid;
+    if((p->quant_flags & Dense) && (p->max_stride_a != p->k.extent ||
+                                  p->max_stride_b != packed_k || p->max_stride_c != p->n.extent))
+        return Invalid;
+
+    if(ck_tile::get_hcu_target_enum() != ck_tile::hcu_target_enum::gfx936)
+        return UnsupportedArch;
+    id = p->c_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2 ? W4a8Fp16 : W4a8Bf16;
+    return Success;
+#endif
+}
+
 struct SelectedPlan
 {
     bool is_nt         = false;
@@ -346,7 +432,8 @@ int validate_problem_common_v2(const Problem* p)
 
     if((p->quant_flags & (Packed | Zp)) != 0 || p->k_batch != 1 ||
        p->a_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 ||
-       p->b_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 ||
+       (p->b_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 &&
+        !(is_w4a8_problem(p) && p->layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1)) ||
        (p->c_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2 &&
         p->c_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2) ||
        p->quant_mode != CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2)
@@ -364,6 +451,9 @@ int select_core(const Problem* p, SelectedPlan& plan)
     const int status = validate_problem_common_v2(p);
     if(status != Success)
         return status;
+
+    if(is_w4a8_problem(p))
+        return select_w4a8_nt(p, plan.id);
 
     if(p->layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1)
     {
@@ -390,6 +480,12 @@ int write_selection(const SelectedPlan& plan, Selection* out)
     out->struct_size        = out_size;
     out->abi_version        = V2Abi;
     out->instance_id        = plan.id;
+    if(is_w4a8_instance(plan.id))
+    {
+        out->reason = CK_TILE_HCU_GROUPED_GEMM_SELECTION_W4A8_INT8_NT_V2;
+        std::snprintf(out->instance_name, sizeof(out->instance_name), "%s", w4a8_name(plan.id));
+        return Success;
+    }
     out->reason             = plan.is_nt ? CK_TILE_HCU_GROUPED_GEMM_SELECTION_W8A8_INT8_NT_V2
                                          : CK_TILE_HCU_GROUPED_GEMM_SELECTION_INT8_NN_V2;
     if(plan.is_nt)
@@ -423,6 +519,21 @@ extern "C" int ck_tile_hcu_grouped_gemm_query_instance_v2(uint32_t id, Candidate
         const int status = validate(out, V2Abi);
         if(status != Success)
             return status;
+
+        if(is_w4a8_instance(id))
+        {
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT)
+            const auto out_size = out->struct_size;
+            *out                = {};
+            out->struct_size    = out_size;
+            out->abi_version    = V2Abi;
+            out->instance_id    = id;
+            write_w4a8_metadata(id, out);
+            return Success;
+#else
+            return UnsupportedArch;
+#endif
+        }
 
         if((id & NtBase) != 0)
         {
@@ -583,6 +694,11 @@ int probe_nt_core(const Problem* p, uint32_t req_id, SelectedPlan& plan)
 
 int probe_validated_plan(const Problem* p, uint32_t req_id, SelectedPlan& plan)
 {
+    if(is_w4a8_problem(p))
+    {
+        const int status = select_w4a8_nt(p, plan.id);
+        return status == Success && req_id != plan.id ? Unsupported : status;
+    }
     if(p->layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1)
         return probe_nn_core(p, req_id, plan);
     return probe_nt_core(p, req_id, plan);
@@ -601,6 +717,29 @@ int run_plan_core(const Problem* problem,
         const int status = write_selection(plan, selection);
         if(status != Success)
             return status;
+    }
+
+    if(is_w4a8_instance(plan.id))
+    {
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT)
+        using Scales = ck_tile_hcu_grouped_gemm_int8_scale_v2;
+        if(reinterpret_cast<uintptr_t>(launch->device_args) % alignof(ck_tile::GemmTransKernelArg) ||
+           reinterpret_cast<uintptr_t>(launch->device_scales) % alignof(Scales))
+            return Invalid;
+
+        const int status = ck_tile_w4a8_int8_nt_launch_private(
+            plan.id == W4a8Fp16,
+            launch->device_args,
+            static_cast<const Scales*>(launch->device_scales),
+            problem->group_count,
+            problem->max_m,
+            static_cast<int>(problem->n.extent),
+            static_cast<int>(problem->k.extent),
+            static_cast<hipStream_t>(launch->stream));
+        return status == 0 ? Success : InternalError;
+#else
+        return UnsupportedArch;
+#endif
     }
 
     if(!plan.is_nt)
@@ -698,7 +837,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_run_device_args_v2(const Problem* proble
 extern "C" std::size_t ck_tile_hcu_grouped_gemm_device_args_size_v2()
 {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT) || \
-    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
+    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN) || \
+    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT)
     return sizeof(ck_tile::GemmTransKernelArg);
 #else
     return 0;
@@ -733,6 +873,10 @@ extern "C" int ck_tile_hcu_grouped_gemm_list_candidates_v2(
             emit_id(ck_tile::int8_nt_public_id(key, true));
         }
 #endif
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT)
+        emit_id(W4a8Bf16);
+        emit_id(W4a8Fp16);
+#endif
         *count = total;
         return Success;
     }
@@ -762,7 +906,14 @@ extern "C" int ck_tile_hcu_grouped_gemm_probe_instance_v2(
         probe->support_status   = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
 
         bool found_meta = false;
-        if((req_id & NtBase) != 0)
+        if(is_w4a8_instance(req_id))
+        {
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A8_INT8_NT)
+            found_meta = true;
+            write_w4a8_metadata(req_id, probe);
+#endif
+        }
+        else if((req_id & NtBase) != 0)
         {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
             const NtInstance info_inst = find_nt_instance(req_id);

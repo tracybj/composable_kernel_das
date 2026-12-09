@@ -35,6 +35,29 @@ cmake --build . --target tile_example_grouped_gemm_benchmark -j 16
 HIP_VISIBLE_DEVICES=5 ctest -R 'tile_example_grouped_gemm_.*_fast_smoke' --output-on-failure
 ```
 
+## W4A8 NT Grouped GEMM
+
+gfx936 的 device-args v2 支持 `A=INT8, B=INT4, C=BF16/FP16`。使用
+`LAYOUT_NT` 和 `QUANT_MODE_CHANNELWISE_ROW_COL`。同一次 launch 使用相同的
+N 和 K，M 可逐 group 变化，也可包含空组。K 最大为 131071，保证最坏情况下
+寄存器解包后的整数点积可用 INT32 累加。
+
+- A 是行主序 `[M,K]`，C 是行主序 `[M,N]`。B 按输出列存放为
+  `[N,ceil(K/2)]`，`stride_Bs[0]` 和 `max_stride_b` 以字节计。
+  每字节的高、低 4 位分别存 K 的偶数、奇数位置，使用有符号二进制补码。
+  B 按 K 连续打包即可。
+- `device_scales` 使用 `ck_tile_hcu_grouped_gemm_int8_scale_v2`。
+  A scale 按行，B scale 按列，两者均为 FP32。传入原始量化 scale，
+  kernel 会在整数累加后抵消寄存器解包引入的 16 倍因子。scale stride 0 表示
+  group 内共用标量，空 scale 指针表示 1。workspace 为 0。
+
+### 构建和验证
+
+```bash
+cmake --build . --target tile_example_grouped_gemm_w4a8_int8_nt_smoke
+ctest -R '^tile_example_grouped_gemm_w4a8_int8_nt_smoke$' --output-on-failure
+```
+
 ## FP8/BF8 Quant Grouped GEMM
 
 gfx938（以及预留的 gfx946 host gate）提供三种 quant grouped GEMM 示例：
