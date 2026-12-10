@@ -51,6 +51,10 @@ N 和 K，M 可逐 group 变化，也可包含空组。K 最大为 131071，保�
   kernel 会在整数累加后抵消寄存器解包引入的 16 倍因子。scale stride 0 表示
   group 内共用标量，空 scale 指针表示 1。workspace 为 0。
 
+对齐的 `64×128` 输出块以 `KTile=128` 协作加载 A 和 packed B 到 LDS，
+由四个 wave 共享，再在寄存器解包 B。较小 M 和边界块使用寄存器分块，
+K 尾部保留掩码加载路径。
+
 ### 构建和验证
 
 ```bash
