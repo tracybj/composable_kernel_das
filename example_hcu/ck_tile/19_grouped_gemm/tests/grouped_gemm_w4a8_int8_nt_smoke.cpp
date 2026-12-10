@@ -281,6 +281,10 @@ void run_cases()
     masked_wasp_lengths[1] = 3;
     masked_wasp_lengths.back() = 7;
     run_case<C>(160, 640, masked_wasp_lengths, false, false);
+    run_case<C>(160, 1536, {32, 17, 0, 32}, false, false);
+    run_case<C>(160, 4608, {16, 7, 0, 16}, false, false);
+    run_case<C>(160, 4608, {32, 31, 0, 32}, false, false);
+    run_case<C>(160, 4608, {32, 31, 0, 32}, true, false);
     run_case<C>(160, 640, {16, 7, 0, 16}, false, false);
     run_case<C>(160, 640, {16, 7, 0, 16}, true, false);
     run_case<C>(160, 640, {32, 17, 0, 32}, false, false);

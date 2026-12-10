@@ -749,7 +749,7 @@ void launch_w4a8_register_decode(const Args* args,
         args, scales, n, k);
 }
 
-template <int Rows, int Batch, int Waves, bool MaskRows_ = false>
+template <int Rows, int Batch, int Waves, bool MaskRows_ = false, int KTeams = 1>
 struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
                            Rows, false, Waves, 4, Batch, true, true, 0, false,
                            ck_tile::int8_nt_b_address::ByteOffset, Waves, true>
@@ -758,10 +758,11 @@ struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
     using Base = ck_tile::GroupedInt8NtWaspCoreProblem<
                            Rows, false, Waves, 4, Batch, true, true, 0, false,
                            ck_tile::int8_nt_b_address::ByteOffset, Waves, true>;
+    static constexpr int Threads = KTeams * Base::Threads;
     using Pipeline = ck_tile::GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
                          ck_tile::GemmPipelineAgBgCrCompV4DefaultPolicy,
                          Waves, Batch, true, true, 0, false, ck_tile::int8_nt_b_address::ByteOffset,
-                         true, false, false, false, true>;
+                         true, false, false, false, true, KTeams>;
 };
 
 template <class C, class P, bool VectorEpilogue>
@@ -861,6 +862,9 @@ void grouped_w4a8_nt_wasp(const Args* args, const Scales* scales, int n, int k)
                     a, scale, mb + (t / tiles_n) * FallbackM, nb + (t % tiles_n) * FallbackN, lane);
         },
         [&scale](const auto& original, const auto&, int mb, int nb, const auto& acc, int8_t*) {
+            if constexpr(P::Pipeline::KTeamCount > 1)
+                if(ck_tile::get_warp_id() >= P::Pipeline::kNumWavesTotal)
+                    return;
             W4WaspEpilogue<C, P, VectorEpilogue>{}(original, mb, nb, acc, scale);
         });
 }
@@ -872,6 +876,34 @@ void launch_w4a8_wasp(const Args* args, const Scales* scales, int groups, int m,
     const auto tiles = ((m - 1) / P::BM + 1) * ((n - 1) / P::BN + 1);
     const dim3 grid(tiles, 1, groups);
     grouped_w4a8_nt_wasp<C, P, VectorEpilogue><<<grid, P::Threads, 0, stream>>>(args, scales, n, k);
+}
+
+template <typename C, int Rows>
+void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups, int m, int n, int k,
+                             hipStream_t stream)
+{
+    static_assert(Rows == 16 || Rows == 32);
+    constexpr int Batch = Rows / 16;
+    if(k % (4 * SharedK) == 0)
+    {
+        if(k > 4096 || (Rows == 32 && k >= 3584 && groups >= 8))
+        {
+            launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 4>, true>(
+                args, scales, groups, m, n, k, stream);
+            return;
+        }
+        if constexpr(Rows == 16)
+        {
+            if(k > 3072)
+            {
+                launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 1, false, 4>, true>(
+                    args, scales, groups, m, n, k, stream);
+                return;
+            }
+        }
+    }
+    launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 2>, true>(
+        args, scales, groups, m, n, k, stream);
 }
 
 template <typename C>
@@ -890,6 +922,19 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     }
     if(k % SharedK == 0 && n >= 128 && n % 32 == 0)
     {
+        if(k >= 1536 && k % (2 * SharedK) == 0)
+        {
+            if(m == 16 && (n >= 1536 || k >= 3072))
+            {
+                launch_w4a8_team_decode<C, 16>(args, scales, groups, m, n, k, stream);
+                return;
+            }
+            if(m == 32)
+            {
+                launch_w4a8_team_decode<C, 32>(args, scales, groups, m, n, k, stream);
+                return;
+            }
+        }
         const int64_t tiles16 = int64_t{groups} * ((n - 1) / 128 + 1);
         if(m == 8 && k >= 512 && k <= 1024 && tiles16 >= 80)
         {

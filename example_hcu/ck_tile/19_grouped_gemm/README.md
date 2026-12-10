@@ -59,7 +59,9 @@ N 和 K，M 可逐 group 变化，也可包含空组。K 最大为 131071，保�
 对齐的完整 `64×256` 输出块，A 进入 LDS，B 直接从原始 NT 地址读入寄存器。
 对齐的部分小行数或中大 M 形状使用 WASP 分块，由 producer wave
 分阶段加载 A，consumer wave 读取并解包原始 NT 权重。输出支持向量缩放，
-先应用 A 的 per-token scale，再应用 B 的 per-channel scale。边界和非对齐输入
+先应用 A 的 per-token scale，再应用 B 的 per-channel scale。对齐的部分 16 和 32
+行形状在同一工作组中并行读取不同 K 段，复用 A 的 LDS 空间归约 INT32 后输出。
+边界和非对齐输入
 保留掩码路径。
 
 ### 构建和验证

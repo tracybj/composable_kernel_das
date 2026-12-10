@@ -336,7 +336,8 @@ template <typename Problem,
           bool SingleB           = false,
           bool CrossHalfPrefetch = false,
           bool OverlapA1         = false,
-          bool PackedInt4Weight  = false>
+          bool PackedInt4Weight  = false,
+          index_t KTeams         = 1>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
@@ -353,7 +354,10 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
 
     static constexpr index_t kNumWavesTotal = kNumProducerWaves + kNumConsumerWaves;
 
-    static constexpr index_t BlockSize = kNumWavesTotal * get_warp_size();
+    static constexpr index_t BlockSize = KTeams * kNumWavesTotal * get_warp_size();
+    static constexpr index_t KTeamCount = KTeams;
+    static_assert(KTeams == 1 ||
+                  (PackedInt4Weight && MaskInactiveN && (KTeams == 2 || KTeams == 4)));
 
     static_assert(BlockGemmShape::NumWarps == kNumConsumerWaves,
                   "WASP: the tile warp grid must be exactly the consumer waves");
@@ -375,7 +379,12 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     static constexpr index_t kWaveN         = BlockGemmShape::kN / kNumConsumerWaves;
     static constexpr index_t kProdSlabBytes = kProdSlabRows * kStageK * sizeof(ADataType);
     static constexpr index_t kAStageBytes   = kNumProducerWaves * kProdSlabBytes;
-    static constexpr index_t kWaspLdsBytes  = kNumStages * kAStageBytes;
+    static constexpr index_t kTeamLdsBytes = kNumStages * kAStageBytes;
+    static constexpr index_t kConsumerThreads = kNumConsumerWaves * get_warp_size();
+    static constexpr index_t kPartialBytes = (KTeams - 1) * kConsumerThreads *
+                                             sizeof(Int8WaspAccTileCore<BlockGemmShape::kM>);
+    static constexpr index_t kWaspLdsBytes =
+        KTeams * kTeamLdsBytes > kPartialBytes ? KTeams * kTeamLdsBytes : kPartialBytes;
 
     static_assert(kProdSlabBytes * kNumProducerWaves == kAStageBytes, "A stage budget");
     static_assert(BlockGemmShape::kK == kStageK, "block K must equal the A-stage depth");
@@ -440,14 +449,15 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         }
         return s;
     }
-    CK_TILE_DEVICE void producer_fill(const AProdSrc& src, index_t k_stage, index_t wid) const
+    CK_TILE_DEVICE void
+    producer_fill(const AProdSrc& src, index_t k_stage, index_t wid, uint32_t lds_base) const
     {
         using namespace grouped_int8_nt_wasp_core_detail;
 
         const index_t slot = (k_stage % kNumStages) * kAStageBytes;
 
         const uint32_t soffset = static_cast<uint32_t>(k_stage * kStageK) * sizeof(ADataType);
-        const uint32_t m0      = static_cast<uint32_t>(slot + wid * kProdSlabBytes);
+        const uint32_t m0      = lds_base + static_cast<uint32_t>(slot + wid * kProdSlabBytes);
 
         if constexpr(kProdSlabRows == 16)
             wasp_buffer_load_x2_to_lds(src.rsrc, m0, soffset, src.v_off[0], src.v_off[1]);
@@ -888,8 +898,19 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                                      AccTile& acc,
                                      void* p_smem) const
     {
-        char* const lds   = static_cast<char*>(p_smem);
-        const index_t wid = get_warp_id();
+        const index_t wave = get_warp_id();
+        const index_t team = KTeams == 1 ? 0 : wave / kNumWavesTotal;
+        const index_t wid = KTeams == 1 ? wave : wave % kNumWavesTotal;
+        char* const lds = static_cast<char*>(p_smem) + team * kTeamLdsBytes;
+        const uint32_t lds_base =
+            KTeams == 1 ? 0 : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds));
+        if constexpr(KTeams > 1)
+        {
+            // The W4A8 launcher selects this path only for equally sized K slices.
+            num_loop /= KTeams;
+            a_base += team * num_loop * kStageK;
+            b_base += team * num_loop * (kStageK / 2);
+        }
 
         grouped_int8_nt_wasp_core_detail::WaspVmemDiag vmem_diag{};
 
@@ -915,7 +936,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         {
             const auto a_src = make_a_prod_src(a_base, lda, m_valid, wid);
 
-            producer_fill(a_src, 0, wid);
+            producer_fill(a_src, 0, wid, lds_base);
             if constexpr(!OneBarrier)
                 grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
             grouped_int8_nt_wasp_core_detail::wasp_wait_vmcnt0();
@@ -924,7 +945,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             for(index_t k = 0; k + 1 < num_loop; ++k)
             {
 
-                producer_fill(a_src, k + 1, wid);
+                producer_fill(a_src, k + 1, wid, lds_base);
 #if defined(CK_TILE_GROUPED_GEMM_I8_WASP_VMEM_WAIT_COUNT)
                 if(k + 1 == grouped_int8_nt_wasp_core_detail::kVmemSampleStage)
                 {
@@ -1012,6 +1033,27 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         }
 
         grouped_int8_nt_wasp_core_detail::wasp_sync_lds_maybe();
+
+        if constexpr(KTeams > 1)
+        {
+            // Reuse the retired A slots for the teams' unscaled INT32 sums.
+            const int consumer = wid - kNumProducerWaves;
+            const bool live = consumer >= 0 && b_n_origin + consumer * 32 < b_n_len;
+            const int lane = consumer * get_warp_size() + get_lane_id();
+            auto* partial = static_cast<AccTile*>(p_smem);
+            if(team > 0 && live)
+                partial[(team - 1) * kConsumerThreads + lane] = acc;
+            grouped_int8_nt_wasp_core_detail::wasp_sync_lds_maybe();
+
+            if(team == 0 && live)
+            {
+                #pragma unroll
+                for(int part = 0; part < KTeams - 1; ++part)
+                    #pragma unroll
+                    for(int i = 0; i < AccTile::kMIters * AccTile::kNIters; ++i)
+                        acc.v[i] += partial[part * kConsumerThreads + lane].v[i];
+            }
+        }
 
 #if defined(CK_TILE_GROUPED_GEMM_I8_WASP_VMEM_WAIT_COUNT)
         if(get_lane_id() == 0)
