@@ -667,6 +667,77 @@ void launch_w4a8_dot(const Args* args, const Scales* scales, int groups, int n, 
         args, scales, n, k);
 }
 
+template <typename C, int KLanes, int Waves>
+__global__ void w4a8_dot_one_row(const Args* args, const Scales* scales, int n, int k)
+{
+    constexpr int StepK = 32;
+    static_assert(KLanes == 16 || KLanes == 32);
+    using AVector = ck_tile::ext_vector_t<int32_t, StepK / 4>;
+    using BVector = ck_tile::ext_vector_t<uint32_t, StepK / 8>;
+    const auto& a = args[blockIdx.z].group_karg;
+    if(a.M != 1 || a.N != n || a.K != k)
+        return;
+    const int tid = threadIdx.x;
+    constexpr int Columns = WaveSize * Waves / KLanes;
+    const int col = blockIdx.x * Columns + tid / KLanes;
+    const int k_lane = tid % KLanes;
+    if(col >= n)
+        return;
+    const auto* ap = static_cast<const int8_t*>(a.as_ptr[0]);
+    const auto* bp = static_cast<const uint8_t*>(a.bs_ptr[0]) + int64_t(col) * a.stride_Bs[0];
+    const bool aligned = reinterpret_cast<uintptr_t>(ap) % alignof(AVector) == 0 &&
+                         reinterpret_cast<uintptr_t>(bp) % alignof(BVector) == 0;
+    int32_t low = 0, high = 0;
+    for(int at = k_lane * StepK; at < k; at += KLanes * StepK)
+    {
+        BVector bv;
+        AVector av;
+        const auto* bs = bp + at / 2;
+        const auto* as = ap + at;
+        if(aligned)
+        {
+            __builtin_memcpy(&bv, __builtin_assume_aligned(bs, alignof(BVector)), sizeof(bv));
+            __builtin_memcpy(&av, __builtin_assume_aligned(as, alignof(AVector)), sizeof(av));
+        }
+        else
+        {
+            __builtin_memcpy(&bv, bs, sizeof(bv));
+            __builtin_memcpy(&av, as, sizeof(av));
+        }
+        #pragma unroll
+        for(int i = 0; i < StepK / 8; ++i)
+        {
+            const auto w = unpack_packed_weight(bv[i]);
+            low = __builtin_amdgcn_sdot4(av[2 * i], w[0], low, false);
+            high = __builtin_amdgcn_sdot4(av[2 * i + 1], w[1], high, false);
+        }
+    }
+    // Row shifts reduce the first 16 K lanes without LDS. A 32-lane
+    // subgroup combines the two 16-lane rows once at the end.
+    int32_t value = low + high;
+    value += __builtin_amdgcn_mov_dpp(value, 0x101, 0xf, 0xf, false);
+    value += __builtin_amdgcn_mov_dpp(value, 0x102, 0xf, 0xf, false);
+    value += __builtin_amdgcn_mov_dpp(value, 0x104, 0xf, 0xf, false);
+    value += __builtin_amdgcn_mov_dpp(value, 0x108, 0xf, 0xf, false);
+    if constexpr(KLanes == 32)
+        value += __shfl_down(value, 16, KLanes);
+    if(k_lane == 0)
+    {
+        const auto& scale = scales[blockIdx.z];
+        const float sa = scale.a ? scale.a[0] : 1.0f;
+        const float sb = scale.b ? scale.b[int64_t(col) * scale.b_stride] : 1.0f;
+        static_cast<C*>(a.e_ptr)[col] = dequantize_w4a8<C>(value, sa, sb);
+    }
+}
+template <typename C, int KLanes, int Waves>
+void launch_w4a8_one_row(const Args* args, const Scales* scales, int groups, int n, int k,
+                         hipStream_t stream)
+{
+    constexpr int Columns = WaveSize * Waves / KLanes;
+    const dim3 grid((n - 1) / Columns + 1, 1, groups);
+    w4a8_dot_one_row<C, KLanes, Waves><<<grid, WaveSize * Waves, 0, stream>>>(args, scales, n, k);
+}
+
 template <typename C, typename Tile>
 void launch_w4a8_register_decode(const Args* args,
                                  const Scales* scales,
@@ -681,11 +752,12 @@ void launch_w4a8_register_decode(const Args* args,
         args, scales, n, k);
 }
 
-template <int Rows, int Batch, int Waves>
+template <int Rows, int Batch, int Waves, bool MaskRows_ = false>
 struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
                            Rows, false, Waves, 4, Batch, true, true, 0, false,
                            ck_tile::int8_nt_b_address::ByteOffset, Waves, true>
 {
+    static constexpr bool MaskRows = MaskRows_;
     using Base = ck_tile::GroupedInt8NtWaspCoreProblem<
                            Rows, false, Waves, 4, Batch, true, true, 0, false,
                            ck_tile::int8_nt_b_address::ByteOffset, Waves, true>;
@@ -726,14 +798,18 @@ struct W4WaspEpilogue
         for(int i = 0; i < P::BM / 16; ++i)
         {
             const int row = mb + (lane & 15) + i * 16;
-            const float sa = scales.a ? scales.a[int64_t(row) * scales.a_stride] : 1.0f;
-            auto* row_ptr = static_cast<C*>(arg.e_ptr) + int64_t(row) * arg.stride_E + n;
+            const bool valid_row = !P::MaskRows || row < arg.M;
+            const float sa = valid_row && scales.a ? scales.a[int64_t(row) * scales.a_stride] : 1.0f;
+            auto* row_ptr = static_cast<C*>(arg.e_ptr) + int64_t(valid_row ? row : 0) * arg.stride_E + n;
             #pragma unroll
             for(int j = 0; j < 2; ++j)
             {
                 const auto v = acc.v[i * 2 + j];
                 int r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
                 ck_tile::transpose_mmac_4x4(lane, lane / 16, r0, r1, r2, r3);
+                // All lanes participate in the transpose before masking stores.
+                if(!valid_row)
+                    continue;
                 auto* dst = __builtin_assume_aligned(row_ptr + j * 16, 8);
                 if constexpr(VectorEpilogue)
                 {
@@ -772,7 +848,7 @@ void grouped_w4a8_nt_wasp(const Args* args, const Scales* scales, int n, int k)
         return;
     const auto& scale = scales[blockIdx.z];
     using Kernel = ck_tile::GroupedInt8NtWaspKernel<P, std::is_same_v<C, ck_tile::bf16_t>>;
-    Kernel::template run_tile<false>(
+    Kernel::template run_tile<false, P::MaskRows>(
         args,
         [&scale](const auto&, const auto& a, int mb, int nb, int8_t*) {
             // Each wave handles a disjoint 16x32 sub-tile when a group has
@@ -810,13 +886,27 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         if(k <= 2048 && n % 256 == 0)
             launch_w4a8_wasp<C, W4WaspProblem<128, 2, 8>, true>(args, scales, groups, m, n, k, stream);
         else if(n >= 768)
-            launch_w4a8_wasp<C, W4WaspProblem<256, 4, 12>>(args, scales, groups, m, n, k, stream);
+            launch_w4a8_wasp<C, W4WaspProblem<256, 4, 12>, true>(args, scales, groups, m, n, k, stream);
         else
-            launch_w4a8_wasp<C, W4WaspProblem<256, 2, 8>>(args, scales, groups, m, n, k, stream);
+            launch_w4a8_wasp<C, W4WaspProblem<256, 2, 8>, true>(args, scales, groups, m, n, k, stream);
         return;
     }
     if(k % SharedK == 0 && n >= 128 && n % 32 == 0)
     {
+        const int64_t tiles16 = int64_t{groups} * ((n - 1) / 128 + 1);
+        if(m == 8 && k >= 512 && k <= 1024 && tiles16 >= 80)
+        {
+            launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, true>, true>(
+                args, scales, groups, m, n, k, stream);
+            return;
+        }
+        // A small grid does not have enough CTAs to amortize producer latency
+        // once K needs several stages. Keep the register route in that case.
+        if(m == 16 && (k <= 1536 || (k <= 3072 && tiles16 >= 80) || k > 4096))
+        {
+            launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4>, true>(args, scales, groups, m, n, k, stream);
+            return;
+        }
         if(m == 32)
         {
             launch_w4a8_wasp<C, W4WaspProblem<32, 2, 4>>(args, scales, groups, m, n, k, stream);
@@ -857,7 +947,16 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         int64_t{m / DirectWeightTile::BlockM} * (n / DirectWeightTile::BlockN);
     if(m == 1 && k % 16 == 0)
     {
-        if(k <= 2048)
+        if(k % 32 == 0)
+        {
+            if(k <= 1024)
+                launch_w4a8_one_row<C, 16, 4>(args, scales, groups, n, k, stream);
+            else if(k <= 2048)
+                launch_w4a8_one_row<C, 16, 2>(args, scales, groups, n, k, stream);
+            else
+                launch_w4a8_one_row<C, 32, 2>(args, scales, groups, n, k, stream);
+        }
+        else if(k <= 2048)
             launch_w4a8_dot<C, 16>(args, scales, groups, n, k, stream);
         else
             launch_w4a8_dot<C, 32>(args, scales, groups, n, k, stream);

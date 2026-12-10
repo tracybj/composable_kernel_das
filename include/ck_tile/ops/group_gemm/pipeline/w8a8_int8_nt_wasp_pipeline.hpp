@@ -161,6 +161,20 @@ CK_TILE_DEVICE void wasp_buffer_load_x8_to_lds(buffer_rsrc_t rsrc,
                  : "memory");
 }
 
+CK_TILE_DEVICE void wasp_buffer_load_x2_to_lds(buffer_rsrc_t rsrc,
+                                               uint32_t lds_m0,
+                                               uint32_t soffset,
+                                               uint32_t v0,
+                                               uint32_t v1)
+{
+    asm volatile("s_mov_b32 m0, %1\n\t"
+                 "buffer_load_dwordx4 %0, %3, %4 offen lds\n\t"
+                 "s_add_u32 m0, m0, 0x400\n\t"
+                 "buffer_load_dwordx4 %2, %3, %4 offen lds\n"
+                 :: "v"(v0), "s"(lds_m0), "v"(v1), "s"(rsrc), "s"(soffset)
+                 : "memory");
+}
+
 CK_TILE_DEVICE void wasp_buffer_load_x4_to_lds(buffer_rsrc_t rsrc,
                                                uint32_t lds_m0,
                                                uint32_t soffset,
@@ -435,7 +449,9 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         const uint32_t soffset = static_cast<uint32_t>(k_stage * kStageK) * sizeof(ADataType);
         const uint32_t m0      = static_cast<uint32_t>(slot + wid * kProdSlabBytes);
 
-        if constexpr(kProdSlabRows == 32)
+        if constexpr(kProdSlabRows == 16)
+            wasp_buffer_load_x2_to_lds(src.rsrc, m0, soffset, src.v_off[0], src.v_off[1]);
+        else if constexpr(kProdSlabRows == 32)
             wasp_buffer_load_x4_to_lds(
                 src.rsrc, m0, soffset, src.v_off[0], src.v_off[1], src.v_off[2], src.v_off[3]);
         else
@@ -537,7 +553,8 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     static_assert(AReadBatch > 0 && (AReadBatch & (AReadBatch - 1)) == 0 &&
                       AccTile::kMIters % AReadBatch == 0,
                   "A-read batch must divide M fragments");
-    static_assert(BlockGemmShape::kM == 32 || BlockGemmShape::kM == 64 ||
+    static_assert(BlockGemmShape::kM == 16 || BlockGemmShape::kM == 32 ||
+                  BlockGemmShape::kM == 64 ||
                   BlockGemmShape::kM == 128 || BlockGemmShape::kM == 256);
     static_assert(!CrossHalfPrefetch || (APrefetch && OneBarrier && !EarlyB && !SingleB),
                   "cross-half schedule keeps the established late double-B protocol");

@@ -52,12 +52,14 @@ N 和 K，M 可逐 group 变化，也可包含空组。K 最大为 131071，保�
   group 内共用标量，空 scale 指针表示 1。workspace 为 0。
 
 小 M 的原始 NT 输入可沿 K 并行执行 INT8 dot4。同一线程解包的 B
-可服务多行 A，经 INT32 归约后转换为 BF16 或 FP16。对于对齐的
+可服务多行 A，经 INT32 归约后转换为 BF16 或 FP16。对齐的单行输入每 lane
+向量读取 32 个 K 元素，在 wave 内分段归约。对于对齐的
 部分小行数形状，A 和 packed B 直接向量读取到寄存器后执行 MMAC。K 可由
 多个 wave 分摊，整数部分和在块内归约后再应用 scale。对于并行块充足且
 对齐的完整 `64×256` 输出块，A 进入 LDS，B 直接从原始 NT 地址读入寄存器。
-中等 M 和大 M 的对齐形状分别使用适合的 WASP 分块，由 producer wave
-分阶段加载 A，consumer wave 读取并解包原始 NT 权重。边界和非对齐输入
+对齐的部分小行数或中大 M 形状使用 WASP 分块，由 producer wave
+分阶段加载 A，consumer wave 读取并解包原始 NT 权重。输出支持向量缩放，
+先应用 A 的 per-token scale，再应用 B 的 per-channel scale。边界和非对齐输入
 保留掩码路径。
 
 ### 构建和验证

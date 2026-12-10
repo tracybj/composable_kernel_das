@@ -45,7 +45,7 @@ struct Int8NtDisableSnake<P, std::void_t<decltype(P::DisableSnake)>>
 template <class P, bool BFloat = false, class Epilogue = GroupedInt8NtScaledWaspEpilogue<P, BFloat>>
 struct GroupedInt8NtWaspKernel
 {
-    template <bool AllowTransposedMTail = false>
+    template <bool AllowTransposedMTail = false, bool MaskPackedM = false>
     CK_TILE_DEVICE static bool is_native(const UniversalGemmKernelArgs<>& a, index_t nb)
     {
         if constexpr(P::Pipeline::ReadsPackedInt4)
@@ -59,7 +59,8 @@ struct GroupedInt8NtWaspKernel
             if((a_alignment & 15u) != 0 || (b_alignment & 7u) != 0 || (c_alignment & 7u) != 0)
                 return false;
         }
-        constexpr index_t m_align =
+        static_assert(!MaskPackedM || (P::Pipeline::ReadsPackedInt4 && !P::Transpose));
+        constexpr index_t m_align = MaskPackedM ? 1 :
             (AllowTransposedMTail && P::Transpose && P::Pipeline::MasksInactiveN) ? 16 : P::BM;
         constexpr index_t n_align = (P::BN == 384 || P::Pipeline::MasksInactiveN) ? 32 : P::BN;
         return a.M % m_align == 0 && a.N % n_align == 0 && a.K % 128 == 0 && a.stride_Bs[0] > 0 &&
@@ -89,7 +90,7 @@ struct GroupedInt8NtWaspKernel
         }
     }
 
-    template <bool AllowTransposedMTail, class FallbackFn, class EpiFn>
+    template <bool AllowTransposedMTail, bool MaskPackedM = false, class FallbackFn, class EpiFn>
     CK_TILE_DEVICE static void
     run_tile(const GemmTransKernelArg* args, FallbackFn&& fallback_fn, EpiFn&& epi_fn)
     {
@@ -139,7 +140,7 @@ struct GroupedInt8NtWaspKernel
         if(mb >= a.M || nb >= a.N)
             return;
         __shared__ __align__(16) int8_t smem[P::Pipeline::kWaspLdsBytes];
-        if(!is_native<AllowTransposedMTail>(a, nb))
+        if(!is_native<AllowTransposedMTail, MaskPackedM>(a, nb))
         {
             fallback_fn(o, a, mb, nb, smem);
             return;
@@ -149,7 +150,7 @@ struct GroupedInt8NtWaspKernel
             static_cast<const int8_t*>(a.as_ptr[0]) + static_cast<long long>(mb) * a.stride_As[0];
         const auto* bp = static_cast<const int8_t*>(a.bs_ptr[0]) +
                          static_cast<long long>(nb) * a.stride_Bs[0];
-        constexpr bool has_m_tail = P::Transpose && P::Pipeline::MasksInactiveN;
+        constexpr bool has_m_tail = MaskPackedM || (P::Transpose && P::Pipeline::MasksInactiveN);
         const index_t m_valid     = has_m_tail ? min(index_t(P::BM), a.M - mb) : P::BM;
         typename P::Pipeline{}.run_raw_into(
             ap, a.stride_As[0], m_valid, bp, a.stride_Bs[0], a.N, nb, a.K / 128, acc, smem);
