@@ -50,26 +50,31 @@ CK_TILE_DEVICE void w8a8_nn_mmac(AccVec& acc, const FragVec& av, const FragVec& 
     }
     else
     {
-#if defined(__gfx938__) || defined(__gfx92a__) || defined(__gfx946__)
+#if defined(__gfx938__)
+        const auto& op0 = TransC ? bv : av;
+        const auto& op1 = TransC ? av : bv;
+        if constexpr(std::is_same_v<InDataType, fp8_t>)
+        {
+            asm volatile("v_mmac_f32_16x16x32_fp8_fp8 %0, %1, %2, %0"
+                         : "+v"(acc)
+                         : "v"(op0), "v"(op1)
+                         : "memory");
+        }
+        else
+        {
+            asm volatile("v_mmac_f32_16x16x32_bf8_bf8 %0, %1, %2, %0"
+                         : "+v"(acc)
+                         : "v"(op0), "v"(op1)
+                         : "memory");
+        }
+#elif defined(__gfx92a__) || defined(__gfx946__)
         auto op0 = TransC ? bv : av;
         auto op1 = TransC ? av : bv;
         asm volatile("" : "+v"(op0), "+v"(op1), "+v"(acc) :: "memory");
         if constexpr(std::is_same_v<InDataType, fp8_t>)
-        {
-#if defined(__gfx938__)
-            acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(op0, op1, acc, false, false);
-#else
             acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(op0, op1, acc);
-#endif
-        }
         else
-        {
-#if defined(__gfx938__)
-            acc = __builtin_hcu_mmac_f32_16x16x32_bf8_bf8_lit_lts(op0, op1, acc, false, false);
-#else
             acc = __builtin_hcu_mmac_f32_16x16x32_bf8_bf8(op0, op1, acc);
-#endif
-        }
         asm volatile("" : "+v"(acc) :: "memory");
 #else
         (void)acc; (void)av; (void)bv;
