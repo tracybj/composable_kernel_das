@@ -129,12 +129,14 @@ __global__ void grouped_w4a8_nt(const Args* args, const Scales* scales, int comm
     }
 }
 
-template <int WaveMTiles, int WaveNTiles, int WavesN>
+template <int WaveMTiles, int WaveNTiles, int WavesN, int KParts = 1>
 struct W4a8Tile
 {
+    static_assert(WavesPerBlock % (WavesN * KParts) == 0);
     static constexpr int WaveM = WaveMTiles * Mmac::kM;
     static constexpr int WaveN = WaveNTiles * Mmac::kN;
-    static constexpr int BlockM = WaveM * (WavesPerBlock / WavesN);
+    static constexpr int KPartitions = KParts;
+    static constexpr int BlockM = WaveM * (WavesPerBlock / (WavesN * KParts));
     static constexpr int BlockN = WaveN * WavesN;
 };
 
@@ -316,6 +318,9 @@ template <typename C, typename Tile, bool DirectWeight, bool DirectActivation = 
 __global__ void grouped_w4a8_nt_k128(const Args* args, const Scales* scales, int common_n, int common_k)
 {
     static_assert(!DirectActivation || DirectWeight);
+    constexpr int KParts = Tile::KPartitions;
+    static_assert(KParts == 1 || DirectActivation);
+    constexpr int WavesPerK = WavesPerBlock / KParts;
     constexpr int MTiles = Tile::WaveM / Mmac::kM;
     constexpr int NTiles = Tile::WaveN / Mmac::kN;
     constexpr int WavesN = Tile::BlockN / Tile::WaveN;
@@ -349,7 +354,8 @@ __global__ void grouped_w4a8_nt_k128(const Args* args, const Scales* scales, int
     if(block_m >= arg.M || arg.N != common_n || arg.K != common_k)
         return;
     const int tid = threadIdx.x;
-    const int wave = tid / WaveSize;
+    const int wave = tid / WaveSize % WavesPerK;
+    const int k_part = tid / (WaveSize * WavesPerK);
     const int lane = tid % WaveSize;
     const int local_m = (wave / WavesN) * Tile::WaveM;
     const int local_n = (wave % WavesN) * Tile::WaveN;
@@ -368,7 +374,7 @@ __global__ void grouped_w4a8_nt_k128(const Args* args, const Scales* scales, int
     if(!aligned || (!DirectActivation && block_m + Tile::BlockM > arg.M) ||
        block_n + Tile::BlockN > arg.N)
     {
-        if(first_m < arg.M && first_n < arg.N)
+        if(k_part == 0 && first_m < arg.M && first_n < arg.N)
         {
             if(aligned)
                 compute_w4a8_tile<C, MTiles, NTiles, true, true>(arg, scale, first_m, first_n, lane);
@@ -394,7 +400,7 @@ __global__ void grouped_w4a8_nt_k128(const Args* args, const Scales* scales, int
     const int lane_k = lane / Mmac::kAMLane *
                        (DirectWeight ? KTile / Mmac::kABKLane : Mmac::kABKPerLane);
     Mmac::CVecType acc[MTiles][NTiles]{};
-    for(int kb = 0; kb < common_k; kb += KTile)
+    for(int kb = k_part * KTile; kb < common_k; kb += KParts * KTile)
     {
         Vec packed_b[NTiles];
         if constexpr(DirectWeight)
@@ -468,7 +474,18 @@ __global__ void grouped_w4a8_nt_k128(const Args* args, const Scales* scales, int
                 {
                     using I64x2 = ck_tile::ext_vector_t<uint64_t, 2>;
                     const auto bytes = ck_tile::bit_cast<I64x2>(a_regs[i][step / 2]);
-                    av[i] = ck_tile::bit_cast<Mmac::AVecType>(bytes[step % 2]);
+                    const auto a_word = bytes[step % 2];
+                    if constexpr(KParts > 1)
+                    {
+                        // Permute A once to match the even/odd nibble lanes of every B column.
+                        using Words = ck_tile::ext_vector_t<uint32_t, 2>;
+                        const auto x = ck_tile::bit_cast<Words>(a_word);
+                        const Words packed_a{__builtin_amdgcn_perm(x[1], x[0], 0x06040200u),
+                                             __builtin_amdgcn_perm(x[1], x[0], 0x07050301u)};
+                        av[i] = ck_tile::bit_cast<Mmac::AVecType>(packed_a);
+                    }
+                    else
+                        av[i] = ck_tile::bit_cast<Mmac::AVecType>(a_word);
                 }
                 else
                 {
@@ -492,7 +509,16 @@ __global__ void grouped_w4a8_nt_k128(const Args* args, const Scales* scales, int
                         __builtin_assume_aligned(&b_lds[col][lds_offset(k / 2, col, BVectors)], 4),
                         sizeof(packed));
                 }
-                const auto bv = unpack_packed_weight(packed);
+                Mmac::BVecType bv;
+                if constexpr(KParts > 1)
+                {
+                    constexpr uint32_t HighNibble = 0xf0f0f0f0u;
+                    const ck_tile::ext_vector_t<uint32_t, 2> split{packed & HighNibble,
+                                                                 (packed << 4) & HighNibble};
+                    bv = ck_tile::bit_cast<Mmac::BVecType>(split);
+                }
+                else
+                    bv = unpack_packed_weight(packed);
                 #pragma unroll
                 for(int i = 0; i < MTiles; ++i)
                     MmacTransC{}(acc[i][j], av[i], bv);
@@ -500,6 +526,31 @@ __global__ void grouped_w4a8_nt_k128(const Args* args, const Scales* scales, int
         }
         if constexpr(!DirectActivation)
             __syncthreads(); // Wait for every wave before overwriting LDS.
+    }
+    if constexpr(KParts > 1)
+    {
+        // The first K partition keeps its sum in registers. Reduce the other
+        // partitions once per output tile, before applying channel scales.
+        __shared__ Mmac::CVecType partial[KParts - 1][MTiles][NTiles][WavesPerK * WaveSize];
+        const int lane_in_part = wave * WaveSize + lane;
+        if(k_part != 0)
+        {
+            #pragma unroll
+            for(int i = 0; i < MTiles; ++i)
+                #pragma unroll
+                for(int j = 0; j < NTiles; ++j)
+                    partial[k_part - 1][i][j][lane_in_part] = acc[i][j];
+        }
+        __syncthreads();
+        if(k_part != 0)
+            return;
+        #pragma unroll
+        for(int part = 0; part < KParts - 1; ++part)
+            #pragma unroll
+            for(int i = 0; i < MTiles; ++i)
+                #pragma unroll
+                for(int j = 0; j < NTiles; ++j)
+                    acc[i][j] += partial[part][i][j][lane_in_part];
     }
     store_w4a8_tile<C, DirectActivation>(arg, scale, acc, first_m, first_n, lane);
 }
@@ -733,6 +784,41 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         else
             launch_w4a8_wasp<C, W4WaspProblem<256, 2, 8>>(args, scales, groups, m, n, k, stream);
         return;
+    }
+    if(k % SharedK == 0 && n >= 128 && n % 32 == 0)
+    {
+        if(m == 32)
+        {
+            launch_w4a8_wasp<C, W4WaspProblem<32, 2, 4>>(args, scales, groups, m, n, k, stream);
+            return;
+        }
+        if(m == 64 || m == 128 || m == 256)
+        {
+            if(k <= 2048 || (m <= 128 && k <= 4096))
+                launch_w4a8_wasp<C, W4WaspProblem<64, 2, 4>>(args, scales, groups, m, n, k, stream);
+            else if(m == 64)
+                launch_w4a8_wasp<C, W4WaspProblem<64, 2, 8>>(args, scales, groups, m, n, k, stream);
+            else
+                launch_w4a8_wasp<C, W4WaspProblem<128, 2, 8>>(args, scales, groups, m, n, k, stream);
+            return;
+        }
+    }
+    if(k % SharedK == 0 && n % 32 == 0)
+    {
+        // Keep more output columns per block for long K and the small-grid
+        // 16-row cases where four K partitions cannot amortize the reduction.
+        if(m == 16 && n % 128 == 0 &&
+           (k > 4096 || (k > 1024 && k <= 1536 && groups <= 8)))
+        {
+            launch_w4a8_register_decode<C, W4a8Tile<1, 4, 2, 2>>(args, scales, groups, m, n, k, stream);
+            return;
+        }
+        if(m == 4 || (m == 2 && k <= 4096) || (m == 8 && k > 1024) ||
+           (m == 16 && k > 1024 && k <= 4096))
+        {
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>>(args, scales, groups, m, n, k, stream);
+            return;
+        }
     }
     // The wider tile trades CTA count for load reuse. Keep the compact tile
     // for a single M tile or when the grid would have too few independent CTAs.

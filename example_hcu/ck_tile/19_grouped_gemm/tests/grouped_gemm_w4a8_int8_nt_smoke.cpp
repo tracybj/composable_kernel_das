@@ -269,6 +269,10 @@ void run_cases()
     run_case<C>(128, 256, {8, 3, 0, 8}, false, false);
     run_case<C>(256, 256, {32, 17, 0, 31}, false, false);
     run_case<C>(256, 256, {32, 17, 0, 31}, true, false);
+    run_case<C>(64, 128, {4, 2, 0, 3}, false, false);
+    run_case<C>(64, 640, {4, 2, 0, 3}, true, false);
+    run_case<C>(160, 640, {32, 17, 0, 32}, false, false);
+    run_case<C>(160, 640, {64, 63, 0, 32}, false, false);
     run_case<C>(256, 128, {2048, 129, 0, 256}, false, false);
     run_case<C>(256, 128, {2048, 129, 0, 256}, true, false);
     run_case<C>(800, 128, {2048, 0, 255}, false, false);
