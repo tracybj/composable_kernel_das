@@ -266,6 +266,9 @@ void run_cases()
     run_case<C>(13, 1024, {2, 1, 0, 2}, true, false);
     run_case<C>(37, 1024, {4, 3, 2, 1, 0}, false, false);
     run_case<C>(37, 1232, {4, 3, 2, 1, 0}, true, false);
+    run_case<C>(128, 256, {8, 3, 0, 8}, false, false);
+    run_case<C>(256, 256, {32, 17, 0, 31}, false, false);
+    run_case<C>(256, 256, {32, 17, 0, 31}, true, false);
     run_case<C>(132, 1232, {2, 5, 0, 17}, false, false);
     run_case<C>(1, 131071, {1}, false, true);
 }
