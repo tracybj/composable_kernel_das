@@ -316,7 +316,8 @@ using SharedTile = W4a8Tile<2, 4, 2>;
 using DirectWeightTile = W4a8Tile<4, 4, 4>;
 constexpr int SharedK = 128;
 
-template <typename C, typename Tile, bool DirectWeight, bool DirectActivation = false, int KTile = SharedK>
+template <typename C, typename Tile, bool DirectWeight, bool DirectActivation = false, int KTile = SharedK,
+          bool ParallelReduce = false>
 __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, int common_n, int common_k)
 {
     static_assert(!DirectActivation || DirectWeight);
@@ -524,7 +525,54 @@ __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, i
         if constexpr(!DirectActivation)
             __syncthreads(); // Wait for every wave before overwriting LDS.
     }
-    if constexpr(KParts > 1)
+    if constexpr(ParallelReduce)
+    {
+        static_assert(KParts > 1 && DirectActivation);
+        constexpr int Lanes = WavesPerK * WaveSize;
+        const int lane_in_part = wave * WaveSize + lane;
+        constexpr int Components = MmacTransC::kCM0PerLane;
+        // Assign one or more output fragments to each partition. Keep each
+        // fragment contiguous in LDS so its output lanes use different banks.
+        __shared__ int32_t sums[MTiles][NTiles][Components][KParts][Lanes];
+        #pragma unroll
+        for(int i = 0; i < MTiles; ++i)
+            #pragma unroll
+            for(int j = 0; j < NTiles; ++j)
+                #pragma unroll
+                for(int row = 0; row < Components; ++row)
+                {
+                    const int m = first_m + i * Mmac::kM + lane / MmacTransC::kCNLane +
+                                  row * MmacTransC::kCMLane;
+                    if(m < arg.M)
+                        sums[i][j][row][k_part][lane_in_part] = acc[i][j][row];
+                }
+        __syncthreads();
+        auto* output = static_cast<C*>(arg.e_ptr);
+        #pragma unroll
+        for(int i = 0; i < MTiles; ++i)
+            #pragma unroll
+            for(int j = 0; j < NTiles; ++j)
+                #pragma unroll
+                for(int row = 0; row < Components; ++row)
+                {
+                    const int worker = ((i * Components + row) * NTiles + j) % KParts;
+                    const int m = first_m + i * Mmac::kM + lane / MmacTransC::kCNLane +
+                                  row * MmacTransC::kCMLane;
+                    const int n = first_n + j * Mmac::kN + lane % MmacTransC::kCNLane;
+                    if(k_part == worker && m < arg.M)
+                    {
+                        int32_t sum = 0;
+                        #pragma unroll
+                        for(int p = 0; p < KParts; ++p)
+                            sum += sums[i][j][row][p][lane_in_part];
+                        const float sa = scale.a ? scale.a[int64_t(m) * scale.a_stride] : 1.0f;
+                        const float sb = scale.b ? scale.b[int64_t(n) * scale.b_stride] : 1.0f;
+                        output[int64_t(m) * arg.stride_E + n] = dequantize_w4a8<C>(sum, sa, sb);
+                    }
+                }
+        return;
+    }
+    else if constexpr(KParts > 1)
     {
         // The first K partition keeps its sum in registers. Reduce the other
         // partitions once per output tile, before applying channel scales.
@@ -736,7 +784,7 @@ void launch_w4a8_one_row(const Args* args, const Scales* scales, int groups, int
     w4a8_dot_one_row<C, KLanes, Waves><<<grid, WaveSize * Waves, 0, stream>>>(args, scales, n, k);
 }
 
-template <typename C, typename Tile, int KTile = SharedK>
+template <typename C, typename Tile, int KTile = SharedK, bool ParallelReduce = false>
 void launch_w4a8_register_decode(const Args* args,
                                  const Scales* scales,
                                  int groups,
@@ -746,8 +794,8 @@ void launch_w4a8_register_decode(const Args* args,
                                  hipStream_t stream)
 {
     const dim3 grid(n / Tile::BlockN, (m - 1) / Tile::BlockM + 1, groups);
-    grouped_w4a8_nt_k_tile<C, Tile, true, true, KTile><<<grid, Tile::BlockWaves * WaveSize, 0, stream>>>(
-        args, scales, n, k);
+    grouped_w4a8_nt_k_tile<C, Tile, true, true, KTile, ParallelReduce>
+        <<<grid, Tile::BlockWaves * WaveSize, 0, stream>>>(args, scales, n, k);
 }
 
 template <int Rows, int Batch, int Waves, bool MaskRows_ = false, int KTeams = 1>
@@ -978,13 +1026,13 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         // with the larger workgroups.
         if(m == 8 && groups > 16 && k >= 3584 && k <= 6144 && k % (2 * SharedK) == 0)
         {
-            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>>(
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>, SharedK, true>(
                 args, scales, groups, m, n, k, stream);
             return;
         }
         if(k >= 1536 && k % (2 * SharedK) == 0 && (m == 8 || (m == 4 && k <= 2048)))
         {
-            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK>(
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true>(
                 args, scales, groups, m, n, k, stream);
             return;
         }
@@ -996,8 +1044,13 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
             launch_w4a8_register_decode<C, W4a8Tile<1, 4, 2, 2>>(args, scales, groups, m, n, k, stream);
             return;
         }
-        if(m == 4 || (m == 2 && k <= 4096) || (m == 8 && k > 1024) ||
-           (m == 16 && k > 1024 && k <= 4096))
+        if(((m == 2 || m == 4) && k <= 2048) || (m == 8 && k > 1024))
+        {
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, SharedK, true>(
+                args, scales, groups, m, n, k, stream);
+            return;
+        }
+        if(m == 4 || (m == 2 && k <= 4096) || (m == 16 && k > 1024 && k <= 4096))
         {
             launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>>(args, scales, groups, m, n, k, stream);
             return;
