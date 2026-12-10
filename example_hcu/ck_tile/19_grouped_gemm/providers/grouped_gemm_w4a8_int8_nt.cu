@@ -301,24 +301,43 @@ void launch_tiled(const Args* args, const Scales* scales, int groups, int m, int
 }
 
 using SharedTile = W4a8Tile<2, 4, 2>;
+using DirectWeightTile = W4a8Tile<4, 4, 4>;
 constexpr int SharedK = 128;
 
-template <typename C>
+template <typename C, bool DirectWeight>
 __global__ void grouped_w4a8_nt_lds(const Args* args, const Scales* scales, int common_n, int common_k)
 {
-    constexpr int MTiles = 2, NTiles = 4, WavesN = 2;
-    using Tile = SharedTile;
+    using Tile = std::conditional_t<DirectWeight, DirectWeightTile, SharedTile>;
+    constexpr int MTiles = Tile::WaveM / Mmac::kM;
+    constexpr int NTiles = Tile::WaveN / Mmac::kN;
+    constexpr int WavesN = Tile::BlockN / Tile::WaveN;
     constexpr int KTile = SharedK;
     constexpr int AStride = KTile;
     constexpr int BStride = KTile / 2;
     using Vec = ck_tile::ext_vector_t<uint32_t, 4>;
     constexpr int Threads = WavesPerBlock * WaveSize;
     alignas(16) __shared__ int8_t a_lds[Tile::BlockM][AStride];
-    alignas(16) __shared__ uint8_t b_lds[Tile::BlockN][BStride];
+    alignas(16) __shared__ uint8_t b_lds[DirectWeight ? 1 : Tile::BlockN][BStride];
 
     const auto& arg = args[blockIdx.z].group_karg;
-    const int block_m = blockIdx.y * Tile::BlockM;
-    const int block_n = blockIdx.x * Tile::BlockN;
+    uint32_t tile_m = blockIdx.y;
+    uint32_t tile_n = blockIdx.x;
+    if constexpr(DirectWeight)
+    {
+        constexpr uint32_t GroupM = 16;
+        if(common_k >= 2048 && gridDim.y % GroupM == 0)
+        {
+            // Keep consecutive CTAs on the same B tile for long reductions.
+            const uint64_t linear = uint64_t{blockIdx.y} * gridDim.x + blockIdx.x;
+            const uint64_t group_span = uint64_t{gridDim.x} * GroupM;
+            const uint64_t cluster = linear / group_span;
+            const uint64_t in_cluster = linear - cluster * group_span;
+            tile_m = cluster * GroupM + in_cluster % GroupM;
+            tile_n = in_cluster / GroupM;
+        }
+    }
+    const int block_m = tile_m * Tile::BlockM;
+    const int block_n = tile_n * Tile::BlockN;
     if(block_m >= arg.M || arg.N != common_n || arg.K != common_k)
         return;
     const int tid = threadIdx.x;
@@ -361,10 +380,23 @@ __global__ void grouped_w4a8_nt_lds(const Args* args, const Scales* scales, int 
     };
     const int input_m = local_m + lane % Mmac::kAMLane;
     const int input_n = local_n + lane % Mmac::kBNLane;
-    const int lane_k = lane / Mmac::kAMLane * Mmac::kABKPerLane;
+    // With direct B, consecutive MMAC steps consume adjacent fragments
+    // within each lane's 16 packed bytes. A uses the same permutation of K.
+    const int lane_k = lane / Mmac::kAMLane *
+                       (DirectWeight ? KTile / Mmac::kABKLane : Mmac::kABKPerLane);
     Mmac::CVecType acc[MTiles][NTiles]{};
     for(int kb = 0; kb < common_k; kb += KTile)
     {
+        Vec packed_b[NTiles];
+        if constexpr(DirectWeight)
+        {
+            const auto* b_row = b + int64_t{block_n + input_n} * stride_b + lane_k / 2;
+            #pragma unroll
+            for(int j = 0; j < NTiles; ++j)
+                __builtin_memcpy(&packed_b[j],
+                    __builtin_assume_aligned(b_row + int64_t{j * Mmac::kN} * stride_b + kb / 2, 16),
+                    sizeof(Vec));
+        }
         #pragma unroll
         for(int v = 0; v < Tile::BlockM * AVectors / Threads; ++v)
         {
@@ -375,33 +407,44 @@ __global__ void grouped_w4a8_nt_lds(const Args* args, const Scales* scales, int 
             __builtin_memcpy(__builtin_assume_aligned(&a_lds[row][lds_offset(offset, row, AVectors)], 16),
                              __builtin_assume_aligned(src, 16), sizeof(Vec));
         }
-        #pragma unroll
-        for(int v = 0; v < Tile::BlockN * BVectors / Threads; ++v)
+        if constexpr(!DirectWeight)
         {
-            const int i = tid + v * Threads;
-            const int col = i / BVectors;
-            const int offset = i % BVectors * sizeof(Vec);
-            const auto* src = b + int64_t{block_n + col} * stride_b + kb / 2 + offset;
-            __builtin_memcpy(__builtin_assume_aligned(&b_lds[col][lds_offset(offset, col, BVectors)], 16),
-                             __builtin_assume_aligned(src, 16), sizeof(Vec));
+            #pragma unroll
+            for(int v = 0; v < Tile::BlockN * BVectors / Threads; ++v)
+            {
+                const int i = tid + v * Threads;
+                const int col = i / BVectors;
+                const int offset = i % BVectors * sizeof(Vec);
+                const auto* src = b + int64_t{block_n + col} * stride_b + kb / 2 + offset;
+                __builtin_memcpy(__builtin_assume_aligned(&b_lds[col][lds_offset(offset, col, BVectors)], 16),
+                                 __builtin_assume_aligned(src, 16), sizeof(Vec));
+            }
         }
         __syncthreads(); // All four waves consume the same staged tile.
         #pragma unroll
-        for(int k = 0; k < KTile; k += Mmac::kK)
+        for(int step = 0; step < KTile / Mmac::kK; ++step)
         {
+            const int k = lane_k + step * (DirectWeight ? Mmac::kABKPerLane : Mmac::kK);
             Mmac::AVecType av[MTiles];
             #pragma unroll
             for(int i = 0; i < MTiles; ++i)
                 __builtin_memcpy(&av[i],
-                    __builtin_assume_aligned(&a_lds[input_m + i * Mmac::kM][lds_offset(k + lane_k, input_m + i * Mmac::kM, AVectors)], 8),
+                    __builtin_assume_aligned(&a_lds[input_m + i * Mmac::kM][lds_offset(k, input_m + i * Mmac::kM, AVectors)], 8),
                     sizeof(av[i]));
             #pragma unroll
             for(int j = 0; j < NTiles; ++j)
             {
                 uint32_t packed;
-                __builtin_memcpy(&packed,
-                    __builtin_assume_aligned(&b_lds[input_n + j * Mmac::kN][lds_offset((k + lane_k) / 2, input_n + j * Mmac::kN, BVectors)], 4),
-                    sizeof(packed));
+                if constexpr(DirectWeight)
+                    packed = packed_b[j][step];
+                else
+                {
+                    const int col = input_n + j * Mmac::kN;
+                    __builtin_memcpy(
+                        &packed,
+                        __builtin_assume_aligned(&b_lds[col][lds_offset(k / 2, col, BVectors)], 4),
+                        sizeof(packed));
+                }
                 const auto bv = unpack_packed_weight(packed);
                 #pragma unroll
                 for(int i = 0; i < MTiles; ++i)
@@ -413,11 +456,94 @@ __global__ void grouped_w4a8_nt_lds(const Args* args, const Scales* scales, int 
     store_w4a8_tile<C, false>(arg, scale, acc, first_m, first_n, lane);
 }
 
+template <typename C, int KLanes, bool Aligned>
+CK_TILE_DEVICE void w4a8_decode_one_row(const ck_tile::UniversalGemmKernelArgs<>& arg,
+                                      const Scales& scale)
+{
+    constexpr int LanesN = WaveSize / KLanes;
+    constexpr int Cols = LanesN * WavesPerBlock;
+    constexpr int StepK = 16;
+    constexpr int ChunkK = KLanes * StepK;
+    using AFragment = ck_tile::ext_vector_t<int32_t, 4>;
+    using BPacked = ck_tile::ext_vector_t<uint32_t, 2>;
+    const int k_lane = threadIdx.x % KLanes;
+    const int wave = threadIdx.x / WaveSize;
+    const int lane_n = threadIdx.x % WaveSize / KLanes;
+    const int n_base = blockIdx.x * Cols + wave * LanesN + lane_n;
+    if(n_base >= arg.N)
+        return;
+    const auto* a = static_cast<const int8_t*>(arg.as_ptr[0]);
+    const auto* b = static_cast<const uint8_t*>(arg.bs_ptr[0]);
+    int32_t low_sum = 0;
+    int32_t high_sum = 0;
+    for(int k = k_lane * StepK; k < arg.K; k += ChunkK)
+    {
+        AFragment av;
+        const auto* src_a = a + k;
+        if constexpr(Aligned)
+            src_a = static_cast<const int8_t*>(__builtin_assume_aligned(src_a, 16));
+        __builtin_memcpy(&av, src_a, sizeof(av));
+
+        const auto* src_b = b + int64_t{n_base} * arg.stride_Bs[0] + k / 2;
+        if constexpr(Aligned)
+            src_b = static_cast<const uint8_t*>(__builtin_assume_aligned(src_b, 8));
+        BPacked bv;
+        __builtin_memcpy(&bv, src_b, sizeof(bv));
+        const auto left = unpack_packed_weight(bv[0]);
+        const auto right = unpack_packed_weight(bv[1]);
+        low_sum = __builtin_amdgcn_sdot4(av[0], left[0], low_sum, false);
+        low_sum = __builtin_amdgcn_sdot4(av[1], left[1], low_sum, false);
+        high_sum = __builtin_amdgcn_sdot4(av[2], right[0], high_sum, false);
+        high_sum = __builtin_amdgcn_sdot4(av[3], right[1], high_sum, false);
+    }
+
+    int32_t acc = low_sum + high_sum;
+    #pragma unroll
+    for(int shift = KLanes / 2; shift != 0; shift /= 2)
+        acc += __shfl_down(acc, shift, KLanes);
+    if(k_lane == 0)
+    {
+        const float sa = scale.a ? scale.a[0] : 1.0f;
+        const float sb = scale.b ? scale.b[int64_t{n_base} * scale.b_stride] : 1.0f;
+        static_cast<C*>(arg.e_ptr)[n_base] = dequantize_w4a8<C>(acc, sa, sb);
+    }
+}
+
+template <typename C, int KLanes>
+__global__ void grouped_w4a8_nt_dot(const Args* args, const Scales* scales, int n, int k)
+{
+    const auto& arg = args[blockIdx.z].group_karg;
+    if(arg.M != 1 || arg.N != n || arg.K != k)
+        return;
+    const auto& scale = scales[blockIdx.z];
+    if((reinterpret_cast<uintptr_t>(arg.as_ptr[0]) & 15u) == 0 &&
+       ((reinterpret_cast<uintptr_t>(arg.bs_ptr[0]) | uint32_t(arg.stride_Bs[0])) & 7u) == 0)
+        w4a8_decode_one_row<C, KLanes, true>(arg, scale);
+    else
+        w4a8_decode_one_row<C, KLanes, false>(arg, scale);
+}
+
+template <typename C, int KLanes>
+void launch_w4a8_dot(const Args* args, const Scales* scales, int groups, int n, int k, hipStream_t stream)
+{
+    constexpr int Cols = WaveSize * WavesPerBlock / KLanes;
+    const dim3 grid((n - 1) / Cols + 1, 1, groups);
+    grouped_w4a8_nt_dot<C, KLanes><<<grid, WavesPerBlock * WaveSize, 0, stream>>>(
+        args, scales, n, k);
+}
+
 template <typename C>
 void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                     hipStream_t stream)
 {
-    if(k % Mmac::kABKPerLane != 0)
+    if(m == 1 && k % 16 == 0)
+    {
+        if(k <= 2048)
+            launch_w4a8_dot<C, 16>(args, scales, groups, n, k, stream);
+        else
+            launch_w4a8_dot<C, 32>(args, scales, groups, n, k, stream);
+    }
+    else if(k % Mmac::kABKPerLane != 0)
     {
         const dim3 grid((n - 1) / BlockN + 1, (m - 1) / Mmac::kM + 1, groups);
         grouped_w4a8_nt<C><<<grid, WavesPerBlock * WaveSize, 0, stream>>>(args, scales, n, k);
@@ -432,12 +558,19 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         else
             launch_tiled<C, 1, 1, 4>(args, scales, groups, m, n, k, stream);
     }
+    else if(k % SharedK == 0 && m % DirectWeightTile::BlockM == 0 &&
+            n % DirectWeightTile::BlockN == 0)
+    {
+        const dim3 grid(n / DirectWeightTile::BlockN, m / DirectWeightTile::BlockM, groups);
+        grouped_w4a8_nt_lds<C, true><<<grid, WavesPerBlock * WaveSize, 0, stream>>>(
+            args, scales, n, k);
+    }
     else if(k % SharedK == 0 && m >= SharedTile::BlockM && n >= SharedTile::BlockN)
     {
         const dim3 grid((n - 1) / SharedTile::BlockN + 1,
                         (m - 1) / SharedTile::BlockM + 1,
                         groups);
-        grouped_w4a8_nt_lds<C><<<grid, WavesPerBlock * WaveSize, 0, stream>>>(
+        grouped_w4a8_nt_lds<C, false><<<grid, WavesPerBlock * WaveSize, 0, stream>>>(
             args, scales, n, k);
     }
     else
