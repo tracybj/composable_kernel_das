@@ -695,7 +695,7 @@ struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
                          true, false, false, false, true>;
 };
 
-template <class C, class P>
+template <class C, class P, bool VectorEpilogue>
 struct W4WaspEpilogue
 {
     CK_TILE_DEVICE void operator()(const ck_tile::UniversalGemmKernelArgs<>& arg, int mb, int nb,
@@ -706,11 +706,22 @@ struct W4WaspEpilogue
             return;
         const int n = nb + (wave - P::ProducerWaves) * 32 + (lane / 16) * 4;
         float sb[2][4];
-        #pragma unroll
-        for(int j = 0; j < 2; ++j)
+        const bool load_scale_vectors = VectorEpilogue && scales.b && scales.b_stride == 1 &&
+                                        (reinterpret_cast<uintptr_t>(scales.b) & 15u) == 0;
+        if(load_scale_vectors)
+        {
+            __builtin_memcpy(sb[0], __builtin_assume_aligned(scales.b + n, 16), sizeof(sb[0]));
+            __builtin_memcpy(sb[1], __builtin_assume_aligned(scales.b + n + 16, 16), sizeof(sb[1]));
+        }
+        else
+        {
             #pragma unroll
-            for(int col = 0; col < 4; ++col)
-                sb[j][col] = scales.b ? scales.b[int64_t(n + j * 16 + col) * scales.b_stride] : 1.0f;
+            for(int j = 0; j < 2; ++j)
+                #pragma unroll
+                for(int col = 0; col < 4; ++col)
+                    sb[j][col] =
+                        scales.b ? scales.b[int64_t(n + j * 16 + col) * scales.b_stride] : 1.0f;
+        }
         #pragma unroll
         for(int i = 0; i < P::BM / 16; ++i)
         {
@@ -723,17 +734,36 @@ struct W4WaspEpilogue
                 const auto v = acc.v[i * 2 + j];
                 int r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
                 ck_tile::transpose_mmac_4x4(lane, lane / 16, r0, r1, r2, r3);
-                const C out[] = {dequantize_w4a8<C>(r0, sa, sb[j][0]),
-                                 dequantize_w4a8<C>(r1, sa, sb[j][1]),
-                                 dequantize_w4a8<C>(r2, sa, sb[j][2]),
-                                 dequantize_w4a8<C>(r3, sa, sb[j][3])};
-                __builtin_memcpy(__builtin_assume_aligned(row_ptr + j * 16, 8), &out, sizeof(out));
+                auto* dst = __builtin_assume_aligned(row_ptr + j * 16, 8);
+                if constexpr(VectorEpilogue)
+                {
+                    using ck_tile::int8_nt_paired_fast::FloatPair;
+                    using ck_tile::int8_nt_paired_fast::pk_mul;
+                    const FloatPair scale_a{sa, sa};
+                    // W4A8 accumulators are multiples of 16. Remove that
+                    // factor and preserve the FP32 rounding between A and B scales.
+                    const auto low = pk_mul(pk_mul(FloatPair{float(r0 >> 4), float(r1 >> 4)}, scale_a),
+                                            FloatPair{sb[j][0], sb[j][1]});
+                    const auto high = pk_mul(pk_mul(FloatPair{float(r2 >> 4), float(r3 >> 4)}, scale_a),
+                                             FloatPair{sb[j][2], sb[j][3]});
+                    const C out[] = {ck_tile::type_convert<C>(low[0]), ck_tile::type_convert<C>(low[1]),
+                                     ck_tile::type_convert<C>(high[0]), ck_tile::type_convert<C>(high[1])};
+                    __builtin_memcpy(dst, &out, sizeof(out));
+                }
+                else
+                {
+                    const C out[] = {dequantize_w4a8<C>(r0, sa, sb[j][0]),
+                                     dequantize_w4a8<C>(r1, sa, sb[j][1]),
+                                     dequantize_w4a8<C>(r2, sa, sb[j][2]),
+                                     dequantize_w4a8<C>(r3, sa, sb[j][3])};
+                    __builtin_memcpy(dst, &out, sizeof(out));
+                }
             }
         }
     }
 };
 
-template <typename C, typename P>
+template <typename C, typename P, bool VectorEpilogue>
 __global__ __launch_bounds__(P::Threads)
 void grouped_w4a8_nt_wasp(const Args* args, const Scales* scales, int n, int k)
 {
@@ -758,17 +788,17 @@ void grouped_w4a8_nt_wasp(const Args* args, const Scales* scales, int n, int k)
                     a, scale, mb + (t / tiles_n) * FallbackM, nb + (t % tiles_n) * FallbackN, lane);
         },
         [&scale](const auto& original, const auto&, int mb, int nb, const auto& acc, int8_t*) {
-            W4WaspEpilogue<C, P>{}(original, mb, nb, acc, scale);
+            W4WaspEpilogue<C, P, VectorEpilogue>{}(original, mb, nb, acc, scale);
         });
 }
 
-template <typename C, typename P>
+template <typename C, typename P, bool VectorEpilogue = false>
 void launch_w4a8_wasp(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                      hipStream_t stream)
 {
     const auto tiles = ((m - 1) / P::BM + 1) * ((n - 1) / P::BN + 1);
     const dim3 grid(tiles, 1, groups);
-    grouped_w4a8_nt_wasp<C, P><<<grid, P::Threads, 0, stream>>>(args, scales, n, k);
+    grouped_w4a8_nt_wasp<C, P, VectorEpilogue><<<grid, P::Threads, 0, stream>>>(args, scales, n, k);
 }
 
 template <typename C>
@@ -778,7 +808,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     if(m >= 2048 && m % 256 == 0 && n >= 256 && n % 32 == 0 && k % SharedK == 0)
     {
         if(k <= 2048 && n % 256 == 0)
-            launch_w4a8_wasp<C, W4WaspProblem<128, 2, 8>>(args, scales, groups, m, n, k, stream);
+            launch_w4a8_wasp<C, W4WaspProblem<128, 2, 8>, true>(args, scales, groups, m, n, k, stream);
         else if(n >= 768)
             launch_w4a8_wasp<C, W4WaspProblem<256, 4, 12>>(args, scales, groups, m, n, k, stream);
         else
