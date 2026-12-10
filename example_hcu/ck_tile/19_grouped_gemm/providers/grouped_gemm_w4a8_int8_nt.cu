@@ -668,7 +668,7 @@ template <typename C, int KLanes, int Waves>
 __global__ void w4a8_dot_one_row(const Args* args, const Scales* scales, int n, int k)
 {
     constexpr int StepK = 32;
-    static_assert(KLanes == 16 || KLanes == 32);
+    static_assert(KLanes == 8 || KLanes == 16 || KLanes == 32);
     using AVector = ck_tile::ext_vector_t<int32_t, StepK / 4>;
     using BVector = ck_tile::ext_vector_t<uint32_t, StepK / 8>;
     const auto& a = args[blockIdx.z].group_karg;
@@ -709,13 +709,14 @@ __global__ void w4a8_dot_one_row(const Args* args, const Scales* scales, int n, 
             high = __builtin_amdgcn_sdot4(av[2 * i + 1], w[1], high, false);
         }
     }
-    // Row shifts reduce the first 16 K lanes without LDS. A 32-lane
-    // subgroup combines the two 16-lane rows once at the end.
+    // Row shifts reduce each group of up to 16 K lanes without LDS. A
+    // 32-lane subgroup combines the two 16-lane rows once at the end.
     int32_t value = low + high;
     value += __builtin_amdgcn_mov_dpp(value, 0x101, 0xf, 0xf, false);
     value += __builtin_amdgcn_mov_dpp(value, 0x102, 0xf, 0xf, false);
     value += __builtin_amdgcn_mov_dpp(value, 0x104, 0xf, 0xf, false);
-    value += __builtin_amdgcn_mov_dpp(value, 0x108, 0xf, 0xf, false);
+    if constexpr(KLanes >= 16)
+        value += __builtin_amdgcn_mov_dpp(value, 0x108, 0xf, 0xf, false);
     if constexpr(KLanes == 32)
         value += __shfl_down(value, 16, KLanes);
     if(k_lane == 0)
@@ -973,6 +974,14 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                 args, scales, groups, m, n, k, stream);
             return;
         }
+        // Use eight K partitions when enough groups can fill the device
+        // with the larger workgroups.
+        if(m == 8 && groups > 16 && k >= 3584 && k <= 6144 && k % (2 * SharedK) == 0)
+        {
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>>(
+                args, scales, groups, m, n, k, stream);
+            return;
+        }
         if(k >= 1536 && k % (2 * SharedK) == 0 && (m == 8 || (m == 4 && k <= 2048)))
         {
             launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK>(
@@ -1003,7 +1012,9 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     {
         if(k % 32 == 0)
         {
-            if(k <= 1024)
+            if(k <= 768)
+                launch_w4a8_one_row<C, 8, 2>(args, scales, groups, n, k, stream);
+            else if(k <= 1024)
                 launch_w4a8_one_row<C, 16, 4>(args, scales, groups, n, k, stream);
             else if(k <= 2048)
                 launch_w4a8_one_row<C, 16, 2>(args, scales, groups, n, k, stream);
