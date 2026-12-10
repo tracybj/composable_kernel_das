@@ -271,6 +271,9 @@ void run_cases()
     run_case<C>(256, 256, {32, 17, 0, 31}, true, false);
     run_case<C>(67, 1536, {1, 0, 1}, true, false);
     run_case<C>(67, 2336, {1, 0, 1}, false, false);
+    run_case<C>(64, 2688, {4, 2, 0, 3}, false, false);
+    run_case<C>(64, 1536, {8, 4, 3, 0}, false, false);
+    run_case<C>(64, 1536, {8, 4, 3, 0}, true, false);
     run_case<C>(64, 128, {4, 2, 0, 3}, false, false);
     run_case<C>(64, 640, {4, 2, 0, 3}, true, false);
     std::vector<int> masked_wasp_lengths(40, 0);
