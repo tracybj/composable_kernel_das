@@ -456,8 +456,8 @@ __global__ void grouped_w4a8_nt_lds(const Args* args, const Scales* scales, int 
     store_w4a8_tile<C, false>(arg, scale, acc, first_m, first_n, lane);
 }
 
-template <typename C, int KLanes, bool Aligned>
-CK_TILE_DEVICE void w4a8_decode_one_row(const ck_tile::UniversalGemmKernelArgs<>& arg,
+template <typename C, int KLanes, bool Aligned, int Rows, bool MaskM>
+CK_TILE_DEVICE void w4a8_decode_rows(const ck_tile::UniversalGemmKernelArgs<>& arg,
                                       const Scales& scale)
 {
     constexpr int LanesN = WaveSize / KLanes;
@@ -474,16 +474,10 @@ CK_TILE_DEVICE void w4a8_decode_one_row(const ck_tile::UniversalGemmKernelArgs<>
         return;
     const auto* a = static_cast<const int8_t*>(arg.as_ptr[0]);
     const auto* b = static_cast<const uint8_t*>(arg.bs_ptr[0]);
-    int32_t low_sum = 0;
-    int32_t high_sum = 0;
+    int32_t low_sum[Rows]{};
+    int32_t high_sum[Rows]{};
     for(int k = k_lane * StepK; k < arg.K; k += ChunkK)
     {
-        AFragment av;
-        const auto* src_a = a + k;
-        if constexpr(Aligned)
-            src_a = static_cast<const int8_t*>(__builtin_assume_aligned(src_a, 16));
-        __builtin_memcpy(&av, src_a, sizeof(av));
-
         const auto* src_b = b + int64_t{n_base} * arg.stride_Bs[0] + k / 2;
         if constexpr(Aligned)
             src_b = static_cast<const uint8_t*>(__builtin_assume_aligned(src_b, 8));
@@ -491,44 +485,86 @@ CK_TILE_DEVICE void w4a8_decode_one_row(const ck_tile::UniversalGemmKernelArgs<>
         __builtin_memcpy(&bv, src_b, sizeof(bv));
         const auto left = unpack_packed_weight(bv[0]);
         const auto right = unpack_packed_weight(bv[1]);
-        low_sum = __builtin_amdgcn_sdot4(av[0], left[0], low_sum, false);
-        low_sum = __builtin_amdgcn_sdot4(av[1], left[1], low_sum, false);
-        high_sum = __builtin_amdgcn_sdot4(av[2], right[0], high_sum, false);
-        high_sum = __builtin_amdgcn_sdot4(av[3], right[1], high_sum, false);
-    }
+        #pragma unroll
+        for(int row = 0; row < Rows; ++row)
+        {
+            if constexpr(MaskM)
+            {
+                if(row >= arg.M)
+                    continue;
+            }
+            AFragment av;
+            const auto* src_a = a + int64_t{row} * arg.stride_As[0] + k;
+            if constexpr(Aligned)
+                src_a = static_cast<const int8_t*>(__builtin_assume_aligned(src_a, 16));
+            __builtin_memcpy(&av, src_a, sizeof(av));
 
-    int32_t acc = low_sum + high_sum;
+            low_sum[row] = __builtin_amdgcn_sdot4(av[0], left[0], low_sum[row], false);
+            low_sum[row] = __builtin_amdgcn_sdot4(av[1], left[1], low_sum[row], false);
+            high_sum[row] = __builtin_amdgcn_sdot4(av[2], right[0], high_sum[row], false);
+            high_sum[row] = __builtin_amdgcn_sdot4(av[3], right[1], high_sum[row], false);
+        }
+    }
     #pragma unroll
-    for(int shift = KLanes / 2; shift != 0; shift /= 2)
-        acc += __shfl_down(acc, shift, KLanes);
-    if(k_lane == 0)
+    for(int row = 0; row < Rows; ++row)
     {
-        const float sa = scale.a ? scale.a[0] : 1.0f;
-        const float sb = scale.b ? scale.b[int64_t{n_base} * scale.b_stride] : 1.0f;
-        static_cast<C*>(arg.e_ptr)[n_base] = dequantize_w4a8<C>(acc, sa, sb);
+        if constexpr(MaskM)
+        {
+            if(row >= arg.M)
+                continue;
+        }
+        int32_t acc = low_sum[row] + high_sum[row];
+        #pragma unroll
+        for(int shift = KLanes / 2; shift != 0; shift /= 2)
+            acc += __shfl_down(acc, shift, KLanes);
+        if(k_lane == 0)
+        {
+            const float sa = scale.a ? scale.a[int64_t{row} * scale.a_stride] : 1.0f;
+            const float sb = scale.b ? scale.b[int64_t{n_base} * scale.b_stride] : 1.0f;
+            static_cast<C*>(arg.e_ptr)[int64_t{row} * arg.stride_E + n_base] =
+                dequantize_w4a8<C>(acc, sa, sb);
+        }
     }
 }
 
-template <typename C, int KLanes>
+template <typename C, int KLanes, int Rows, bool MaskM>
+CK_TILE_DEVICE void compute_w4a8_decode(const ck_tile::UniversalGemmKernelArgs<>& arg,
+                                        const Scales& scale)
+{
+    const auto a_alignment = reinterpret_cast<uintptr_t>(arg.as_ptr[0]) |
+                             (Rows == 1 ? 0u : uint32_t(arg.stride_As[0]));
+    const auto b_alignment = reinterpret_cast<uintptr_t>(arg.bs_ptr[0]) |
+                             uint32_t(arg.stride_Bs[0]);
+    if((a_alignment & 15u) == 0 && (b_alignment & 7u) == 0)
+        w4a8_decode_rows<C, KLanes, true, Rows, MaskM>(arg, scale);
+    else
+        w4a8_decode_rows<C, KLanes, false, Rows, MaskM>(arg, scale);
+}
+
+template <typename C, int KLanes, int Rows>
 __global__ void grouped_w4a8_nt_dot(const Args* args, const Scales* scales, int n, int k)
 {
     const auto& arg = args[blockIdx.z].group_karg;
-    if(arg.M != 1 || arg.N != n || arg.K != k)
+    if(arg.M <= 0 || arg.M > Rows || arg.N != n || arg.K != k)
         return;
     const auto& scale = scales[blockIdx.z];
-    if((reinterpret_cast<uintptr_t>(arg.as_ptr[0]) & 15u) == 0 &&
-       ((reinterpret_cast<uintptr_t>(arg.bs_ptr[0]) | uint32_t(arg.stride_Bs[0])) & 7u) == 0)
-        w4a8_decode_one_row<C, KLanes, true>(arg, scale);
-    else
-        w4a8_decode_one_row<C, KLanes, false>(arg, scale);
+    if constexpr(Rows > 1)
+    {
+        if(arg.M < Rows)
+        {
+            compute_w4a8_decode<C, KLanes, Rows, true>(arg, scale);
+            return;
+        }
+    }
+    compute_w4a8_decode<C, KLanes, Rows, false>(arg, scale);
 }
 
-template <typename C, int KLanes>
+template <typename C, int KLanes, int Rows = 1>
 void launch_w4a8_dot(const Args* args, const Scales* scales, int groups, int n, int k, hipStream_t stream)
 {
     constexpr int Cols = WaveSize * WavesPerBlock / KLanes;
     const dim3 grid((n - 1) / Cols + 1, 1, groups);
-    grouped_w4a8_nt_dot<C, KLanes><<<grid, WavesPerBlock * WaveSize, 0, stream>>>(
+    grouped_w4a8_nt_dot<C, KLanes, Rows><<<grid, WavesPerBlock * WaveSize, 0, stream>>>(
         args, scales, n, k);
 }
 
@@ -536,6 +572,11 @@ template <typename C>
 void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                     hipStream_t stream)
 {
+    // The wider tile trades CTA count for load reuse. Keep the compact tile
+    // for a single M tile or when the grid would have too few independent CTAs.
+    constexpr int MinDirectBlocks = 256;
+    const int64_t direct_tiles_per_group =
+        int64_t{m / DirectWeightTile::BlockM} * (n / DirectWeightTile::BlockN);
     if(m == 1 && k % 16 == 0)
     {
         if(k <= 2048)
@@ -543,6 +584,15 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         else
             launch_w4a8_dot<C, 32>(args, scales, groups, n, k, stream);
     }
+    else if(m == 2 && k % 16 == 0)
+    {
+        if(k < 1024)
+            launch_w4a8_dot<C, 16, 2>(args, scales, groups, n, k, stream);
+        else
+            launch_w4a8_dot<C, 32, 2>(args, scales, groups, n, k, stream);
+    }
+    else if(m <= 4 && k >= 1024 && k % 16 == 0)
+        launch_w4a8_dot<C, 8, 4>(args, scales, groups, n, k, stream);
     else if(k % Mmac::kABKPerLane != 0)
     {
         const dim3 grid((n - 1) / BlockN + 1, (m - 1) / Mmac::kM + 1, groups);
@@ -558,8 +608,9 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         else
             launch_tiled<C, 1, 1, 4>(args, scales, groups, m, n, k, stream);
     }
-    else if(k % SharedK == 0 && m % DirectWeightTile::BlockM == 0 &&
-            n % DirectWeightTile::BlockN == 0)
+    else if(k % SharedK == 0 && m >= 2 * DirectWeightTile::BlockM &&
+            m % DirectWeightTile::BlockM == 0 && n % DirectWeightTile::BlockN == 0 &&
+            direct_tiles_per_group >= (MinDirectBlocks - 1) / groups + 1)
     {
         const dim3 grid(n / DirectWeightTile::BlockN, m / DirectWeightTile::BlockM, groups);
         grouped_w4a8_nt_lds<C, true><<<grid, WavesPerBlock * WaveSize, 0, stream>>>(
