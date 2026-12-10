@@ -321,7 +321,8 @@ template <typename Problem,
           bool MaskInactiveN     = false,
           bool SingleB           = false,
           bool CrossHalfPrefetch = false,
-          bool OverlapA1         = false>
+          bool OverlapA1         = false,
+          bool PackedInt4Weight  = false>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
@@ -375,6 +376,8 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
 
     static constexpr bool IsWaspPipeline = true;
     static constexpr bool MasksInactiveN = MaskInactiveN;
+    static constexpr bool ReadsPackedInt4 = PackedInt4Weight;
+    static_assert(!PackedInt4Weight || (BAddress != 0 && !CrossHalfPrefetch));
 
     struct AProdSrc
     {
@@ -468,6 +471,24 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                  grouped_int8_nt_wasp_core_detail::WaspVmemDiag& vmem_diag) const
     {
         using namespace grouped_int8_nt_wasp_core_detail;
+        if constexpr(PackedInt4Weight)
+        {
+            constexpr uint32_t PackedK = kStageK / 2;
+            const uint32_t s_col_base = static_cast<uint32_t>(k_stage) * PackedK;
+            const uint32_t p0 = static_cast<uint32_t>(bp.first_n_fragment);
+            const uint32_t p1 = static_cast<uint32_t>(bp.second_n_fragment);
+            asm volatile(
+                "buffer_load_dwordx2 %0, %4, %6, %7 offen offset:0\n\t"
+                "buffer_load_dwordx2 %2, %5, %6, %7 offen offset:0\n\t"
+                "buffer_load_dwordx2 %1, %4, %6, %7 offen offset:32\n\t"
+                "buffer_load_dwordx2 %3, %5, %6, %7 offen offset:32\n"
+                : "=&v"(buf[0][0].frag[0]), "=&v"(buf[1][0].frag[0]),
+                  "=&v"(buf[0][1].frag[0]), "=&v"(buf[1][1].frag[0])
+                : "v"(p0), "v"(p1), "s"(b_rsrc), "s"(s_col_base)
+                : "memory");
+            (void)vmem_diag;
+            return;
+        }
         const uint32_t s_col_base = static_cast<uint32_t>(k_stage * kStageK) * sizeof(ADataType);
         if constexpr(BAddress != 0)
         {
@@ -522,10 +543,27 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                   "cross-half schedule keeps the established late double-B protocol");
     template <index_t SLOT, bool H1>
     CK_TILE_DEVICE void consume_short(const AReadBases& rb,
-                                      const grouped_int8_nt_wasp_core_detail::stage16_t (&b)[2],
+                                      const grouped_int8_nt_wasp_core_detail::stage16_t (&packed)[2],
                                       AccTile& acc) const
     {
         using namespace grouped_int8_nt_wasp_core_detail;
+        stage16_t expanded[2];
+        const stage16_t* b = packed;
+        if constexpr(PackedInt4Weight)
+        {
+            static_for<0, 2, 1>{}([&](auto tile) {
+                constexpr int n = decltype(tile)::value;
+                static_for<0, 2, 1>{}([&](auto word) {
+                    constexpr int k = decltype(word)::value;
+                    constexpr uint32_t Mask = 0xf0f0f0f0u;
+                    const uint32_t raw = packed[n].frag[0][k];
+                    const uint32_t evens = raw & Mask, odds = (raw << 4) & Mask;
+                    expanded[n].frag[k] = frag_a_t{static_cast<int32_t>(__builtin_amdgcn_perm(odds, evens, 0x05010400u)),
+                                           static_cast<int32_t>(__builtin_amdgcn_perm(odds, evens, 0x07030602u))};
+                });
+            });
+            b = expanded;
+        }
         if constexpr(!APrefetch)
         {
             static_for<0, AccTile::kMIters / AReadBatch, 1>{}([&](auto gg) {
@@ -916,7 +954,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 const AReadBases a_rb{rowbase + ((colg ^ r7) * 16u),
                                       rowbase + (((colg + 4u) ^ r7) * 16u)};
                 const uint32_t nrow         = static_cast<uint32_t>(consumer_id) * 32u + row;
-                const uint32_t inrow        = colg * 16u;
+                const uint32_t inrow        = colg * (PackedInt4Weight ? 8u : 16u);
                 const uint32_t record_pitch = record_stride(b_pitch_bytes);
                 const uint32_t quotient     = b_pitch_bytes / record_pitch;
                 const uint32_t remainder    = b_pitch_bytes % record_pitch;

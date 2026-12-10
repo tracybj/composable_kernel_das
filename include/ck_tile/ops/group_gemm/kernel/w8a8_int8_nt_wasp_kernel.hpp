@@ -48,6 +48,17 @@ struct GroupedInt8NtWaspKernel
     template <bool AllowTransposedMTail = false>
     CK_TILE_DEVICE static bool is_native(const UniversalGemmKernelArgs<>& a, index_t nb)
     {
+        if constexpr(P::Pipeline::ReadsPackedInt4)
+        {
+            const auto a_alignment = reinterpret_cast<uintptr_t>(a.as_ptr[0]) |
+                                     uint32_t(a.stride_As[0]);
+            const auto b_alignment = reinterpret_cast<uintptr_t>(a.bs_ptr[0]) |
+                                     uint32_t(a.stride_Bs[0]);
+            const auto c_alignment = reinterpret_cast<uintptr_t>(a.e_ptr) |
+                                     (uint64_t{static_cast<uint32_t>(a.stride_E)} * 2);
+            if((a_alignment & 15u) != 0 || (b_alignment & 7u) != 0 || (c_alignment & 7u) != 0)
+                return false;
+        }
         constexpr index_t m_align =
             (AllowTransposedMTail && P::Transpose && P::Pipeline::MasksInactiveN) ? 16 : P::BM;
         constexpr index_t n_align = (P::BN == 384 || P::Pipeline::MasksInactiveN) ? 32 : P::BN;

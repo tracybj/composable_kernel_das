@@ -5,6 +5,14 @@
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wundefined-reinterpret-cast"
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#pragma clang diagnostic ignored "-Wsign-compare"
+#include "ck_tile/ops/group_gemm/kernel/w8a8_int8_nt_wasp_kernel.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/w8a8_int8_nt_wasp_problem.hpp"
+#pragma clang diagnostic pop
+
 #include <cstdint>
 
 namespace {
@@ -622,10 +630,110 @@ void launch_w4a8_register_decode(const Args* args,
         args, scales, n, k);
 }
 
+template <int Rows, int Batch, int Waves>
+struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
+                           Rows, false, Waves, 4, Batch, true, true, 0, false,
+                           ck_tile::int8_nt_b_address::ByteOffset, Waves, true>
+{
+    using Base = ck_tile::GroupedInt8NtWaspCoreProblem<
+                           Rows, false, Waves, 4, Batch, true, true, 0, false,
+                           ck_tile::int8_nt_b_address::ByteOffset, Waves, true>;
+    using Pipeline = ck_tile::GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
+                         ck_tile::GemmPipelineAgBgCrCompV4DefaultPolicy,
+                         Waves, Batch, true, true, 0, false, ck_tile::int8_nt_b_address::ByteOffset,
+                         true, false, false, false, true>;
+};
+
+template <class C, class P>
+struct W4WaspEpilogue
+{
+    CK_TILE_DEVICE void operator()(const ck_tile::UniversalGemmKernelArgs<>& arg, int mb, int nb,
+                                   const typename P::Pipeline::AccTile& acc, Scales scales) const
+    {
+        const int lane = ck_tile::get_lane_id(), wave = ck_tile::get_warp_id();
+        if(wave < P::ProducerWaves)
+            return;
+        const int n = nb + (wave - P::ProducerWaves) * 32 + (lane / 16) * 4;
+        float sb[2][4];
+        #pragma unroll
+        for(int j = 0; j < 2; ++j)
+            #pragma unroll
+            for(int col = 0; col < 4; ++col)
+                sb[j][col] = scales.b ? scales.b[int64_t(n + j * 16 + col) * scales.b_stride] : 1.0f;
+        #pragma unroll
+        for(int i = 0; i < P::BM / 16; ++i)
+        {
+            const int row = mb + (lane & 15) + i * 16;
+            const float sa = scales.a ? scales.a[int64_t(row) * scales.a_stride] : 1.0f;
+            auto* row_ptr = static_cast<C*>(arg.e_ptr) + int64_t(row) * arg.stride_E + n;
+            #pragma unroll
+            for(int j = 0; j < 2; ++j)
+            {
+                const auto v = acc.v[i * 2 + j];
+                int r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
+                ck_tile::transpose_mmac_4x4(lane, lane / 16, r0, r1, r2, r3);
+                const C out[] = {dequantize_w4a8<C>(r0, sa, sb[j][0]),
+                                 dequantize_w4a8<C>(r1, sa, sb[j][1]),
+                                 dequantize_w4a8<C>(r2, sa, sb[j][2]),
+                                 dequantize_w4a8<C>(r3, sa, sb[j][3])};
+                __builtin_memcpy(__builtin_assume_aligned(row_ptr + j * 16, 8), &out, sizeof(out));
+            }
+        }
+    }
+};
+
+template <typename C, typename P>
+__global__ __launch_bounds__(P::Threads)
+void grouped_w4a8_nt_wasp(const Args* args, const Scales* scales, int n, int k)
+{
+    const auto& arg = args[blockIdx.z].group_karg;
+    if(arg.N != n || arg.K != k)
+        return;
+    const auto& scale = scales[blockIdx.z];
+    using Kernel = ck_tile::GroupedInt8NtWaspKernel<P, std::is_same_v<C, ck_tile::bf16_t>>;
+    Kernel::template run_tile<false>(
+        args,
+        [&scale](const auto&, const auto& a, int mb, int nb, int8_t*) {
+            // Each wave handles a disjoint 16x32 sub-tile when a group has
+            // ragged M or strides unsuitable for the native loads.
+            constexpr int FallbackM = Mmac::kM;
+            constexpr int FallbackN = 2 * Mmac::kN;
+            constexpr int NumWaves = P::Threads / WaveSize;
+            const int tiles_m = (ck_tile::min(P::BM, a.M - mb) - 1) / FallbackM + 1;
+            const int tiles_n = (ck_tile::min(P::BN, a.N - nb) - 1) / FallbackN + 1;
+            const int lane = ck_tile::get_lane_id();
+            for(int t = ck_tile::get_warp_id(); t < tiles_m * tiles_n; t += NumWaves)
+                compute_w4a8_tile<C, 1, 2, false, true>(
+                    a, scale, mb + (t / tiles_n) * FallbackM, nb + (t % tiles_n) * FallbackN, lane);
+        },
+        [&scale](const auto& original, const auto&, int mb, int nb, const auto& acc, int8_t*) {
+            W4WaspEpilogue<C, P>{}(original, mb, nb, acc, scale);
+        });
+}
+
+template <typename C, typename P>
+void launch_w4a8_wasp(const Args* args, const Scales* scales, int groups, int m, int n, int k,
+                     hipStream_t stream)
+{
+    const auto tiles = ((m - 1) / P::BM + 1) * ((n - 1) / P::BN + 1);
+    const dim3 grid(tiles, 1, groups);
+    grouped_w4a8_nt_wasp<C, P><<<grid, P::Threads, 0, stream>>>(args, scales, n, k);
+}
+
 template <typename C>
 void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                     hipStream_t stream)
 {
+    if(m >= 2048 && m % 256 == 0 && n >= 256 && n % 32 == 0 && k % SharedK == 0)
+    {
+        if(k <= 2048 && n % 256 == 0)
+            launch_w4a8_wasp<C, W4WaspProblem<128, 2, 8>>(args, scales, groups, m, n, k, stream);
+        else if(n >= 768)
+            launch_w4a8_wasp<C, W4WaspProblem<256, 4, 12>>(args, scales, groups, m, n, k, stream);
+        else
+            launch_w4a8_wasp<C, W4WaspProblem<256, 2, 8>>(args, scales, groups, m, n, k, stream);
+        return;
+    }
     // The wider tile trades CTA count for load reuse. Keep the compact tile
     // for a single M tile or when the grid would have too few independent CTAs.
     constexpr int MinDirectBlocks = 256;
