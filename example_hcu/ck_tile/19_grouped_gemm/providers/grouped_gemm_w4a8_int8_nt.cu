@@ -1046,17 +1046,25 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     }
     if(k % SharedK == 0 && n % 32 == 0)
     {
+        if(k % (2 * SharedK) == 0 && (m == 2 || m == 4 || m == 8))
+        {
+            const int64_t decode_tiles = int64_t{groups} * (n / 32);
+            if(k > 2048 || (m == 2 && k == 2048 && decode_tiles >= 256))
+            {
+                launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>, 2 * SharedK, true>(
+                    args, scales, groups, m, n, k, stream);
+                return;
+            }
+            if(m == 2 && k >= 1024 && k < 2048)
+            {
+                launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true>(
+                    args, scales, groups, m, n, k, stream);
+                return;
+            }
+        }
         if((m == 2 || m == 4) && k >= 2560)
         {
             launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>>(
-                args, scales, groups, m, n, k, stream);
-            return;
-        }
-        // Use eight K partitions when enough groups can fill the device
-        // with the larger workgroups.
-        if(m == 8 && groups > 16 && k >= 3584 && k <= 6144 && k % (2 * SharedK) == 0)
-        {
-            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>, SharedK, true>(
                 args, scales, groups, m, n, k, stream);
             return;
         }
