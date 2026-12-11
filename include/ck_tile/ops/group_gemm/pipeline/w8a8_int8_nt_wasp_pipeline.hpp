@@ -338,7 +338,8 @@ template <typename Problem,
           bool OverlapA1         = false,
           bool PackedInt4Weight  = false,
           index_t KTeams         = 1,
-          bool WidePackedB        = false>
+          bool WidePackedB        = false,
+          bool BatchKHalfReads     = false>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
@@ -403,6 +404,9 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     static constexpr bool ReadsPackedInt4 = PackedInt4Weight;
     static_assert(!PackedInt4Weight || (BAddress != 0 && !CrossHalfPrefetch));
     static_assert(!WidePackedB || (PackedInt4Weight && APrefetch && !EarlyB));
+    static_assert(!BatchKHalfReads ||
+                  (WidePackedB && OneBarrier && !SingleB && AccTile::kMIters == 1 &&
+                   AReadBatch == 1));
 
     struct AProdSrc
     {
@@ -824,6 +828,59 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             });
         });
     }
+    // A 16-row tile has one A fragment per K half. Issue both LDS reads
+    // before unpacking B so the four MMAC steps share one LDS wait.
+    template <index_t Slot>
+    CK_TILE_DEVICE void consume_k_stage_with_batched_half_reads(
+        index_t stage,
+        index_t num_loop,
+        const AReadBases& a_rb,
+        grouped_int8_nt_wasp_core_detail::buffer_rsrc_t b_rsrc,
+        const BPairs& b_pairs,
+        grouped_int8_nt_wasp_core_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+        grouped_int8_nt_wasp_core_detail::WaspVmemDiag& diag,
+        AccTile& acc) const
+    {
+        using namespace grouped_int8_nt_wasp_core_detail;
+        constexpr index_t AOffset = Slot * kAStageBytes;
+        stage16_t a[2];
+        read_prefetch<AOffset>(a_rb.low_k_half, a[0].d4);
+        read_prefetch<AOffset>(a_rb.high_k_half, a[1].d4);
+
+        wasp_wait_vmcnt0(diag, stage);
+        if(stage + 1 < num_loop)
+            load_B_stage(b_rsrc, b_pairs, stage + 1, b_regs[Slot ^ 1], diag);
+
+        stage16_t unpacked[2][2];
+        static_for<0, 2, 1>{}([&](auto half) {
+            constexpr index_t h = decltype(half)::value;
+            static_for<0, 2, 1>{}([&](auto tile) {
+                constexpr index_t n = decltype(tile)::value;
+                static_for<0, 2, 1>{}([&](auto word) {
+                    constexpr index_t k = decltype(word)::value;
+                    const uint32_t raw   = b_regs[Slot][0][n].frag[h][k];
+                    const uint32_t evens = raw & 0xf0f0f0f0u;
+                    const uint32_t odds  = (raw << 4) & 0xf0f0f0f0u;
+                    unpacked[h][n].frag[k] = frag_a_t{
+                        static_cast<int32_t>(__builtin_amdgcn_perm(odds, evens, 0x05010400u)),
+                        static_cast<int32_t>(__builtin_amdgcn_perm(odds, evens, 0x07030602u))};
+                });
+            });
+        });
+
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        static_for<0, 2, 1>{}([&](auto half) {
+            constexpr index_t h = decltype(half)::value;
+            static_for<0, 2, 1>{}([&](auto step) {
+                constexpr index_t k = decltype(step)::value;
+                static_for<0, 2, 1>{}([&](auto tile) {
+                    constexpr index_t n = decltype(tile)::value;
+                    acc.v[n] = mmac_i8(a[h].frag[k], unpacked[h][n].frag[k], acc.v[n]);
+                });
+            });
+        });
+    }
+
     CK_TILE_DEVICE void
     consumer_run_c(index_t consumer_id,
                    index_t num_loop,
@@ -835,19 +892,23 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                    grouped_int8_nt_wasp_core_detail::WaspVmemDiag& vmem_diag,
                    AccTile& acc) const
     {
-        if constexpr(CrossHalfPrefetch)
+        if constexpr(CrossHalfPrefetch || BatchKHalfReads)
         {
+            auto consume_stage = [&](auto slot, index_t stage) {
+                constexpr index_t Slot = decltype(slot)::value;
+                if constexpr(BatchKHalfReads)
+                    consume_k_stage_with_batched_half_reads<Slot>(
+                        stage, num_loop, a_rb, b_rsrc, b_pairs, b_regs, vmem_diag, acc);
+                else
+                    consume_k_stage_with_cross_half_prefetch<Slot>(
+                        stage, num_loop, b_rsrc, b_pairs, a_rb, b_regs, vmem_diag, acc);
+                grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+            };
             for(index_t k = 0; k < num_loop; k += 2)
             {
-                consume_k_stage_with_cross_half_prefetch<0>(
-                    k, num_loop, b_rsrc, b_pairs, a_rb, b_regs, vmem_diag, acc);
-                grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                consume_stage(number<0>{}, k);
                 if(k + 1 < num_loop)
-                {
-                    consume_k_stage_with_cross_half_prefetch<1>(
-                        k + 1, num_loop, b_rsrc, b_pairs, a_rb, b_regs, vmem_diag, acc);
-                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
-                }
+                    consume_stage(number<1>{}, k + 1);
             }
         }
         else

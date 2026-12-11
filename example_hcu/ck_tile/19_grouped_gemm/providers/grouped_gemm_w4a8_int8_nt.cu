@@ -815,7 +815,7 @@ void launch_w4a8_register_decode(const Args* args,
 }
 
 template <int Rows, int Batch, int Waves, bool MaskRows_ = false, int KTeams = 1,
-          bool WidePackedB = false>
+          bool WidePackedB = false, bool BatchKHalfReads = false>
 struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
                            Rows, false, Waves, 4, Batch, true, true, 0, false,
                            ck_tile::int8_nt_b_address::ByteOffset, Waves, true>
@@ -829,7 +829,7 @@ struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
     using Pipeline = ck_tile::GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
                          ck_tile::GemmPipelineAgBgCrCompV4DefaultPolicy,
                          Waves, Batch, true, true, 0, false, ck_tile::int8_nt_b_address::ByteOffset,
-                         true, false, false, false, true, KTeams, WidePackedB>;
+                         true, false, false, false, true, KTeams, WidePackedB, BatchKHalfReads>;
 };
 
 template <class Problem>
@@ -1004,7 +1004,7 @@ void launch_w4a8_wasp(const Args* args, const Scales* scales, int groups, int m,
     grouped_w4a8_nt_wasp<C, P, VectorEpilogue><<<grid, P::Threads, 0, stream>>>(args, scales, n, k);
 }
 
-template <typename C, int Rows, bool WidePackedB>
+template <typename C, int Rows, bool WidePackedB, bool BatchKHalfReads = false>
 void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                              hipStream_t stream)
 {
@@ -1014,7 +1014,7 @@ void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups,
     {
         if(k > 4096 || (Rows == 32 && k >= 3584 && groups >= 8))
         {
-            launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 4, WidePackedB>, true>(
+            launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 4, WidePackedB, BatchKHalfReads>, true>(
                 args, scales, groups, m, n, k, stream);
             return;
         }
@@ -1022,13 +1022,13 @@ void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups,
         {
             if(k > 3072)
             {
-                launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 1, false, 4, WidePackedB>, true>(
+                launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 1, false, 4, WidePackedB, BatchKHalfReads>, true>(
                     args, scales, groups, m, n, k, stream);
                 return;
             }
         }
     }
-    launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 2, WidePackedB>, true>(
+    launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 2, WidePackedB, BatchKHalfReads>, true>(
         args, scales, groups, m, n, k, stream);
 }
 
@@ -1109,6 +1109,17 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         {
             if(m == 16 && (n >= 1536 || k >= 3072))
             {
+                if constexpr(std::is_same_v<C, ck_tile::bf16_t>)
+                {
+                    // Larger decode grids amortize the batched LDS reads.
+                    const int64_t columns = int64_t{groups} * n;
+                    const bool batch_k_half_reads =
+                        (k == 2048 && n >= 4096 && columns >= 65536) ||
+                        ((k == 3072 || k == 4096 || k == 8192) && n >= 2048 && columns >= 24576);
+                    if(batch_k_half_reads)
+                        return launch_w4a8_team_decode<C, 16, true, true>(
+                            args, scales, groups, m, n, k, stream);
+                }
                 launch_w4a8_team_decode<C, 16, true>(args, scales, groups, m, n, k, stream);
                 return;
             }
