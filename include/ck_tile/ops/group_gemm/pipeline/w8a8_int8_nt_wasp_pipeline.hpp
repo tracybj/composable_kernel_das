@@ -337,7 +337,8 @@ template <typename Problem,
           bool CrossHalfPrefetch = false,
           bool OverlapA1         = false,
           bool PackedInt4Weight  = false,
-          index_t KTeams         = 1>
+          index_t KTeams         = 1,
+          bool WidePackedB        = false>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
@@ -401,6 +402,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     static constexpr bool MasksInactiveN = MaskInactiveN;
     static constexpr bool ReadsPackedInt4 = PackedInt4Weight;
     static_assert(!PackedInt4Weight || (BAddress != 0 && !CrossHalfPrefetch));
+    static_assert(!WidePackedB || (PackedInt4Weight && APrefetch && !EarlyB));
 
     struct AProdSrc
     {
@@ -503,15 +505,29 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             const uint32_t s_col_base = static_cast<uint32_t>(k_stage) * PackedK;
             const uint32_t p0 = static_cast<uint32_t>(bp.first_n_fragment);
             const uint32_t p1 = static_cast<uint32_t>(bp.second_n_fragment);
-            asm volatile(
-                "buffer_load_dwordx2 %0, %4, %6, %7 offen offset:0\n\t"
-                "buffer_load_dwordx2 %2, %5, %6, %7 offen offset:0\n\t"
-                "buffer_load_dwordx2 %1, %4, %6, %7 offen offset:32\n\t"
-                "buffer_load_dwordx2 %3, %5, %6, %7 offen offset:32\n"
-                : "=&v"(buf[0][0].frag[0]), "=&v"(buf[1][0].frag[0]),
-                  "=&v"(buf[0][1].frag[0]), "=&v"(buf[1][1].frag[0])
-                : "v"(p0), "v"(p1), "s"(b_rsrc), "s"(s_col_base)
-                : "memory");
+            if constexpr(WidePackedB)
+            {
+                // Each vector contains all K fragments for this lane of one
+                // N16 tile. Read the original packed row as a single vector.
+                asm volatile(
+                    "buffer_load_dwordx4 %0, %2, %4, %5 offen\n\t"
+                    "buffer_load_dwordx4 %1, %3, %4, %5 offen"
+                    : "=&v"(buf[0][0].d4), "=&v"(buf[0][1].d4)
+                    : "v"(p0), "v"(p1), "s"(b_rsrc), "s"(s_col_base)
+                    : "memory");
+            }
+            else
+            {
+                asm volatile(
+                    "buffer_load_dwordx2 %0, %4, %6, %7 offen offset:0\n\t"
+                    "buffer_load_dwordx2 %2, %5, %6, %7 offen offset:0\n\t"
+                    "buffer_load_dwordx2 %1, %4, %6, %7 offen offset:32\n\t"
+                    "buffer_load_dwordx2 %3, %5, %6, %7 offen offset:32\n"
+                    : "=&v"(buf[0][0].frag[0]), "=&v"(buf[1][0].frag[0]),
+                      "=&v"(buf[0][1].frag[0]), "=&v"(buf[1][1].frag[0])
+                    : "v"(p0), "v"(p1), "s"(b_rsrc), "s"(s_col_base)
+                    : "memory");
+            }
             (void)vmem_diag;
             return;
         }
@@ -571,9 +587,26 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     template <index_t SLOT, bool H1>
     CK_TILE_DEVICE void consume_short(const AReadBases& rb,
                                       const grouped_int8_nt_wasp_core_detail::stage16_t (&packed)[2],
-                                      AccTile& acc) const
+                                      AccTile& acc,
+                                      grouped_int8_nt_wasp_core_detail::WaspVmemDiag* diag = nullptr,
+                                      index_t k_stage = 0) const
     {
         using namespace grouped_int8_nt_wasp_core_detail;
+        stage16_t prefetched_a[2][AReadBatch];
+        const uint32_t a_read_base = H1 ? rb.high_k_half : rb.low_k_half;
+        const auto preload_a = [&]() {
+            static_for<0, AReadBatch, 1>{}([&](auto rr) {
+                constexpr int i = decltype(rr)::value;
+                read_prefetch<SLOT + i * kAFragmentRowStrideBytes>(a_read_base,
+                                                                  prefetched_a[0][i].d4);
+            });
+        };
+        if constexpr(WidePackedB)
+        {
+            preload_a();
+            if constexpr(!H1)
+                wasp_wait_vmcnt0(*diag, k_stage);
+        }
         stage16_t expanded[2];
         const stage16_t* b = packed;
         if constexpr(PackedInt4Weight)
@@ -583,7 +616,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 static_for<0, 2, 1>{}([&](auto word) {
                     constexpr int k = decltype(word)::value;
                     constexpr uint32_t Mask = 0xf0f0f0f0u;
-                    const uint32_t raw = packed[n].frag[0][k];
+                    const uint32_t raw = packed[n].frag[WidePackedB && H1 ? 1 : 0][k];
                     const uint32_t evens = raw & Mask, odds = (raw << 4) & Mask;
                     expanded[n].frag[k] = frag_a_t{static_cast<int32_t>(__builtin_amdgcn_perm(odds, evens, 0x05010400u)),
                                            static_cast<int32_t>(__builtin_amdgcn_perm(odds, evens, 0x07030602u))};
@@ -621,12 +654,9 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         }
         else
         {
-            stage16_t a[2][AReadBatch];
-            const uint32_t base = H1 ? rb.high_k_half : rb.low_k_half;
-            static_for<0, AReadBatch, 1>{}([&](auto rr) {
-                constexpr int i = decltype(rr)::value;
-                read_prefetch<SLOT + i * kAFragmentRowStrideBytes>(base, a[0][i].d4);
-            });
+            auto& a = prefetched_a;
+            if constexpr(!WidePackedB)
+                preload_a();
             static_for<0, AccTile::kMIters / AReadBatch, 1>{}([&](auto gg) {
                 constexpr int group = decltype(gg)::value, slot = group % 2,
                               base_m = group * AReadBatch;
@@ -637,7 +667,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                     static_for<0, AReadBatch, 1>{}([&](auto rr) {
                         constexpr int i = decltype(rr)::value;
                         read_prefetch<SLOT + (base_m + AReadBatch + i) * kAFragmentRowStrideBytes>(
-                            base, a[slot ^ 1][i].d4);
+                            a_read_base, a[slot ^ 1][i].d4);
                     });
                 }
                 static_for<0, 2, 1>{}([&](auto kk) {
@@ -673,13 +703,14 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         constexpr index_t SLOT  = CUR * kAStageBytes;
         constexpr index_t BSlot = SingleB ? 0 : CUR;
 
-        grouped_int8_nt_wasp_core_detail::wasp_wait_vmcnt0(vmem_diag, k_stage);
+        if constexpr(!WidePackedB)
+            grouped_int8_nt_wasp_core_detail::wasp_wait_vmcnt0(vmem_diag, k_stage);
         // The opposite B register slot is free after the previous stage. Issue
         // the next read before low+high MMAC instead of before high alone.
         if constexpr(EarlyB && !SingleB)
             if(k_stage + 1 < num_loop)
                 load_B_stage(b_rsrc, b_pairs, k_stage + 1, b_regs[CUR ^ 1], vmem_diag);
-        consume_short<SLOT, false>(a_rb, b_regs[BSlot][0], acc);
+        consume_short<SLOT, false>(a_rb, b_regs[BSlot][0], acc, &vmem_diag, k_stage);
     }
     template <index_t CUR>
     CK_TILE_DEVICE void consume_high_k_half(
@@ -702,7 +733,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         if constexpr(!EarlyB && !SingleB)
             if(k_stage + 1 < num_loop)
                 load_B_stage(b_rsrc, b_pairs, k_stage + 1, b_regs[CUR ^ 1], vmem_diag);
-        consume_short<SLOT, true>(a_rb, b_regs[BSlot][1], acc);
+        consume_short<SLOT, true>(a_rb, b_regs[BSlot][WidePackedB ? 0 : 1], acc);
         if constexpr(SingleB)
             // Both K halves have completed their final MMAC use. Only now may
             // the next B stage overwrite slot0. A still has two LDS slots.
@@ -989,10 +1020,12 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 const uint32_t colg    = lane >> 4;
                 const uint32_t rowbase = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds)) +
                                          row * (kStageK * sizeof(ADataType));
-                const AReadBases a_rb{rowbase + ((colg ^ r7) * 16u),
-                                      rowbase + (((colg + 4u) ^ r7) * 16u)};
+                const uint32_t k_first = WidePackedB ? colg * 2u : colg;
+                const uint32_t k_second = WidePackedB ? colg * 2u + 1u : colg + 4u;
+                const AReadBases a_rb{rowbase + ((k_first ^ r7) * 16u),
+                                      rowbase + ((k_second ^ r7) * 16u)};
                 const uint32_t nrow         = static_cast<uint32_t>(consumer_id) * 32u + row;
-                const uint32_t inrow        = colg * (PackedInt4Weight ? 8u : 16u);
+                const uint32_t inrow = colg * (PackedInt4Weight && !WidePackedB ? 8u : 16u);
                 const uint32_t record_pitch = record_stride(b_pitch_bytes);
                 const uint32_t quotient     = b_pitch_bytes / record_pitch;
                 const uint32_t remainder    = b_pitch_bytes % record_pitch;

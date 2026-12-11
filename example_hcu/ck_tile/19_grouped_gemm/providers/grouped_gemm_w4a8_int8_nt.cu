@@ -798,7 +798,8 @@ void launch_w4a8_register_decode(const Args* args,
         <<<grid, Tile::BlockWaves * WaveSize, 0, stream>>>(args, scales, n, k);
 }
 
-template <int Rows, int Batch, int Waves, bool MaskRows_ = false, int KTeams = 1>
+template <int Rows, int Batch, int Waves, bool MaskRows_ = false, int KTeams = 1,
+          bool WidePackedB = false>
 struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
                            Rows, false, Waves, 4, Batch, true, true, 0, false,
                            ck_tile::int8_nt_b_address::ByteOffset, Waves, true>
@@ -812,7 +813,7 @@ struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
     using Pipeline = ck_tile::GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
                          ck_tile::GemmPipelineAgBgCrCompV4DefaultPolicy,
                          Waves, Batch, true, true, 0, false, ck_tile::int8_nt_b_address::ByteOffset,
-                         true, false, false, false, true, KTeams>;
+                         true, false, false, false, true, KTeams, WidePackedB>;
 };
 
 template <class Problem>
@@ -821,7 +822,7 @@ struct W4WaspPackedOutput : Problem
     static constexpr bool PackBf16 = true;
 };
 
-using W4WaspShortPrefill = W4WaspPackedOutput<W4WaspProblem<128, 2, 8>>;
+using W4WaspShortPrefill = W4WaspPackedOutput<W4WaspProblem<128, 2, 8, false, 1, true>>;
 
 template <class Problem, int K>
 struct W4WaspFixedK : Problem
@@ -987,7 +988,7 @@ void launch_w4a8_wasp(const Args* args, const Scales* scales, int groups, int m,
     grouped_w4a8_nt_wasp<C, P, VectorEpilogue><<<grid, P::Threads, 0, stream>>>(args, scales, n, k);
 }
 
-template <typename C, int Rows>
+template <typename C, int Rows, bool WidePackedB>
 void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                              hipStream_t stream)
 {
@@ -997,7 +998,7 @@ void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups,
     {
         if(k > 4096 || (Rows == 32 && k >= 3584 && groups >= 8))
         {
-            launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 4>, true>(
+            launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 4, WidePackedB>, true>(
                 args, scales, groups, m, n, k, stream);
             return;
         }
@@ -1005,13 +1006,13 @@ void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups,
         {
             if(k > 3072)
             {
-                launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 1, false, 4>, true>(
+                launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 1, false, 4, WidePackedB>, true>(
                     args, scales, groups, m, n, k, stream);
                 return;
             }
         }
     }
-    launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 2>, true>(
+    launch_w4a8_wasp<C, W4WaspProblem<Rows, Batch, 2, false, 2, WidePackedB>, true>(
         args, scales, groups, m, n, k, stream);
 }
 
@@ -1021,7 +1022,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
 {
     if(m >= 2048 && m % 256 == 0 && n >= 256 && n % 32 == 0 && k % SharedK == 0)
     {
-        using Wide = W4WaspPackedOutput<W4WaspProblem<256, 4, 12>>;
+        using Wide = W4WaspPackedOutput<W4WaspProblem<256, 4, 12, false, 1, true>>;
         if constexpr(std::is_same_v<C, ck_tile::bf16_t>)
         {
             // Pass the K stage count as a constant so the pipeline can fold
@@ -1062,7 +1063,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         else if(n >= 768)
             launch_w4a8_wasp<C, Wide, true>(args, scales, groups, m, n, k, stream);
         else
-            launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<256, 2, 8>>, true>(
+            launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<256, 2, 8, false, 1, true>>, true>(
                 args, scales, groups, m, n, k, stream);
         return;
     }
@@ -1072,12 +1073,15 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         {
             if(m == 16 && (n >= 1536 || k >= 3072))
             {
-                launch_w4a8_team_decode<C, 16>(args, scales, groups, m, n, k, stream);
+                launch_w4a8_team_decode<C, 16, true>(args, scales, groups, m, n, k, stream);
                 return;
             }
             if(m == 32)
             {
-                launch_w4a8_team_decode<C, 32>(args, scales, groups, m, n, k, stream);
+                if(k > 2048)
+                    launch_w4a8_team_decode<C, 32, true>(args, scales, groups, m, n, k, stream);
+                else
+                    launch_w4a8_team_decode<C, 32, false>(args, scales, groups, m, n, k, stream);
                 return;
             }
         }
@@ -1102,21 +1106,27 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                 launch_w4a8_wasp<C, W4WaspPackedOutput<Problem>, true>(
                     args, scales, groups, m, n, k, stream);
             else
-                launch_w4a8_wasp<C, Problem, true>(args, scales, groups, m, n, k, stream);
+                launch_w4a8_wasp<C, W4WaspProblem<32, 2, 4, false, 1, true>, true>(
+                    args, scales, groups, m, n, k, stream);
             return;
         }
         if(m == 64 || m == 128 || m == 256)
         {
-            using Problem = W4WaspProblem<64, 2, 4>;
+            using WideLoad = W4WaspProblem<64, 2, 4, false, 1, true>;
             if(k <= 2048)
-                launch_w4a8_wasp<C, W4WaspPackedOutput<Problem>, true>(
+                launch_w4a8_wasp<C, W4WaspPackedOutput<WideLoad>, true>(
+                    args, scales, groups, m, n, k, stream);
+            else if(m == 128 && k == 4096)
+                launch_w4a8_wasp<C, W4WaspProblem<64, 2, 4>, true>(
                     args, scales, groups, m, n, k, stream);
             else if(m <= 128 && k <= 4096)
-                launch_w4a8_wasp<C, Problem, true>(args, scales, groups, m, n, k, stream);
+                launch_w4a8_wasp<C, WideLoad, true>(args, scales, groups, m, n, k, stream);
             else if(m == 64)
-                launch_w4a8_wasp<C, W4WaspProblem<64, 2, 8>, true>(args, scales, groups, m, n, k, stream);
+                launch_w4a8_wasp<C, W4WaspProblem<64, 2, 8, false, 1, true>, true>(
+                    args, scales, groups, m, n, k, stream);
             else
-                launch_w4a8_wasp<C, W4WaspProblem<128, 2, 8>, true>(args, scales, groups, m, n, k, stream);
+                launch_w4a8_wasp<C, W4WaspProblem<128, 2, 8, false, 1, true>, true>(
+                    args, scales, groups, m, n, k, stream);
             return;
         }
     }
