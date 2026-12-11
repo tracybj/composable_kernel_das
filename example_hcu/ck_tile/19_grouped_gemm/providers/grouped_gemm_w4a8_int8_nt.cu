@@ -1023,6 +1023,26 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     if(m >= 2048 && m % 256 == 0 && n >= 256 && n % 32 == 0 && k % SharedK == 0)
     {
         using Wide = W4WaspPackedOutput<W4WaspProblem<256, 4, 12, false, 1, true>>;
+        if(k == 4096 && n >= 768 && n % 256 == 0)
+        {
+            // These tiles use 64 KiB of LDS, so at most one lands on each CU.
+            // On gfx936 choose a narrower N tile when it substantially reduces
+            // the fraction of idle CUs in the last wave of a small grid.
+            constexpr int CUs = 80;
+            const int64_t row_tiles = int64_t{groups} * (m / 256);
+            const int64_t wide_blocks = row_tiles * ((n - 1) / 384 + 1);
+            if(wide_blocks < 4 * CUs)
+            {
+                const int64_t compact_blocks = row_tiles * (n / 256);
+                const int64_t wide_rounds = (wide_blocks - 1) / CUs + 1;
+                const int64_t compact_rounds = (compact_blocks - 1) / CUs + 1;
+                if(8 * compact_blocks * wide_rounds >= 9 * wide_blocks * compact_rounds)
+                {
+                    using Compact = W4WaspPackedOutput<W4WaspProblem<256, 4, 8, false, 1, true>>;
+                    return launch_w4a8_wasp<C, Compact, true>(args, scales, groups, m, n, k, stream);
+                }
+            }
+        }
         if constexpr(std::is_same_v<C, ck_tile::bf16_t>)
         {
             // Pass the K stage count as a constant so the pipeline can fold
@@ -1086,17 +1106,27 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
             }
         }
         const int64_t tiles16 = int64_t{groups} * ((n - 1) / 128 + 1);
+        const bool wide_short = (k >= 512 && k <= 768 && tiles16 <= 256) ||
+                                (k == 1024 && tiles16 >= 1024);
         if(m == 8 && k >= 512 && k <= 1024 && tiles16 >= 80)
         {
-            launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, true>, true>(
-                args, scales, groups, m, n, k, stream);
+            if(wide_short)
+                launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, true, 1, true>, true>(
+                    args, scales, groups, m, n, k, stream);
+            else
+                launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, true>, true>(
+                    args, scales, groups, m, n, k, stream);
             return;
         }
         // A small grid does not have enough CTAs to amortize producer latency
         // once K needs several stages. Keep the register route in that case.
         if(m == 16 && (k <= 1536 || (k <= 3072 && tiles16 >= 80) || k > 4096))
         {
-            launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4>, true>(args, scales, groups, m, n, k, stream);
+            if(wide_short || k == 2048)
+                launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, false, 1, true>, true>(
+                    args, scales, groups, m, n, k, stream);
+            else
+                launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4>, true>(args, scales, groups, m, n, k, stream);
             return;
         }
         if(m == 32)
