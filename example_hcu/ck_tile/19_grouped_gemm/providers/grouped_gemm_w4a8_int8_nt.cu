@@ -317,17 +317,19 @@ using DirectWeightTile = W4a8Tile<4, 4, 4>;
 constexpr int SharedK = 128;
 
 template <typename C, typename Tile, bool DirectWeight, bool DirectActivation = false, int KTile = SharedK,
-          bool ParallelReduce = false>
+          bool ParallelReduce = false, bool CoalescedWeight = false>
 __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, int common_n, int common_k)
 {
     static_assert(!DirectActivation || DirectWeight);
+    static_assert(!CoalescedWeight || DirectActivation);
     constexpr int KParts = Tile::KPartitions;
     static_assert(KParts == 1 || DirectActivation);
     constexpr int WavesPerK = Tile::BlockWaves / KParts;
     constexpr int MTiles = Tile::WaveM / Mmac::kM;
     constexpr int NTiles = Tile::WaveN / Mmac::kN;
     constexpr int WavesN = Tile::BlockN / Tile::WaveN;
-    static_assert(KTile == SharedK || (DirectActivation && KTile == 2 * SharedK));
+    static_assert(KTile == SharedK || (DirectActivation &&
+                  (KTile == 2 * SharedK || KTile == 4 * SharedK || KTile == 8 * SharedK)));
     constexpr int AStride = KTile;
     constexpr int BStride = KTile / 2;
     using Vec = ck_tile::ext_vector_t<uint32_t, 4>;
@@ -410,7 +412,12 @@ __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, i
         WeightVector packed_b[NTiles];
         if constexpr(DirectWeight)
         {
-            const auto* b_row = b + int64_t{block_n + input_n} * stride_b + lane_k / 2;
+            // In the packed NT matrix consecutive K fragments share a row.
+            // Let adjacent lanes read those bytes before restoring MMAC order.
+            constexpr int KLanes = Mmac::kABKLane;
+            const int row_n = CoalescedWeight ? local_n + lane / KLanes : input_n;
+            const int row_k = CoalescedWeight ? (lane % KLanes) * (KTile / KLanes) : lane_k;
+            const auto* b_row = b + int64_t{block_n + row_n} * stride_b + row_k / 2;
             #pragma unroll
             for(int j = 0; j < NTiles; ++j)
                 __builtin_memcpy(&packed_b[j],
@@ -462,6 +469,15 @@ __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, i
         }
         if constexpr(!DirectActivation)
             __syncthreads(); // All four waves consume the same staged tile.
+        if constexpr(CoalescedWeight)
+        {
+            const int source = (lane % Mmac::kBNLane) * Mmac::kABKLane + lane / Mmac::kBNLane;
+            #pragma unroll
+            for(int j = 0; j < NTiles; ++j)
+                #pragma unroll
+                for(int step = 0; step < KTile / Mmac::kK; ++step)
+                    packed_b[j][step] = __builtin_amdgcn_ds_bpermute(source * 4, packed_b[j][step]);
+        }
         #pragma unroll
         for(int step = 0; step < KTile / Mmac::kK; ++step)
         {
@@ -784,7 +800,7 @@ void launch_w4a8_one_row(const Args* args, const Scales* scales, int groups, int
     w4a8_dot_one_row<C, KLanes, Waves><<<grid, WaveSize * Waves, 0, stream>>>(args, scales, n, k);
 }
 
-template <typename C, typename Tile, int KTile = SharedK, bool ParallelReduce = false>
+template <typename C, typename Tile, int KTile = SharedK, bool ParallelReduce = false, bool CoalescedWeight = false>
 void launch_w4a8_register_decode(const Args* args,
                                  const Scales* scales,
                                  int groups,
@@ -794,7 +810,7 @@ void launch_w4a8_register_decode(const Args* args,
                                  hipStream_t stream)
 {
     const dim3 grid(n / Tile::BlockN, (m - 1) / Tile::BlockM + 1, groups);
-    grouped_w4a8_nt_k_tile<C, Tile, true, true, KTile, ParallelReduce>
+    grouped_w4a8_nt_k_tile<C, Tile, true, true, KTile, ParallelReduce, CoalescedWeight>
         <<<grid, Tile::BlockWaves * WaveSize, 0, stream>>>(args, scales, n, k);
 }
 
@@ -1165,28 +1181,46 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         if(k % (2 * SharedK) == 0 && (m == 2 || m == 4 || m == 8))
         {
             const int64_t decode_tiles = int64_t{groups} * (n / 32);
+            const int64_t wide_tiles = int64_t{groups} * (n / 64);
+            if(k == 2048 && n % 64 == 0 &&
+               ((m == 4 && wide_tiles >= 1024) || (m == 8 && wide_tiles >= 1536)))
+            {
+                launch_w4a8_register_decode<C, W4a8Tile<1, 4, 1, 4>, 4 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+                return;
+            }
+            if(k >= 3584 && k % (4 * SharedK) == 0 && decode_tiles >= 1024)
+            {
+                if(k == 8192 && m <= 4)
+                    launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 8 * SharedK, true, true>(
+                        args, scales, groups, m, n, k, stream);
+                else
+                    launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>, 4 * SharedK, true, true>(
+                        args, scales, groups, m, n, k, stream);
+                return;
+            }
             if(k > 2048 || (m == 2 && k == 2048 && decode_tiles >= 256))
             {
-                launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>, 2 * SharedK, true>(
+                launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>, 2 * SharedK, true, true>(
                     args, scales, groups, m, n, k, stream);
                 return;
             }
             if(m == 2 && k >= 1024 && k < 2048)
             {
-                launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true>(
+                launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true, true>(
                     args, scales, groups, m, n, k, stream);
                 return;
             }
         }
         if((m == 2 || m == 4) && k >= 2560)
         {
-            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>>(
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>, SharedK, false, true>(
                 args, scales, groups, m, n, k, stream);
             return;
         }
         if(k >= 1536 && k % (2 * SharedK) == 0 && (m == 8 || (m == 4 && k <= 2048)))
         {
-            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true>(
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true, true>(
                 args, scales, groups, m, n, k, stream);
             return;
         }
@@ -1200,11 +1234,17 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         }
         if(((m == 2 || m == 4) && k <= 2048) || (m == 8 && k > 1024))
         {
-            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, SharedK, true>(
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, SharedK, true, true>(
                 args, scales, groups, m, n, k, stream);
             return;
         }
-        if(m == 4 || (m == 2 && k <= 4096) || (m == 16 && k > 1024 && k <= 4096))
+        if(m == 4 || (m == 2 && k <= 4096))
+        {
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, SharedK, false, true>(
+                args, scales, groups, m, n, k, stream);
+            return;
+        }
+        if(m == 16 && k > 1024 && k <= 4096)
         {
             launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>>(args, scales, groups, m, n, k, stream);
             return;
