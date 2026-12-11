@@ -823,6 +823,31 @@ struct W4WaspPackedOutput : Problem
 
 using W4WaspShortPrefill = W4WaspPackedOutput<W4WaspProblem<128, 2, 8>>;
 
+template <class Problem, int K>
+struct W4WaspFixedK : Problem
+{
+    struct Pipeline : Problem::Pipeline
+    {
+        using Base = typename Problem::Pipeline;
+        static_assert(K % Base::kStageK == 0);
+
+        CK_TILE_DEVICE void run_raw_into(const int8_t* a,
+                                         ck_tile::index_t a_pitch,
+                                         ck_tile::index_t valid_m,
+                                         const int8_t* b,
+                                         ck_tile::index_t b_pitch,
+                                         ck_tile::index_t n,
+                                         ck_tile::index_t n_origin,
+                                         ck_tile::index_t,
+                                         typename Base::AccTile& acc,
+                                         void* lds) const
+        {
+            Base::run_raw_into(a, a_pitch, valid_m, b, b_pitch, n, n_origin, K / Base::kStageK,
+                               acc, lds);
+        }
+    };
+};
+
 CK_TILE_DEVICE uint32_t round_w4a8_bf16_high_bits(float value)
 {
     using ck_tile::int8_nt_paired_fast::bf16_add_rne;
@@ -996,11 +1021,46 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
 {
     if(m >= 2048 && m % 256 == 0 && n >= 256 && n % 32 == 0 && k % SharedK == 0)
     {
+        using Wide = W4WaspPackedOutput<W4WaspProblem<256, 4, 12>>;
+        if constexpr(std::is_same_v<C, ck_tile::bf16_t>)
+        {
+            // Pass the K stage count as a constant so the pipeline can fold
+            // steady-state and tail checks for these common depths.
+            if(k <= 2048 && n % 256 == 0)
+            {
+                switch(k)
+                {
+                case 512:
+                    return launch_w4a8_wasp<C, W4WaspFixedK<W4WaspShortPrefill, 512>, true>(
+                        args, scales, groups, m, n, k, stream);
+                case 768:
+                    return launch_w4a8_wasp<C, W4WaspFixedK<W4WaspShortPrefill, 768>, true>(
+                        args, scales, groups, m, n, k, stream);
+                case 1024:
+                    return launch_w4a8_wasp<C, W4WaspFixedK<W4WaspShortPrefill, 1024>, true>(
+                        args, scales, groups, m, n, k, stream);
+                case 1536:
+                    return launch_w4a8_wasp<C, W4WaspFixedK<W4WaspShortPrefill, 1536>, true>(
+                        args, scales, groups, m, n, k, stream);
+                case 2048:
+                    return launch_w4a8_wasp<C, W4WaspFixedK<W4WaspShortPrefill, 2048>, true>(
+                        args, scales, groups, m, n, k, stream);
+                }
+            }
+            if(n >= 768)
+            {
+                if(k == 2304)
+                    return launch_w4a8_wasp<C, W4WaspFixedK<Wide, 2304>, true>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 3072)
+                    return launch_w4a8_wasp<C, W4WaspFixedK<Wide, 3072>, true>(
+                        args, scales, groups, m, n, k, stream);
+            }
+        }
         if(k <= 2048 && n % 256 == 0)
             launch_w4a8_wasp<C, W4WaspShortPrefill, true>(args, scales, groups, m, n, k, stream);
         else if(n >= 768)
-            launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<256, 4, 12>>, true>(
-                args, scales, groups, m, n, k, stream);
+            launch_w4a8_wasp<C, Wide, true>(args, scales, groups, m, n, k, stream);
         else
             launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<256, 2, 8>>, true>(
                 args, scales, groups, m, n, k, stream);
