@@ -19,7 +19,8 @@ template <index_t BM_,
           index_t MinBlocks_ = 1,
           bool CopyArg_      = false,
           index_t MGroup_    = 0,
-          typename InDataType_ = int8_t>
+          typename InDataType_ = int8_t,
+          bool DirectLds_    = false>
 struct GroupedInt8NtTileProblem
 {
     using ADataType = InDataType_;
@@ -47,10 +48,15 @@ struct GroupedInt8NtTileProblem
     static constexpr bool Peeled     = Peeled_;
     static constexpr bool BatchedEpi = BatchedEpi_, CopyArg = CopyArg_;
     static constexpr index_t MinBlocks = MinBlocks_, MGroup = MGroup_;
+    static constexpr bool DirectLds    = DirectLds_;
     static_assert(BK == 64 || BK == 128 || BK == 256 || BK == 512,
                   "Supported packed K tiles: 64/128/256/512");
     static constexpr index_t Threads = WM * WN * WaveSize, MR = BM / (WM * MmacRows),
                              NR = BN / (WN * MmacCols);
     static_assert(BM % (WM * MmacRows) == 0 && BN % (WN * MmacCols) == 0 && BK % MmacK == 0);
+    static_assert(!DirectLds ||
+                  (Threads % WaveSize == 0 && (BM * BK) % (Threads * InputVectorBytes) == 0 &&
+                   (BN * BK) % (Threads * InputVectorBytes) == 0 &&
+                   (BK % (2 * MmacK)) == 0));
 };
 } // namespace ck_tile

@@ -19,7 +19,8 @@ struct W8a8NtInstances
               bool BatchedEpi_   = false,
               index_t MinBlocks_ = 1,
               bool CopyArg_      = false,
-              index_t MGroup_    = 0>
+              index_t MGroup_    = 0,
+              bool DirectLds_    = false>
     using TileProblem = GroupedInt8NtTileProblem<BM_,
                                                  BN_,
                                                  BK_,
@@ -32,7 +33,8 @@ struct W8a8NtInstances
                                                  MinBlocks_,
                                                  CopyArg_,
                                                  MGroup_,
-                                                 InDataType_>;
+                                                 InDataType_,
+                                                 DirectLds_>;
 
     template <int Rows_,
               bool Transpose_     = false,
@@ -71,7 +73,8 @@ struct W8a8NtInstances
               bool BatchedEpi_   = false,
               index_t MinBlocks_ = 1,
               bool CopyArg_      = false,
-              index_t MGroup_    = 0>
+              index_t MGroup_    = 0,
+              bool DirectLds_    = false>
     using GroupedInt8NtTileProblem = TileProblem<BM_,
                                                  BN_,
                                                  BK_,
@@ -83,7 +86,8 @@ struct W8a8NtInstances
                                                  BatchedEpi_,
                                                  MinBlocks_,
                                                  CopyArg_,
-                                                 MGroup_>;
+                                                 MGroup_,
+                                                 DirectLds_>;
 
     template <int Rows_,
               bool Transpose_     = false,
@@ -160,6 +164,8 @@ struct W8a8NtInstances
         TileProblem<16, 64, 128, 1, 2, false, false, true, true, 2, true>;
     using DirectSmallMTileProblem =
         TileProblem<16, 32, 512, 1, 2, false, false, true, true, 2, true>;
+    using DirectLdsM16N64K256 =
+        TileProblem<16, 64, 256, 1, 4, false, false, false, false, 3, true, 0, true>;
 };
 
 namespace int8_nt_instances {
@@ -187,6 +193,7 @@ using RawTransM384N256               = DefaultInt8::RawTransM384N256;
 using RawTransM384N256Snake          = DefaultInt8::RawTransM384N256Snake;
 using DefaultFallbackTileProblem     = DefaultInt8::DefaultFallbackTileProblem;
 using DirectSmallMTileProblem        = DefaultInt8::DirectSmallMTileProblem;
+using DirectLdsM16N64K256           = DefaultInt8::DirectLdsM16N64K256;
 } // namespace int8_nt_instances
 
 } // namespace ck_tile

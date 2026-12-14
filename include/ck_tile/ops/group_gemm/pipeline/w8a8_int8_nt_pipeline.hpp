@@ -55,6 +55,17 @@ struct GroupedInt8NtTilePipeline
         return out;
     }
 
+    CK_TILE_DEVICE static void
+    direct_load_lds(Rsrc rsrc, uint32_t voff, uint32_t soff, uint32_t m0_base)
+    {
+        const uint32_t m0s = __builtin_amdgcn_readfirstlane(m0_base);
+        const uint32_t ss  = __builtin_amdgcn_readfirstlane(soff);
+        asm volatile("s_mov_b32 m0, %3\n\tbuffer_load_dwordx4 %0, %1, %2 offen lds"
+                     :
+                     : "v"(voff), "s"(rsrc), "s"(ss), "s"(m0s)
+                     : "memory");
+    }
+
     CK_TILE_DEVICE GlobalTile Load(const UniversalGemmKernelArgs<>& arg,
                                    index_t mb,
                                    index_t nb,
@@ -285,6 +296,168 @@ struct GroupedInt8NtTilePipeline
                                    InDataType* smem,
                                    Acc (&c)[P::MR][P::NR]) const
     {
+        if constexpr(P::DirectLds)
+        {
+            if(mb >= arg.M || nb >= arg.N || arg.K <= 0)
+                return;
+            constexpr index_t BlockLoadBytes = P::Threads * P::InputVectorBytes;
+            constexpr index_t WaveBytes      = P::WaveSize * P::InputVectorBytes;
+            constexpr index_t ABytes         = P::BM * P::BK;
+            constexpr index_t BBytes         = P::BN * P::BK;
+            constexpr index_t ALoads         = ABytes / BlockLoadBytes;
+            constexpr index_t BLoads         = BBytes / BlockLoadBytes;
+            constexpr uint32_t SwzMask =
+                (VecsPerRow >= 8) ? 7u : static_cast<uint32_t>(VecsPerRow - 1);
+            const uint32_t tid   = static_cast<uint32_t>(get_thread_id());
+            const uint32_t wave  = tid / P::WaveSize;
+            const uint32_t lane  = tid % P::WaveSize;
+            const uint32_t wm    = wave / P::WN;
+            const uint32_t wn    = wave % P::WN;
+            const uint32_t col16 = lane % P::MmacRows;
+            const uint32_t qk    = lane / P::MmacRows;
+            const index_t rem_m  = arg.M - mb < P::BM ? arg.M - mb : P::BM;
+            const index_t rem_n  = arg.N - nb < P::BN ? arg.N - nb : P::BN;
+            const long long as_ll = arg.stride_As[0];
+            const long long bs_ll = arg.stride_Bs[0];
+            const long long a_bytes = static_cast<long long>(rem_m) * as_ll;
+            const long long b_bytes = static_cast<long long>(rem_n) * bs_ll;
+            if(a_bytes <= 0x7fffffffLL && b_bytes <= 0x7fffffffLL)
+            {
+                const auto* const a_base_ptr =
+                    static_cast<const InDataType*>(arg.as_ptr[0]) + static_cast<long long>(mb) * as_ll;
+                const auto* const b_base_ptr =
+                    static_cast<const InDataType*>(arg.bs_ptr[0]) + static_cast<long long>(nb) * bs_ll;
+                const Rsrc a_rsrc = make_rsrc(a_base_ptr, static_cast<uint32_t>(a_bytes));
+                const Rsrc b_rsrc = make_rsrc(b_base_ptr, static_cast<uint32_t>(b_bytes));
+
+                uint32_t a_voff[ALoads], b_voff[BLoads];
+                index_t a_row[ALoads], a_vec[ALoads], a_ak[ALoads];
+                index_t b_row[BLoads], b_vec[BLoads], b_ak[BLoads];
+                static_for<0, ALoads, 1>{}([&](auto i) {
+                    constexpr index_t q   = decltype(i)::value;
+                    const index_t lin     = q * BlockLoadBytes + static_cast<index_t>(tid) * P::InputVectorBytes;
+                    a_row[q]              = lin / P::BK;
+                    a_vec[q]              = (lin % P::BK) / P::InputVectorBytes;
+                    a_ak[q]               = (a_vec[q] ^ (a_row[q] & static_cast<index_t>(SwzMask))) * P::InputVectorBytes;
+                    const index_t mr      = a_row[q] < rem_m ? a_row[q] : rem_m - 1;
+                    a_voff[q]             = static_cast<uint32_t>(static_cast<long long>(mr) * as_ll + a_ak[q]);
+                });
+                static_for<0, BLoads, 1>{}([&](auto i) {
+                    constexpr index_t q   = decltype(i)::value;
+                    const index_t lin     = q * BlockLoadBytes + static_cast<index_t>(tid) * P::InputVectorBytes;
+                    b_row[q]              = lin / P::BK;
+                    b_vec[q]              = (lin % P::BK) / P::InputVectorBytes;
+                    b_ak[q]               = (b_vec[q] ^ (b_row[q] & static_cast<index_t>(SwzMask))) * P::InputVectorBytes;
+                    const index_t nr      = b_row[q] < rem_n ? b_row[q] : rem_n - 1;
+                    b_voff[q]             = static_cast<uint32_t>(static_cast<long long>(nr) * bs_ll + b_ak[q]);
+                });
+
+                const uint32_t base_lds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(smem));
+                const uint32_t a_lds    = __builtin_amdgcn_readfirstlane(base_lds + wave * WaveBytes);
+                const uint32_t b_lds    = __builtin_amdgcn_readfirstlane(base_lds + static_cast<uint32_t>(ABytes) + wave * WaveBytes);
+
+                const index_t a_row_base = static_cast<index_t>(wm) * (P::BM / P::WM) + static_cast<index_t>(col16);
+                const index_t b_row_base = static_cast<index_t>(wn) * (P::BN / P::WN) + static_cast<index_t>(col16);
+
+                auto compute_bk = [&]() {
+                    constexpr index_t KSteps     = P::BK / (2 * P::MmacK);
+                    constexpr int kStepReads     = P::MR + P::NR;
+                    auto read_step = [&](index_t ks_idx, OperandPair (&av)[P::MR], OperandPair (&bv)[P::NR]) {
+                        const uint32_t q = static_cast<uint32_t>(ks_idx * 4 + qk);
+                        static_for<0, P::MR, 1>{}([&](auto i) {
+                            constexpr index_t mi = decltype(i)::value;
+                            const index_t row    = a_row_base + mi * P::MmacRows;
+                            const uint32_t ko    = (q ^ (static_cast<uint32_t>(row) & SwzMask)) * P::InputVectorBytes;
+                            av[mi].pair = *reinterpret_cast<const Copy*>(smem + row * P::BK + ko);
+                        });
+                        static_for<0, P::NR, 1>{}([&](auto j) {
+                            constexpr index_t ni = decltype(j)::value;
+                            const index_t row    = b_row_base + ni * P::MmacCols;
+                            const uint32_t ko    = (q ^ (static_cast<uint32_t>(row) & SwzMask)) * P::InputVectorBytes;
+                            bv[ni].pair = *reinterpret_cast<const Copy*>(smem + ABytes + row * P::BK + ko);
+                        });
+                    };
+                    OperandPair av[2][P::MR], bv[2][P::NR];
+                    read_step(0, av[0], bv[0]);
+                    static_for<0, KSteps, 1>{}([&](auto s_idx) {
+                        constexpr index_t ks_idx = decltype(s_idx)::value;
+                        constexpr index_t cbuf   = ks_idx & 1;
+                        constexpr index_t nbuf   = cbuf ^ 1;
+                        if constexpr(ks_idx + 1 < KSteps)
+                        {
+                            read_step(ks_idx + 1, av[nbuf], bv[nbuf]);
+                            asm volatile("s_waitcnt lgkmcnt(%0)" : : "n"(kStepReads) : "memory");
+                        }
+                        else
+                        {
+                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        }
+                        static_for<0, 2, 1>{}([&](auto sub_i) {
+                            constexpr index_t sub = decltype(sub_i)::value;
+                            static_for<0, P::MR, 1>{}([&](auto i) {
+                                static_for<0, P::NR, 1>{}([&](auto j) {
+                                    Mmac{}(c[decltype(i)::value][decltype(j)::value],
+                                           av[cbuf][decltype(i)::value].frag[sub],
+                                           bv[cbuf][decltype(j)::value].frag[sub]);
+                                });
+                            });
+                        });
+                    });
+                };
+
+                const index_t k_aligned = (arg.K / P::BK) * P::BK;
+                for(index_t kb = 0; kb < k_aligned; kb += P::BK)
+                {
+                    static_for<0, ALoads, 1>{}([&](auto i) {
+                        constexpr index_t q = decltype(i)::value;
+                        direct_load_lds(a_rsrc, a_voff[q], static_cast<uint32_t>(kb), a_lds + q * BlockLoadBytes);
+                    });
+                    static_for<0, BLoads, 1>{}([&](auto i) {
+                        constexpr index_t q = decltype(i)::value;
+                        direct_load_lds(b_rsrc, b_voff[q], static_cast<uint32_t>(kb), b_lds + q * BlockLoadBytes);
+                    });
+                    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+                    block_sync_lds();
+                    compute_bk();
+                    if(kb + P::BK < arg.K)
+                        block_sync_lds();
+                }
+                if(k_aligned < arg.K)
+                {
+                    const index_t rem_k = arg.K - k_aligned;
+                    static_for<0, ALoads, 1>{}([&](auto i) {
+                        constexpr index_t q = decltype(i)::value;
+                        Copy v{};
+                        if(a_row[q] < rem_m && a_ak[q] + P::InputVectorBytes <= rem_k)
+                            v = *reinterpret_cast<const Copy*>(a_base_ptr + a_voff[q] + k_aligned);
+                        *reinterpret_cast<Copy*>(smem + a_row[q] * P::BK + a_vec[q] * P::InputVectorBytes) = v;
+                        if(a_row[q] < rem_m && a_ak[q] < rem_k && a_ak[q] + P::InputVectorBytes > rem_k)
+                        {
+                            for(index_t b = 0; b < rem_k - a_ak[q]; ++b)
+                                smem[a_row[q] * P::BK + a_vec[q] * P::InputVectorBytes + b] =
+                                    a_base_ptr[a_voff[q] + k_aligned + b];
+                        }
+                    });
+                    static_for<0, BLoads, 1>{}([&](auto i) {
+                        constexpr index_t q = decltype(i)::value;
+                        Copy v{};
+                        if(b_row[q] < rem_n && b_ak[q] + P::InputVectorBytes <= rem_k)
+                            v = *reinterpret_cast<const Copy*>(b_base_ptr + b_voff[q] + k_aligned);
+                        *reinterpret_cast<Copy*>(smem + ABytes + b_row[q] * P::BK + b_vec[q] * P::InputVectorBytes) = v;
+                        if(b_row[q] < rem_n && b_ak[q] < rem_k && b_ak[q] + P::InputVectorBytes > rem_k)
+                        {
+                            for(index_t b = 0; b < rem_k - b_ak[q]; ++b)
+                                smem[ABytes + b_row[q] * P::BK + b_vec[q] * P::InputVectorBytes + b] =
+                                    b_base_ptr[b_voff[q] + k_aligned + b];
+                        }
+                    });
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    block_sync_lds();
+                    compute_bk();
+                }
+                return;
+            }
+        }
         if constexpr(P::Peeled && P::Aligned && (P::Threads % VecsPerRow == 0) &&
                      (P::BM % RowsPerStep == 0) && (P::BN % RowsPerStep == 0) &&
                      (TotalFastLoads <= 16))

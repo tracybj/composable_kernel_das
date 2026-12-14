@@ -11,7 +11,8 @@ struct GroupedInt8NtTilePolicy
     static constexpr index_t CVectorsPerRow  = P::BN / CVectorElements;
     static constexpr index_t CSwizzleRows    = 8;
 
-    static constexpr index_t OperandPitch      = P::BK + P::InputVectorBytes;
+    static constexpr index_t OperandPitch =
+        P::DirectLds ? P::BK : P::BK + P::InputVectorBytes;
     static constexpr index_t BPitchOffset      = P::BM * OperandPitch;
     static constexpr index_t CStripeRows       = P::BatchedEpi ? P::WM * P::MmacRows : P::MmacRows,
                              CPitch            = P::BatchedEpi ? P::BN : P::BN + P::AccElements;
