@@ -317,7 +317,7 @@ using DirectWeightTile = W4a8Tile<4, 4, 4>;
 constexpr int SharedK = 128;
 
 template <typename C, typename Tile, bool DirectWeight, bool DirectActivation = false, int KTile = SharedK,
-          bool ParallelReduce = false, bool CoalescedWeight = false>
+          bool ParallelReduce = false, bool CoalescedWeight = false, bool AllowPackedTail = false, int CompactM = 0>
 __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, int common_n, int common_k)
 {
     static_assert(!DirectActivation || DirectWeight);
@@ -336,7 +336,9 @@ __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, i
     using ActivationVector = ck_tile::ext_vector_t<uint64_t, KTile / Mmac::kK>;
     using WeightVector = ck_tile::ext_vector_t<uint32_t, KTile / Mmac::kK>;
     constexpr auto AAlignment = KTile == SharedK ? alignof(Vec) : alignof(ActivationVector);
-    constexpr auto BAlignment = alignof(WeightVector);
+    static_assert(!AllowPackedTail || (DirectActivation && KTile == SharedK &&
+                                       !CoalescedWeight));
+    constexpr auto BAlignment = AllowPackedTail ? 8 : alignof(WeightVector);
     constexpr int Threads = Tile::BlockWaves * WaveSize;
     alignas(16) __shared__ int8_t a_lds[DirectActivation ? 1 : Tile::BlockM][AStride];
     alignas(16) __shared__ uint8_t b_lds[DirectWeight ? 1 : Tile::BlockN][BStride];
@@ -407,7 +409,8 @@ __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, i
     const int lane_k = lane / Mmac::kAMLane *
                        (DirectWeight ? KTile / Mmac::kABKLane : Mmac::kABKPerLane);
     Mmac::CVecType acc[MTiles][NTiles]{};
-    for(int kb = k_part * KTile; kb < common_k; kb += KParts * KTile)
+    const int full_k = AllowPackedTail ? common_k / KTile * KTile : common_k;
+    for(int kb = k_part * KTile; kb < full_k; kb += KParts * KTile)
     {
         WeightVector packed_b[NTiles];
         if constexpr(DirectWeight)
@@ -541,7 +544,72 @@ __global__ void grouped_w4a8_nt_k_tile(const Args* args, const Scales* scales, i
         if constexpr(!DirectActivation)
             __syncthreads(); // Wait for every wave before overwriting LDS.
     }
-    if constexpr(ParallelReduce)
+    if constexpr(AllowPackedTail)
+    {
+        // The partition that owns the final K tile accumulates its valid
+        // fragments before the normal INT32 partition reduction.
+        if(full_k < common_k && k_part == (full_k / KTile) % KParts)
+        {
+            const int fragment_k = lane / Mmac::kAMLane * Mmac::kABKPerLane;
+            const int8_t* a_row[MTiles];
+            const uint8_t* b_row[NTiles];
+            #pragma unroll
+            for(int i = 0; i < MTiles; ++i)
+            {
+                const int row = block_m + input_m + i * Mmac::kM;
+                a_row[i] = row < arg.M ? a + int64_t{row} * stride_a + fragment_k : nullptr;
+            }
+            #pragma unroll
+            for(int j = 0; j < NTiles; ++j)
+                b_row[j] = b + int64_t{block_n + input_n + j * Mmac::kN} * stride_b +
+                           fragment_k / 2;
+            for(int kb = full_k; kb < common_k; kb += Mmac::kK)
+                accumulate_w4a8_fragments<true, true>(
+                    a_row, b_row, acc, kb, kb + fragment_k < common_k);
+        }
+    }
+    if constexpr(CompactM > 0)
+    {
+        static_assert(DirectActivation && ParallelReduce && MTiles == 1 && WavesPerK == 1);
+        constexpr int Columns = Tile::BlockN;
+        constexpr int Pitch = Columns + 16;
+        __shared__ int32_t partial[KParts][CompactM][Pitch];
+        #pragma unroll
+        for(int j = 0; j < NTiles; ++j)
+        {
+            const int col = j * Mmac::kN + lane % MmacTransC::kCNLane;
+            #pragma unroll
+            for(int r = 0; r < MmacTransC::kCM0PerLane; ++r)
+            {
+                const int row = lane / MmacTransC::kCNLane + r * MmacTransC::kCMLane;
+                if(row < CompactM && first_m + row < arg.M)
+                    partial[k_part][row][col] = acc[0][j][r];
+            }
+        }
+        __syncthreads();
+        auto* output = static_cast<C*>(arg.e_ptr);
+        #pragma unroll
+        for(int t = 0; t < (CompactM * Columns + Threads - 1) / Threads; ++t)
+        {
+            const int element = tid + t * Threads;
+            const int row = element / Columns;
+            const int col = element % Columns;
+            const int m = first_m + row;
+            const int n = block_n + col;
+            if(row < CompactM && m < arg.M)
+            {
+                int32_t acc_sum = 0;
+                #pragma unroll
+                for(int part = 0; part < KParts; ++part)
+                    acc_sum += partial[part][row][col];
+                const float sa = scale.a ? scale.a[int64_t{m} * scale.a_stride] : 1.0f;
+                const float sb = scale.b ? scale.b[int64_t{n} * scale.b_stride] : 1.0f;
+                output[int64_t{m} * arg.stride_E + n] = dequantize_w4a8<C>(acc_sum, sa, sb);
+            }
+        }
+        return;
+    }
+    else if constexpr(ParallelReduce)
     {
         static_assert(KParts > 1 && DirectActivation);
         constexpr int Lanes = WavesPerK * WaveSize;
@@ -800,7 +868,14 @@ void launch_w4a8_one_row(const Args* args, const Scales* scales, int groups, int
     w4a8_dot_one_row<C, KLanes, Waves><<<grid, WaveSize * Waves, 0, stream>>>(args, scales, n, k);
 }
 
-template <typename C, typename Tile, int KTile = SharedK, bool ParallelReduce = false, bool CoalescedWeight = false>
+template <typename C,
+          typename Tile,
+          int KTile = SharedK,
+          bool ParallelReduce = false,
+          bool CoalescedWeight = false,
+          bool AllowPackedTail = false,
+          bool AllowNTail = false,
+          int CompactM = 0>
 void launch_w4a8_register_decode(const Args* args,
                                  const Scales* scales,
                                  int groups,
@@ -809,13 +884,31 @@ void launch_w4a8_register_decode(const Args* args,
                                  int k,
                                  hipStream_t stream)
 {
-    const dim3 grid(n / Tile::BlockN, (m - 1) / Tile::BlockM + 1, groups);
-    grouped_w4a8_nt_k_tile<C, Tile, true, true, KTile, ParallelReduce, CoalescedWeight>
+    const dim3 grid((AllowPackedTail || AllowNTail) ? (n - 1) / Tile::BlockN + 1
+                                                 : n / Tile::BlockN,
+                    (m - 1) / Tile::BlockM + 1, groups);
+    grouped_w4a8_nt_k_tile<C, Tile, true, true, KTile, ParallelReduce, CoalescedWeight, AllowPackedTail, CompactM>
         <<<grid, Tile::BlockWaves * WaveSize, 0, stream>>>(args, scales, n, k);
 }
 
+template <typename C, int NTiles, int KTile>
+void launch_w4a8_compact_decode(const Args* args, const Scales* scales, int groups, int m, int n,
+                                int k, hipStream_t stream)
+{
+    using Tile = W4a8Tile<1, NTiles, 1, 8, 8>;
+    if(m <= 2)
+        return launch_w4a8_register_decode<C, Tile, KTile, true, true, false, false, 2>(
+            args, scales, groups, m, n, k, stream);
+    if(m == 4)
+        return launch_w4a8_register_decode<C, Tile, KTile, true, true, false, false, 4>(
+            args, scales, groups, m, n, k, stream);
+    launch_w4a8_register_decode<C, Tile, KTile, true, true, false, false, 8>(
+        args, scales, groups, m, n, k, stream);
+}
+
 template <int Rows, int Batch, int Waves, bool MaskRows_ = false, int KTeams = 1,
-          bool WidePackedB = false, bool BatchKHalfReads = false>
+          bool WidePackedB = false, bool BatchKHalfReads = false, bool MaskPackedNTail = false,
+          bool PipelineKTail = false, int PackedAReadBatch = 0>
 struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
                            Rows, false, Waves, 4, Batch, true, true, 0, false,
                            ck_tile::int8_nt_b_address::ByteOffset, Waves, true>
@@ -829,7 +922,9 @@ struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
     using Pipeline = ck_tile::GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
                          ck_tile::GemmPipelineAgBgCrCompV4DefaultPolicy,
                          Waves, Batch, true, true, 0, false, ck_tile::int8_nt_b_address::ByteOffset,
-                         true, false, false, false, true, KTeams, WidePackedB, BatchKHalfReads>;
+                         true, false, false, false, true, KTeams, WidePackedB, BatchKHalfReads,
+                         MaskPackedNTail, PipelineKTail, PackedAReadBatch>;
+    static constexpr bool MaskNTail = MaskPackedNTail;
 };
 
 template <class Problem>
@@ -837,6 +932,15 @@ struct W4WaspPackedOutput : Problem
 {
     static constexpr bool PackBf16 = true;
 };
+
+template <int Rows, int Waves, int KTeams, int ReadBatch>
+using W4WaspBatchedA =
+    W4WaspPackedOutput<W4WaspProblem<Rows, Rows == 16 ? 1 : 2, Waves, false, KTeams,
+                                      true, false, false, false, ReadBatch>>;
+
+template <int Rows, int Batch, int Waves>
+using W4WaspPackedKTail =
+    W4WaspPackedOutput<W4WaspProblem<Rows, Batch, Waves, false, 1, true, false, true, true>>;
 
 using W4WaspShortPrefill = W4WaspPackedOutput<W4WaspProblem<128, 2, 8, false, 1, true>>;
 
@@ -886,13 +990,15 @@ struct W4WaspEpilogue
         if(wave < P::ProducerWaves)
             return;
         const int n = nb + (wave - P::ProducerWaves) * 32 + (lane / 16) * 4;
-        float sb[2][4];
+        const bool full_stripe = !P::MaskNTail || n + 16 < arg.N;
+        float sb[2][4]{};
         const bool load_scale_vectors = VectorEpilogue && scales.b && scales.b_stride == 1 &&
                                         (reinterpret_cast<uintptr_t>(scales.b) & 15u) == 0;
         if(load_scale_vectors)
         {
             __builtin_memcpy(sb[0], __builtin_assume_aligned(scales.b + n, 16), sizeof(sb[0]));
-            __builtin_memcpy(sb[1], __builtin_assume_aligned(scales.b + n + 16, 16), sizeof(sb[1]));
+            if(full_stripe)
+                __builtin_memcpy(sb[1], __builtin_assume_aligned(scales.b + n + 16, 16), sizeof(sb[1]));
         }
         else
         {
@@ -901,7 +1007,9 @@ struct W4WaspEpilogue
                 #pragma unroll
                 for(int col = 0; col < 4; ++col)
                     sb[j][col] =
-                        scales.b ? scales.b[int64_t(n + j * 16 + col) * scales.b_stride] : 1.0f;
+                        scales.b && (j == 0 || full_stripe)
+                            ? scales.b[int64_t(n + j * 16 + col) * scales.b_stride]
+                            : 1.0f;
         }
         #pragma unroll
         for(int i = 0; i < P::BM / 16; ++i)
@@ -913,6 +1021,8 @@ struct W4WaspEpilogue
             #pragma unroll
             for(int j = 0; j < 2; ++j)
             {
+                if(j == 1 && !full_stripe)
+                    continue;
                 const auto v = acc.v[i * 2 + j];
                 int r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
                 ck_tile::transpose_mmac_4x4(lane, lane / 16, r0, r1, r2, r3);
@@ -963,7 +1073,54 @@ struct W4WaspEpilogue
     }
 };
 
-template <typename C, typename P, bool VectorEpilogue>
+template <typename P>
+CK_TILE_DEVICE void accumulate_w4a8_wasp_tail(const ck_tile::UniversalGemmKernelArgs<>& arg,
+                                             int mb,
+                                             int nb,
+                                             typename P::Pipeline::AccTile& acc)
+{
+    const int lane = ck_tile::get_lane_id();
+    const int wave = ck_tile::get_warp_id() - P::ProducerWaves;
+    const int fragment_k = lane / Mmac::kAMLane * Mmac::kABKPerLane;
+    const int col = nb + wave * 32 + lane % Mmac::kBNLane;
+    const auto* a = static_cast<const int8_t*>(arg.as_ptr[0]);
+    const auto* b = static_cast<const uint8_t*>(arg.bs_ptr[0]);
+    const auto* first_b = b + int64_t{col} * arg.stride_Bs[0] + fragment_k / 2;
+    const bool full_stripe = !P::MaskNTail || col + Mmac::kN < arg.N;
+    // The pipeline consumed complete K128 stages. Add the remaining native
+    // MMAC fragments to the same accumulators before applying either scale.
+    for(int k = arg.K / SharedK * SharedK; k < arg.K; k += Mmac::kK)
+    {
+        const bool valid_k = k + fragment_k < arg.K;
+        uint32_t packed[2]{};
+        if(valid_k)
+        {
+            __builtin_memcpy(&packed[0], __builtin_assume_aligned(first_b + k / 2, 4), 4);
+            if(full_stripe)
+            {
+                const auto* second_b = first_b + int64_t{Mmac::kN} * arg.stride_Bs[0];
+                __builtin_memcpy(&packed[1], __builtin_assume_aligned(second_b + k / 2, 4), 4);
+            }
+        }
+        const auto b0 = unpack_packed_weight(packed[0]);
+        const auto b1 = unpack_packed_weight(packed[1]);
+        #pragma unroll
+        for(int i = 0; i < P::Pipeline::AccTile::kMIters; ++i)
+        {
+            const int row = mb + i * Mmac::kM + lane % Mmac::kAMLane;
+            Mmac::AVecType av{};
+            if(valid_k && (!P::MaskRows || row < arg.M))
+            {
+                const auto* src = a + int64_t{row} * arg.stride_As[0] + k + fragment_k;
+                __builtin_memcpy(&av, __builtin_assume_aligned(src, 8), sizeof(av));
+            }
+            Mmac{}(acc.v[i * 2], av, b0);
+            Mmac{}(acc.v[i * 2 + 1], av, b1);
+        }
+    }
+}
+
+template <typename C, typename P, bool VectorEpilogue, bool AllowPackedTail>
 __global__ __launch_bounds__(P::Threads)
 void grouped_w4a8_nt_wasp(const Args* args, const Scales* scales, int n, int k)
 {
@@ -972,7 +1129,7 @@ void grouped_w4a8_nt_wasp(const Args* args, const Scales* scales, int n, int k)
         return;
     const auto& scale = scales[blockIdx.z];
     using Kernel = ck_tile::GroupedInt8NtWaspKernel<P, std::is_same_v<C, ck_tile::bf16_t>>;
-    Kernel::template run_tile<false, P::MaskRows>(
+    Kernel::template run_tile<false, P::MaskRows, AllowPackedTail>(
         args,
         [&scale](const auto&, const auto& a, int mb, int nb, int8_t*) {
             // Each wave handles a disjoint 16x32 sub-tile when a group has
@@ -987,21 +1144,23 @@ void grouped_w4a8_nt_wasp(const Args* args, const Scales* scales, int n, int k)
                 compute_w4a8_tile<C, 1, 2, false, true>(
                     a, scale, mb + (t / tiles_n) * FallbackM, nb + (t % tiles_n) * FallbackN, lane);
         },
-        [&scale](const auto& original, const auto&, int mb, int nb, const auto& acc, int8_t*) {
+        [&scale](const auto& original, const auto&, int mb, int nb, auto& acc, int8_t*) {
             if constexpr(P::Pipeline::KTeamCount > 1)
                 if(ck_tile::get_warp_id() >= P::Pipeline::kNumWavesTotal)
                     return;
+            if constexpr(AllowPackedTail && !P::Pipeline::HasPipelineKTail)
+                accumulate_w4a8_wasp_tail<P>(original, mb, nb, acc);
             W4WaspEpilogue<C, P, VectorEpilogue>{}(original, mb, nb, acc, scale);
         });
 }
 
-template <typename C, typename P, bool VectorEpilogue = false>
+template <typename C, typename P, bool VectorEpilogue = false, bool AllowPackedTail = false>
 void launch_w4a8_wasp(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                      hipStream_t stream)
 {
     const auto tiles = ((m - 1) / P::BM + 1) * ((n - 1) / P::BN + 1);
     const dim3 grid(tiles, 1, groups);
-    grouped_w4a8_nt_wasp<C, P, VectorEpilogue><<<grid, P::Threads, 0, stream>>>(args, scales, n, k);
+    grouped_w4a8_nt_wasp<C, P, VectorEpilogue, AllowPackedTail><<<grid, P::Threads, 0, stream>>>(args, scales, n, k);
 }
 
 template <typename C, int Rows, bool WidePackedB, bool BatchKHalfReads = false>
@@ -1105,6 +1264,94 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     }
     if(k % SharedK == 0 && n >= 128 && n % 32 == 0)
     {
+        const int64_t columns = int64_t{groups} * n;
+        if(n % 128 == 0)
+        {
+            // For short M tiles, select the A read batch and K-team count
+            // using the N tiles available across groups.
+            if(m == 16 && ((k == 1536 && columns < 32768) ||
+                           (k == 2048 && columns >= 32768 && columns < 65536)))
+                return launch_w4a8_wasp<C, W4WaspBatchedA<16, 2, 1, 1>, true>(
+                    args, scales, groups, m, n, k, stream);
+            if(m == 32 && n >= 1536 && k == 2048 && columns >= 32768 && columns < 65536)
+                return launch_w4a8_wasp<C, W4WaspBatchedA<32, 2, 1, 2>, true>(
+                    args, scales, groups, m, n, k, stream);
+            if(m == 64)
+            {
+                if(k == 2048 && n >= 768 && columns >= 131072)
+                    return launch_w4a8_wasp<C, W4WaspBatchedA<64, 4, 1, 4>, true>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 3072 && columns >= 65536)
+                    return launch_w4a8_wasp<C, W4WaspBatchedA<64, 4, 2, 4>, true>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 7168 && columns >= 65536 && columns < 131072)
+                    return launch_w4a8_wasp<C, W4WaspBatchedA<64, 4, 2, 2>, true>(
+                        args, scales, groups, m, n, k, stream);
+            }
+            if(m == 128 && n >= 1024 &&
+               ((k == 2048 && columns >= 131072) ||
+                (k == 3072 && columns >= 65536 && columns < 131072)))
+                return launch_w4a8_wasp<C, W4WaspShortPrefill, true>(
+                    args, scales, groups, m, n, k, stream);
+        }
+        if(m == 16 && n % 128 == 0)
+        {
+            // Small grids expose more independent work by splitting K
+            // across register-only waves. Large grids amortize wider B reads.
+            if(k == 2048 && columns < 32768)
+                return launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>,
+                                                    2 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 3072 || k == 7168) && columns >= 131072)
+                return launch_w4a8_register_decode<C, W4a8Tile<1, 4, 1, 4>,
+                                                    4 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+        }
+        if(m == 32 && n % 128 == 0)
+        {
+            using Narrow = W4WaspPackedOutput<W4WaspProblem<32, 2, 2, false, 1, true>>;
+            using Wide = W4WaspPackedOutput<W4WaspProblem<32, 2, 4, false, 1, true>>;
+            if(k == 1536)
+            {
+                if(columns < 32768)
+                    return launch_w4a8_wasp<C, W4WaspFixedK<Narrow, 1536>, true>(
+                        args, scales, groups, m, n, k, stream);
+                return launch_w4a8_wasp<C, Wide, true>(args, scales, groups, m, n, k, stream);
+            }
+            if(k == 2048)
+            {
+                if(columns < 32768)
+                    return launch_w4a8_wasp<C, W4WaspFixedK<Narrow, 2048>, true>(
+                        args, scales, groups, m, n, k, stream);
+                if(columns < 131072)
+                {
+                    using SplitK = W4WaspPackedOutput<W4WaspProblem<32, 2, 2, false, 2, true>>;
+                    return launch_w4a8_wasp<C, W4WaspFixedK<SplitK, 2048>, true>(
+                        args, scales, groups, m, n, k, stream);
+                }
+                using SplitK = W4WaspPackedOutput<W4WaspProblem<32, 2, 4, false, 2, true>>;
+                return launch_w4a8_wasp<C, SplitK, true>(args, scales, groups, m, n, k, stream);
+            }
+            if(k == 3072 && columns >= 131072)
+            {
+                using SplitK = W4WaspPackedOutput<W4WaspProblem<32, 2, 2, false, 4, true>>;
+                return launch_w4a8_wasp<C, SplitK, true>(args, scales, groups, m, n, k, stream);
+            }
+        }
+        if(m == 64 && n % 128 == 0)
+        {
+            if(((k == 4096 || k == 7168) && columns >= 131072) ||
+               (k == 6144 && columns >= 65536))
+            {
+                using SplitK = W4WaspPackedOutput<W4WaspProblem<64, 2, 4, false, 2, true>>;
+                return launch_w4a8_wasp<C, SplitK, true>(args, scales, groups, m, n, k, stream);
+            }
+            if(k == 4096 && columns >= 32768)
+            {
+                using SplitK = W4WaspPackedOutput<W4WaspProblem<64, 2, 3, false, 2, true>>;
+                return launch_w4a8_wasp<C, SplitK, true>(args, scales, groups, m, n, k, stream);
+            }
+        }
         if(k >= 1536 && k % (2 * SharedK) == 0)
         {
             if(m == 16 && (n >= 1536 || k >= 3072))
@@ -1112,7 +1359,6 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                 if constexpr(std::is_same_v<C, ck_tile::bf16_t>)
                 {
                     // Larger decode grids amortize the batched LDS reads.
-                    const int64_t columns = int64_t{groups} * n;
                     const bool batch_k_half_reads =
                         (k == 2048 && n >= 4096 && columns >= 65536) ||
                         ((k == 3072 || k == 4096 || k == 8192) && n >= 2048 && columns >= 24576);
@@ -1187,6 +1433,47 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
             return;
         }
     }
+    if(n % 128 == 0 && (m == 1 || m == 2 || m == 4 || m == 8))
+    {
+        using Narrow = W4a8Tile<1, 2, 1, 8, 8>;
+        const int64_t columns = int64_t{groups} * n;
+        if(m == 1)
+        {
+            if(k == 2304)
+                return launch_w4a8_register_decode<C, Narrow, 2 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 3584 && columns >= 65536)
+                return launch_w4a8_register_decode<C, Narrow, 4 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 7168)
+                return launch_w4a8_compact_decode<C, 2, 4 * SharedK>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 8192 && columns >= 65536)
+                return launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 8 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+        }
+        else
+        {
+            if(k == 1536 && columns >= 65536)
+                return launch_w4a8_compact_decode<C, 2, 2 * SharedK>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 2048 && columns >= 32768 &&
+               ((m == 4 && columns < 65536) || (m == 8 && columns < 131072)))
+                return launch_w4a8_register_decode<C, Narrow, 2 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+            if(m == 2 && ((k == 3072 && columns >= 131072) ||
+                          (k == 4096 && columns >= 32768 && columns < 65536)))
+                return launch_w4a8_compact_decode<C, 2, 4 * SharedK>(
+                    args, scales, groups, m, n, k, stream);
+            if(m >= 4 && ((k == 3072 && columns >= 131072) ||
+                          ((k == 4096 || k == 6144) && columns >= 65536)))
+                return launch_w4a8_compact_decode<C, 4, 4 * SharedK>(
+                    args, scales, groups, m, n, k, stream);
+            if(m == 8 && (k == 3584 || k == 5120) && columns >= 65536)
+                return launch_w4a8_register_decode<C, W4a8Tile<1, 4, 1, 8, 8>, 4 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+        }
+    }
     if(k % SharedK == 0 && n % 32 == 0)
     {
         if(k % (2 * SharedK) == 0 && (m == 2 || m == 4 || m == 8))
@@ -1258,6 +1545,56 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         if(m == 16 && k > 1024 && k <= 4096)
         {
             launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>>(args, scales, groups, m, n, k, stream);
+            return;
+        }
+    }
+    // Short-K grouped decode has enough independent tiles to use one
+    // pipeline per output tile. A taller M tile reuses each raw B fragment
+    // across more rows and avoids loading B again for a second M tile.
+    if(n >= 128 && n % 32 == 0 && k >= 1024 && k <= 2048 &&
+       k % 16 == 0 && k % SharedK != 0 && groups >= 128)
+    {
+        if(m == 32)
+            return launch_w4a8_wasp<C, W4WaspPackedKTail<32, 2, 2>, true, true>(
+                args, scales, groups, m, n, k, stream);
+        if(m == 64)
+            return launch_w4a8_wasp<C, W4WaspPackedKTail<64, 2, 4>, true, true>(
+                args, scales, groups, m, n, k, stream);
+        if(m == 128)
+            return launch_w4a8_wasp<C, W4WaspPackedKTail<128, 2, 8>, true, true>(
+                args, scales, groups, m, n, k, stream);
+    }
+    if(n >= 128 && k >= 1024 && n % 16 == 0 && k % 16 == 0 &&
+       (n % 32 != 0 || k % SharedK != 0))
+    {
+        if(m == 2 || m == 4 || m == 8)
+        {
+            // Use the wider K load for complete K512 tiles. Only the
+            // last, partial N block takes the masked fallback path.
+            if(n % 32 != 0 && k % (4 * SharedK) == 0 && k <= 2048 && groups >= 128)
+                return launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>,
+                                                    4 * SharedK, true, true, false, true>(
+                    args, scales, groups, m, n, k, stream);
+            launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, SharedK, true, false, true>(
+                args, scales, groups, m, n, k, stream);
+            return;
+        }
+        if(m == 16)
+        {
+            launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, false, 1, true, false, true>, true, true>(
+                args, scales, groups, m, n, k, stream);
+            return;
+        }
+        if(m == 32)
+        {
+            using Problem = W4WaspPackedOutput<W4WaspProblem<32, 2, 4, false, 1, true, false, true>>;
+            launch_w4a8_wasp<C, Problem, true, true>(args, scales, groups, m, n, k, stream);
+            return;
+        }
+        if(m == 64 || m == 128 || m == 256)
+        {
+            using Problem = W4WaspPackedOutput<W4WaspProblem<64, 2, 4, false, 1, true, false, true>>;
+            launch_w4a8_wasp<C, Problem, true, true>(args, scales, groups, m, n, k, stream);
             return;
         }
     }

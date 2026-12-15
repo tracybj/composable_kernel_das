@@ -339,7 +339,10 @@ template <typename Problem,
           bool PackedInt4Weight  = false,
           index_t KTeams         = 1,
           bool WidePackedB        = false,
-          bool BatchKHalfReads     = false>
+          bool BatchKHalfReads     = false,
+          bool MaskPackedNTail    = false,
+          bool PipelineKTail      = false,
+          index_t PackedAReadBatch = 0>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
@@ -402,7 +405,10 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     static constexpr bool IsWaspPipeline = true;
     static constexpr bool MasksInactiveN = MaskInactiveN;
     static constexpr bool ReadsPackedInt4 = PackedInt4Weight;
+    static constexpr bool HasPipelineKTail = PipelineKTail;
+    static_assert(!PipelineKTail || (WidePackedB && KTeams == 1));
     static_assert(!PackedInt4Weight || (BAddress != 0 && !CrossHalfPrefetch));
+    static_assert(!MaskPackedNTail || (PackedInt4Weight && MaskInactiveN));
     static_assert(!WidePackedB || (PackedInt4Weight && APrefetch && !EarlyB));
     static_assert(!BatchKHalfReads ||
                   (WidePackedB && OneBarrier && !SingleB && AccTile::kMIters == 1 &&
@@ -494,6 +500,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     struct BPairs
     {
         uint64_t first_n_fragment, second_n_fragment;
+        index_t tail_stage, tail_bytes;
     };
     CK_TILE_DEVICE void
     load_B_stage(grouped_int8_nt_wasp_core_detail::buffer_rsrc_t b_rsrc,
@@ -509,6 +516,31 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             const uint32_t s_col_base = static_cast<uint32_t>(k_stage) * PackedK;
             const uint32_t p0 = static_cast<uint32_t>(bp.first_n_fragment);
             const uint32_t p1 = static_cast<uint32_t>(bp.second_n_fragment);
+            if constexpr(PipelineKTail)
+            {
+                if(k_stage == bp.tail_stage)
+                {
+                    const index_t kg = get_lane_id() / 16;
+                    // One lane owns two packed K16 fragments. Mask each
+                    // fragment independently so it cannot read into the next row.
+                    const index_t low = kg * 16;
+                    const index_t high = low + 8;
+                    const uint32_t p0l = low < bp.tail_bytes ? p0 : kBufferOutOfBounds;
+                    const uint32_t p1l = low < bp.tail_bytes ? p1 : kBufferOutOfBounds;
+                    const uint32_t p0h = high < bp.tail_bytes ? p0 : kBufferOutOfBounds;
+                    const uint32_t p1h = high < bp.tail_bytes ? p1 : kBufferOutOfBounds;
+                    asm volatile(
+                        "buffer_load_dwordx2 %0, %4, %8, %9 offen\n\t"
+                        "buffer_load_dwordx2 %1, %5, %8, %9 offen\n\t"
+                        "buffer_load_dwordx2 %2, %6, %8, %9 offen offset:8\n\t"
+                        "buffer_load_dwordx2 %3, %7, %8, %9 offen offset:8"
+                        : "=&v"(buf[0][0].frag[0]), "=&v"(buf[0][1].frag[0]),
+                          "=&v"(buf[0][0].frag[1]), "=&v"(buf[0][1].frag[1])
+                        : "v"(p0l), "v"(p1l), "v"(p0h), "v"(p1h), "s"(b_rsrc), "s"(s_col_base)
+                        : "memory");
+                    return;
+                }
+            }
             if constexpr(WidePackedB)
             {
                 // Each vector contains all K fragments for this lane of one
@@ -881,6 +913,88 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         });
     }
 
+    template <index_t Slot>
+    CK_TILE_DEVICE void consume_stage_batched_a(
+        index_t stage,
+        index_t num_loop,
+        const AReadBases& a_rb,
+        grouped_int8_nt_wasp_core_detail::buffer_rsrc_t b_rsrc,
+        const BPairs& b_pairs,
+        grouped_int8_nt_wasp_core_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+        grouped_int8_nt_wasp_core_detail::WaspVmemDiag& diag,
+        AccTile& acc) const
+    {
+        using namespace grouped_int8_nt_wasp_core_detail;
+        constexpr index_t Rows = AccTile::kMIters;
+        constexpr index_t Offset = Slot * kAStageBytes;
+        constexpr index_t Batch = PackedAReadBatch;
+        static_assert(AccTile::kNIters == 2 && Rows % Batch == 0);
+        // Batch LDS reads for both K halves. Keep batches small on taller
+        // tiles when the additional A registers would limit occupancy.
+        stage16_t a[2][Batch];
+        stage16_t expanded[2][2];
+        const auto read_a = [&](auto block, auto half) {
+            constexpr int g = decltype(block)::value;
+            constexpr int h = decltype(half)::value;
+            const uint32_t addr = h == 0 ? a_rb.low_k_half : a_rb.high_k_half;
+            static_for<0, Batch, 1>{}([&](auto ii) {
+                constexpr int i = decltype(ii)::value;
+                read_prefetch<Offset + (g * Batch + i) * kAFragmentRowStrideBytes>(
+                    addr, a[h][i].d4);
+            });
+        };
+        const auto calc = [&](auto block, auto half) {
+            constexpr int g = decltype(block)::value;
+            constexpr int h = decltype(half)::value;
+            static_for<0, 2, 1>{}([&](auto kk) {
+                constexpr int k = decltype(kk)::value;
+                static_for<0, Batch, 1>{}([&](auto rr) {
+                    constexpr int r = decltype(rr)::value;
+                    static_for<0, 2, 1>{}([&](auto cc) {
+                        constexpr int c = decltype(cc)::value;
+                        auto& out = acc.v[(g * Batch + r) * 2 + c];
+                        out = mmac_i8(a[h][r].frag[k], expanded[h][c].frag[k], out);
+                    });
+                });
+            });
+        };
+        read_a(number<0>{}, number<0>{});
+        read_a(number<0>{}, number<1>{});
+        wasp_wait_vmcnt0(diag, stage);
+        // The other B register buffer can be filled while we unpack this
+        // stage and compute. B is still loaded from the original NT layout.
+        if(stage + 1 < num_loop)
+            load_B_stage(b_rsrc, b_pairs, stage + 1, b_regs[Slot ^ 1], diag);
+
+        static_for<0, 2, 1>{}([&](auto hh) {
+            constexpr int h = decltype(hh)::value;
+            static_for<0, 2, 1>{}([&](auto cc) {
+                constexpr int c = decltype(cc)::value;
+                static_for<0, 2, 1>{}([&](auto kk) {
+                    constexpr int k = decltype(kk)::value;
+                    constexpr uint32_t Mask = 0xf0f0f0f0u;
+                    const uint32_t packed = b_regs[Slot][0][c].frag[h][k];
+                    const uint32_t even = packed & Mask;
+                    const uint32_t odd = (packed << 4) & Mask;
+                    expanded[h][c].frag[k] = frag_a_t{
+                        static_cast<int32_t>(__builtin_amdgcn_perm(odd, even, 0x05010400u)),
+                        static_cast<int32_t>(__builtin_amdgcn_perm(odd, even, 0x07030602u))};
+                });
+            });
+        });
+        static_for<0, Rows / Batch, 1>{}([&](auto gg) {
+            constexpr int g = decltype(gg)::value;
+            if constexpr(g != 0)
+            {
+                read_a(gg, number<0>{});
+                read_a(gg, number<1>{});
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            calc(gg, number<0>{});
+            calc(gg, number<1>{});
+        });
+    }
     CK_TILE_DEVICE void
     consumer_run_c(index_t consumer_id,
                    index_t num_loop,
@@ -892,7 +1006,23 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                    grouped_int8_nt_wasp_core_detail::WaspVmemDiag& vmem_diag,
                    AccTile& acc) const
     {
-        if constexpr(CrossHalfPrefetch || BatchKHalfReads)
+        if constexpr(PackedAReadBatch > 0)
+        {
+            static_assert(!BatchKHalfReads && WidePackedB && !SingleB);
+            for(index_t k = 0; k < num_loop; k += 2)
+            {
+                consume_stage_batched_a<0>(
+                    k, num_loop, a_rb, b_rsrc, b_pairs, b_regs, vmem_diag, acc);
+                grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                if(k + 1 < num_loop)
+                {
+                    consume_stage_batched_a<1>(
+                        k + 1, num_loop, a_rb, b_rsrc, b_pairs, b_regs, vmem_diag, acc);
+                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                }
+            }
+        }
+        else if constexpr(CrossHalfPrefetch || BatchKHalfReads)
         {
             auto consume_stage = [&](auto slot, index_t stage) {
                 constexpr index_t Slot = decltype(slot)::value;
@@ -988,8 +1118,12 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                                      index_t b_n_origin,
                                      index_t num_loop,
                                      AccTile& acc,
-                                     void* p_smem) const
+                                     void* p_smem,
+                                     index_t k_tail = 0) const
     {
+        const index_t tail_stage = k_tail > 0 ? num_loop : -1;
+        if constexpr(PipelineKTail)
+            num_loop += k_tail > 0;
         const index_t wave = get_warp_id();
         const index_t team = KTeams == 1 ? 0 : wave / kNumWavesTotal;
         const index_t wid = KTeams == 1 ? wave : wave % kNumWavesTotal;
@@ -1037,7 +1171,28 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             for(index_t k = 0; k + 1 < num_loop; ++k)
             {
 
-                producer_fill(a_src, k + 1, wid, lds_base);
+                if constexpr(PipelineKTail)
+                {
+                    if(k + 1 == tail_stage)
+                    {
+                        // Each producer publishes its valid K16
+                        // fragment to LDS. Out-of-range fragments publish zeros.
+                        auto masked = a_src;
+                        const index_t lane = get_lane_id();
+                        const index_t chunk = (lane & 7) ^ (lane >> 3);
+                        if(chunk * 16 >= k_tail)
+                        {
+                            static_for<0, kProdSlabRows / 8, 1>{}([&](auto i) {
+                                masked.v_off[i] = grouped_int8_nt_wasp_core_detail::kBufferOutOfBounds;
+                            });
+                        }
+                        producer_fill(masked, k + 1, wid, lds_base);
+                    }
+                    else
+                        producer_fill(a_src, k + 1, wid, lds_base);
+                }
+                else
+                    producer_fill(a_src, k + 1, wid, lds_base);
 #if defined(CK_TILE_GROUPED_GEMM_I8_WASP_VMEM_WAIT_COUNT)
                 if(k + 1 == grouped_int8_nt_wasp_core_detail::kVmemSampleStage)
                 {
@@ -1095,12 +1250,20 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 BPairs b_pr{(static_cast<uint64_t>(nrow * remainder + inrow) << 32) |
                                 (nrow * quotient),
                             (static_cast<uint64_t>((nrow + 16u) * remainder + inrow) << 32) |
-                                ((nrow + 16u) * quotient)};
+                                ((nrow + 16u) * quotient),
+                            tail_stage, k_tail / 2};
 
                 if constexpr(BAddress != 0)
                 {
                     b_pr.first_n_fragment  = nrow * b_pitch_bytes + inrow;
                     b_pr.second_n_fragment = (nrow + 16u) * b_pitch_bytes + inrow;
+                    if constexpr(MaskPackedNTail)
+                    {
+                        // A half stripe still participates in the pipeline, but its
+                        // second 16-column fragment must return zero for every lane.
+                        if(b_n_origin + consumer_id * 32 + 16 >= b_n_len)
+                            b_pr.second_n_fragment = grouped_int8_nt_wasp_core_detail::kBufferOutOfBounds;
+                    }
                 }
                 grouped_int8_nt_wasp_core_detail::stage16_t b_regs[2][2][AccTile::kNIters];
 
@@ -1134,9 +1297,15 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             const int consumer = wid - kNumProducerWaves;
             const bool live = consumer >= 0 && b_n_origin + consumer * 32 < b_n_len;
             const int lane = consumer * get_warp_size() + get_lane_id();
-            auto* partial = static_cast<AccTile*>(p_smem);
+            using AccVector = typename AccTile::acc_vec_t;
+            constexpr int Count = AccTile::kMIters * AccTile::kNIters;
+            auto* partial = static_cast<AccVector*>(p_smem);
             if(team > 0 && live)
-                partial[(team - 1) * kConsumerThreads + lane] = acc;
+            {
+                #pragma unroll
+                for(int i = 0; i < Count; ++i)
+                    partial[((team - 1) * Count + i) * kConsumerThreads + lane] = acc.v[i];
+            }
             grouped_int8_nt_wasp_core_detail::wasp_sync_lds_maybe();
 
             if(team == 0 && live)
@@ -1144,8 +1313,8 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 #pragma unroll
                 for(int part = 0; part < KTeams - 1; ++part)
                     #pragma unroll
-                    for(int i = 0; i < AccTile::kMIters * AccTile::kNIters; ++i)
-                        acc.v[i] += partial[part * kConsumerThreads + lane].v[i];
+                    for(int i = 0; i < Count; ++i)
+                        acc.v[i] += partial[(part * Count + i) * kConsumerThreads + lane];
             }
         }
 
