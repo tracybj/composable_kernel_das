@@ -436,7 +436,7 @@ struct GemmConfigComputeV3RegPrefetch256 : public GemmConfigBase
     static constexpr int kBlockPerCu = 1;
 };
 
-// Explicitly selected gfx936 BF16 NT warp-specialized path. The tile warp grid
+// Explicitly selected gfx936 FP16/BF16 NT warp-specialized path. The tile warp grid
 // describes the eight consumer waves; the Wasp pipeline contributes four
 // producer waves to the 12-wave workgroup. UsePersistentTiles lets each CTA
 // continue with another output tile after the epilogue. The device-args provider
@@ -444,8 +444,8 @@ struct GemmConfigComputeV3RegPrefetch256 : public GemmConfigBase
 template <typename PrecType, bool UsePersistentTiles = false, bool UseFullTileRoutes = true>
 struct GemmConfigWasp256 : public GemmConfigBase
 {
-    static_assert(std::is_same_v<PrecType, ck_tile::bf16_t>,
-                  "The Wasp NT pipeline currently supports BF16 only");
+    using DataType = PrecType;
+    static_assert(std::is_same_v<PrecType, ck_tile::bf16_t> || std::is_same_v<PrecType, ck_tile::half_t>);
 
     static constexpr ck_tile::index_t M_Tile = 256;
     static constexpr ck_tile::index_t N_Tile = 256;

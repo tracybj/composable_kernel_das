@@ -34,11 +34,11 @@ provider 库。独立构建时，先编译通用清单中的源文件。gfx936 n
 应用到 `grouped_gemm_device_args.cpp`。其他构建可沿用通用 provider。
 [通用源文件](grouped_gemm_device_args_provider_sources.txt) · [gfx936 BF16 NT 源文件、宏和选项](grouped_gemm_gfx936_bf16_nt_providers.cmake)
 
-## BF16 NT prefill 的 WASP tile 遍历
+## FP16/BF16 NT prefill 的 WASP tile 遍历
 
 gfx936 的 producer-A WASP 使用 256×256 输出 tile。对满足 packed 描述符约定的
-同形状 prefill，device-args selector 通常返回实例 `7000`。当 G=64、N=256、K=512，
-且 M 由 8 到 64 个完整的 256 行 tile 组成时，选用实例 `7001`，
+同形状 prefill，device-args selector 对 FP16 返回实例 `7010`，对 BF16 返回 `7000`。当 G=64、N=256、K=512，
+且 M 由 8 到 64 个完整的 256 行 tile 组成时，选用 uniform256 实例（FP16 为 `7011`，BF16 为 `7001`），
 由 8 个 wave 共同搬运 A/B 并计算。[uniform256 流水](grouped_gemm_prefill.md)
 调用方设置
 `CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1` 表示输入满足该约定。
@@ -53,7 +53,7 @@ gfx936 的 producer-A WASP 使用 256×256 输出 tile。对满足 packed 描述
 
 实例 7000 已集成 consumer B 的硬件 cache swizzle、16 行 LDS 微块重排和 64 行 BF16 宽写。A0097、A0701 和 A0705 的完整 256×256 tile 在 K 循环之后写回。A0705 末批的 128×128 象限仍与最后 K16 交错写回。其余路径按共同 K 选择写回时机。六组吞吐、K=8192 的完整输出校验和 LDS bank conflict 计数见 [prefill WASP 优化记录](grouped_gemm_prefill_wasp.md)。
 
-## BF16 NT decode：三条 SmallM 流水
+## FP16/BF16 NT decode 的三条 SmallM 流水
 
 gfx936 的 `1 <= M <= 256` decode 由 private、cooperative、stripe 三条流水覆盖。
 private 内的寄存器搬运和 direct-to-LDS 是同一流水的编译期取数策略。
@@ -61,13 +61,13 @@ tile、wave 数及 private 搬运策略由 `select_grouped_gemm_small_m_config` 
 cooperative 的缓存和同步策略由 `grouped_gemm_small_m_policy.hpp` 选择；
 具体实现、支持条件和测试方法见 [SmallM 说明](grouped_gemm_small_m.md)。
 
-生产 device-args selector 使用 stable InstanceId `6000`。调用方需在
+生产 device-args selector 对 FP16 使用 `6001`，对 BF16 使用 `6000`。A、B 和 C 同类型，MMAC 按输入类型执行并使用 FP32 累加。调用方需在
 `problem_flags` 中设置 `CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1`，
 承诺所有 group 的 common M/N/K 与设备描述符一致，A/B 地址 16 字节对齐，
 `lda/ldb >= K` 且为 8 的倍数，`M*lda*2` 和 `N*ldb*2` 均小于 2 GiB
 （包括末行 padding），`ldc >= N`，
 `k_batch=1`。完整合同以公开头文件中的 flag 注释为准。
-selector 还检查 gfx936、BF16 NT、`K % 8 == 0`、group 数和维度边界；
+selector 还检查 gfx936、FP16/BF16 NT、`K % 8 == 0`、group 数和维度边界；
 缺少合同、ragged/empty group、其他架构或超出 decode 范围时沿用原路由。
 `CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_SMALL_M_V1` 可显式关闭此路由。
 

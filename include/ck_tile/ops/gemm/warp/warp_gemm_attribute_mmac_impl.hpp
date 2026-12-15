@@ -468,6 +468,19 @@ struct WarpGemmAttributeMmacImplBf16Bf16F32M16N16K16
     }
 };
 
+// Interpret raw 16-bit load fragments when issuing the MMAC. Both input
+// formats share the same lane layout and FP32 accumulator representation.
+template <typename T>
+CK_TILE_DEVICE fp32x4_t gemm_mmac_16x16x16(uint16x4_t a, uint16x4_t b, fp32x4_t c)
+{
+    static_assert(std::is_same_v<T, half_t> || std::is_same_v<T, bf16_t>);
+    using Mmac = std::conditional_t<std::is_same_v<T, half_t>,
+                                    WarpGemmAttributeMmacImplF16F16F32M16N16K16,
+                                    WarpGemmAttributeMmacImplBf16Bf16F32M16N16K16>;
+    Mmac{}(c, bit_cast<typename Mmac::AVecType>(a), bit_cast<typename Mmac::BVecType>(b));
+    return c;
+}
+
 // BF16
 // C transposed
 struct WarpGemmAttributeMmacImplBF16BF16F32M16N16K16TransC

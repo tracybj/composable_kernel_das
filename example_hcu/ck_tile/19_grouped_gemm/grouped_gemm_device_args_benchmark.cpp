@@ -1394,7 +1394,8 @@ int run(const Options& options)
     // aligns each base, and K%8 keeps all per-group A/B bases 16-byte aligned.
     // Only attest the SmallM contract when these actual inputs satisfy it.
     constexpr std::int64_t max_small_m_elements = ((std::int64_t{1} << 31) - 1) / 2;
-    if(std::is_same_v<T, ck_tile::bf16_t> && options.layout == "NT" &&
+    if((std::is_same_v<T, ck_tile::bf16_t> || std::is_same_v<T, ck_tile::half_t>) &&
+       options.layout == "NT" &&
        options.group_lengths.empty() && options.group_count > 0 &&
        options.group_count <= 65535 && options.m > 0 && options.m <= 256 &&
        options.n > 0 && options.k > 0 && options.k % 8 == 0 &&
@@ -1405,7 +1406,8 @@ int run(const Options& options)
     }
     // For these packed allocations, K and N multiples of eight also align
     // every group's A, B and C bases. The selector checks the WASP tile bounds.
-    if(std::is_same_v<T, ck_tile::bf16_t> && options.layout == "NT" &&
+    if((std::is_same_v<T, ck_tile::bf16_t> || std::is_same_v<T, ck_tile::half_t>) &&
+       options.layout == "NT" &&
        options.group_lengths.empty() && options.m >= 2048 && options.k % 8 == 0 &&
        options.n % 8 == 0)
         problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1;

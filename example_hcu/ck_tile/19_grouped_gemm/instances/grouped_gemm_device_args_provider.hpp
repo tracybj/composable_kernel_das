@@ -161,6 +161,9 @@ int launch_registry_candidate(ck_tile::GroupedGemmInstanceId instance_id,
     // one of them is a caller error and falls through to unsupported.
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn:
     case ck_tile::GroupedGemmInstanceId::v8_bf16_tn:
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_small_m:
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_prefill_wasp:
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_prefill_uniform256:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_small_m: break;

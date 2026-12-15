@@ -118,7 +118,7 @@
 // -----------------------------------------------------------------------------
 #pragma once
 
-#include "ck_tile/core.hpp"
+#include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_comp_v3.hpp"
 
 namespace ck_tile {
@@ -193,13 +193,6 @@ static_assert(sizeof(stage16_t) == 16, "16 B staging unit");
 CK_TILE_DEVICE void ds_write_b128(uint32_t byte_addr, const dword4_t& v)
 {
     asm volatile("ds_write_b128 %0, %1" ::"v"(byte_addr), "v"(v) : "memory");
-}
-
-CK_TILE_DEVICE frag_c_t mmac_bf16(const frag_a_t& a,
-                                                  const frag_a_t& b,
-                                                  const frag_c_t& c)
-{
-    return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
 }
 
 // Raw global 16 B read. STAGE 1 uses this instead of buffer_load ... lds; the
@@ -1006,7 +999,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
     {
         using namespace wasp_detail;
         constexpr index_t slot = M * AccTile::kNIters + N;
-        acc.v[slot] = mmac_bf16(a_regs[M].frag[KK], b_half[N].frag[KK], acc.v[slot]);
+        acc.v[slot] = gemm_mmac_16x16x16<ADataType>(a_regs[M].frag[KK], b_half[N].frag[KK], acc.v[slot]);
     }
 
     // ------------------------------------------------------------------

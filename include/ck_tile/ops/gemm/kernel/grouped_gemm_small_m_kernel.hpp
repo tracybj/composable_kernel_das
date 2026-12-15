@@ -28,7 +28,7 @@ struct GroupedGemmSmallMConfig
     SmallMStripePolicy stripe_policy = SmallMStripePolicy::Standard;
 };
 
-// Uniform BF16 NT groups, gfx936 only. Selection is deterministic and does not
+// Uniform FP16/BF16 NT groups, gfx936 only. Selection is deterministic and does not
 // benchmark or inspect device memory. M=64 has dedicated prefetch/tile rules;
 // M=128/256 use cooperative or stripe staging;
 // other M>32 cases retain 32-row tiles.
@@ -120,14 +120,14 @@ CK_TILE_HOST GroupedGemmSmallMConfig select_grouped_gemm_small_m_config(index_t 
     return {32, 32, 128, 4};
 }
 
-template <index_t M, index_t N, index_t K, index_t Waves, bool PrefetchAfterStore = false, bool DirectToLds = false>
+template <index_t M, index_t N, index_t K, index_t Waves, bool PrefetchAfterStore = false, bool DirectToLds = false, typename DataType = bf16_t>
 __global__ __launch_bounds__(Waves *
                              64) void grouped_gemm_small_m_kernel(const GemmTransKernelArg* args)
 {
 #if defined(__gfx936__)
     const auto& p  = args[blockIdx.y].group_karg;
-    using Pipeline = std::conditional_t<DirectToLds, GemmPipelineAgBgCrSmallMDma<M, N, K>,
-                                   GemmPipelineAgBgCrSmallM<M, N, K, PrefetchAfterStore>>;
+    using Pipeline = std::conditional_t<DirectToLds, GemmPipelineAgBgCrSmallMDma<M, N, K, DataType>,
+                                   GemmPipelineAgBgCrSmallM<M, N, K, PrefetchAfterStore, DataType>>;
     __shared__ __align__(16) char smem[Waves * Pipeline::SmemBytes];
     const index_t wave    = threadIdx.x / 64;
     const index_t m_tiles = (p.M + M - 1) / M;
@@ -136,9 +136,9 @@ __global__ __launch_bounds__(Waves *
     const index_t n_base  = ((blockIdx.x / m_tiles) * Waves + wave) * N;
     if(n_base >= p.N)
         return;
-    const auto* a   = static_cast<const bf16_t*>(p.as_ptr[0]) + size_t(m_base) * p.stride_As[0];
-    const auto* b   = static_cast<const bf16_t*>(p.bs_ptr[0]);
-    auto* c         = static_cast<bf16_t*>(p.e_ptr) + size_t(m_base) * p.stride_E;
+    const auto* a   = static_cast<const DataType*>(p.as_ptr[0]) + size_t(m_base) * p.stride_As[0];
+    const auto* b   = static_cast<const DataType*>(p.bs_ptr[0]);
+    auto* c         = static_cast<DataType*>(p.e_ptr) + size_t(m_base) * p.stride_E;
     char* wave_smem = smem + wave * Pipeline::SmemBytes;
     if(p.K % K == 0)
         Pipeline::template Run<true>(a,
@@ -169,23 +169,23 @@ __global__ __launch_bounds__(Waves *
 #endif
 }
 
-template <index_t M, index_t N, index_t K, index_t Waves, bool PrefetchAfterStore = false, bool DirectToLds = false>
+template <index_t M, index_t N, index_t K, index_t Waves, bool PrefetchAfterStore = false, bool DirectToLds = false, typename DataType = bf16_t>
 CK_TILE_HOST void launch_grouped_gemm_small_m_config(
     const GemmTransKernelArg* args, index_t groups, index_t m, index_t n, hipStream_t stream)
 {
     const index_t tiles = ((m + M - 1) / M) * ((n + Waves * N - 1) / (Waves * N));
-    grouped_gemm_small_m_kernel<M, N, K, Waves, PrefetchAfterStore, DirectToLds>
+    grouped_gemm_small_m_kernel<M, N, K, Waves, PrefetchAfterStore, DirectToLds, DataType>
         <<<dim3(tiles, groups), dim3(Waves * 64), 0, stream>>>(args);
 }
 
 template <int M, int N, int K, int WM, int WN, int Slots, bool Cache = true,
-          bool SingleBarrier = false, unsigned VirtualCacheMask = 0, bool BufferOutput = false>
+          bool SingleBarrier = false, unsigned VirtualCacheMask = 0, bool BufferOutput = false, typename DataType = bf16_t>
 __global__
 __launch_bounds__(WM* WN *
                   64) void grouped_gemm_small_m_cooperative_kernel(const GemmTransKernelArg* args)
 {
 #if defined(__gfx936__)
-    using P            = GemmPipelineAgBgCrSmallM<M, N, K>;
+    using P            = GemmPipelineAgBgCrSmallM<M, N, K, false, DataType>;
     constexpr int Smem = (WM * M + WN * N) * K * 2 * Slots;
     static_assert(Smem <= 65536);
     static_assert(WM * WN * 64 <= 1024);
@@ -196,9 +196,9 @@ __launch_bounds__(WM* WN *
     const int mb  = (blockIdx.x % mt) * M * WM;
     const int nb  = (blockIdx.x / mt) * N * WN;
     const int mv  = min(p.M - mb, M * WM);
-    const auto* a = static_cast<const bf16_t*>(p.as_ptr[0]) + size_t(mb) * p.stride_As[0];
-    const auto* b = static_cast<const bf16_t*>(p.bs_ptr[0]);
-    auto* c       = static_cast<bf16_t*>(p.e_ptr) + size_t(mb) * p.stride_E;
+    const auto* a = static_cast<const DataType*>(p.as_ptr[0]) + size_t(mb) * p.stride_As[0];
+    const auto* b = static_cast<const DataType*>(p.bs_ptr[0]);
+    auto* c       = static_cast<DataType*>(p.e_ptr) + size_t(mb) * p.stride_E;
     if(p.K % K == 0)
         P::template RunCooperative<WM, WN, Slots, Cache, true, SingleBarrier, VirtualCacheMask, BufferOutput>(
             a, b, c, mv, p.N, p.K, p.stride_As[0], p.stride_Bs[0], p.stride_E, nb, smem);
@@ -210,33 +210,30 @@ __launch_bounds__(WM* WN *
 #endif
 }
 template <int M, int N, int K, int WM, int WN, int Slots, bool Cache = true,
-          bool SingleBarrier = false, unsigned VirtualCacheMask = 0, bool BufferOutput = false>
+          bool SingleBarrier = false, unsigned VirtualCacheMask = 0, bool BufferOutput = false, typename DataType = bf16_t>
 CK_TILE_HOST void launch_grouped_gemm_small_m_cooperative(
     const GemmTransKernelArg* args, int groups, int m, int n, hipStream_t stream)
 {
     const int tiles = ((m + M * WM - 1) / (M * WM)) * ((n + N * WN - 1) / (N * WN));
     grouped_gemm_small_m_cooperative_kernel<M, N, K, WM, WN, Slots, Cache,
-                                              SingleBarrier, VirtualCacheMask, BufferOutput>
+                                              SingleBarrier, VirtualCacheMask, BufferOutput, DataType>
         <<<dim3(tiles, groups), dim3(WM * WN * 64), 0, stream>>>(args);
 }
 
-template <bool SingleBarrier, unsigned VirtualCacheMask, bool BufferOutput>
+template <bool SingleBarrier, unsigned VirtualCacheMask, bool BufferOutput, typename DataType = bf16_t>
 CK_TILE_HOST void launch_grouped_gemm_small_m_cooperative_selected(
     const GemmTransKernelArg* args, int groups, int m, int n,
     const GroupedGemmSmallMConfig& cfg, hipStream_t stream)
 {
     if(cfg.waves == 4)
-        launch_grouped_gemm_small_m_cooperative<64,64,64,2,2,2,true,
-            SingleBarrier,VirtualCacheMask,BufferOutput>(args,groups,m,n,stream);
+        launch_grouped_gemm_small_m_cooperative<64, 64, 64, 2, 2, 2, true, SingleBarrier, VirtualCacheMask, BufferOutput, DataType>(args,groups,m,n,stream);
     else if(cfg.waves == 8)
-        launch_grouped_gemm_small_m_cooperative<64,64,32,2,4,2,true,
-            SingleBarrier,VirtualCacheMask,BufferOutput>(args,groups,m,n,stream);
+        launch_grouped_gemm_small_m_cooperative<64, 64, 32, 2, 4, 2, true, SingleBarrier, VirtualCacheMask, BufferOutput, DataType>(args,groups,m,n,stream);
     else
-        launch_grouped_gemm_small_m_cooperative<64,64,32,4,4,2,true,
-            SingleBarrier,VirtualCacheMask,BufferOutput>(args,groups,m,n,stream);
+        launch_grouped_gemm_small_m_cooperative<64, 64, 32, 4, 4, 2, true, SingleBarrier, VirtualCacheMask, BufferOutput, DataType>(args,groups,m,n,stream);
 }
 
-template <bool BufferOutput>
+template <bool BufferOutput, typename DataType = bf16_t>
 CK_TILE_HOST void launch_grouped_gemm_small_m_cooperative_policy(
     const GemmTransKernelArg* args, int groups, int m, int n, int k,
     const GroupedGemmSmallMConfig& cfg, hipStream_t stream)
@@ -250,30 +247,30 @@ CK_TILE_HOST void launch_grouped_gemm_small_m_cooperative_policy(
     const auto policy = select_grouped_gemm_small_m_cooperative_policy(
         m,k,cfg.waves,k,k,ctas,80);
     if(policy.use_original)
-        launch_grouped_gemm_small_m_cooperative_selected<false,0,BufferOutput>(
+        launch_grouped_gemm_small_m_cooperative_selected<false, 0, BufferOutput, DataType>(
             args,groups,m,n,cfg,stream);
     else if(policy.single_barrier)
-        launch_grouped_gemm_small_m_cooperative_selected<true,3,BufferOutput>(
+        launch_grouped_gemm_small_m_cooperative_selected<true, 3, BufferOutput, DataType>(
             args,groups,m,n,cfg,stream);
     else if(policy.virtual_cache_mask == 1)
-        launch_grouped_gemm_small_m_cooperative_selected<false,1,BufferOutput>(
+        launch_grouped_gemm_small_m_cooperative_selected<false, 1, BufferOutput, DataType>(
             args,groups,m,n,cfg,stream);
     else if(policy.virtual_cache_mask == 2)
-        launch_grouped_gemm_small_m_cooperative_selected<false,2,BufferOutput>(
+        launch_grouped_gemm_small_m_cooperative_selected<false, 2, BufferOutput, DataType>(
             args,groups,m,n,cfg,stream);
     else
-        launch_grouped_gemm_small_m_cooperative_selected<false,3,BufferOutput>(
+        launch_grouped_gemm_small_m_cooperative_selected<false, 3, BufferOutput, DataType>(
             args,groups,m,n,cfg,stream);
 }
 
-// The caller establishes gfx936/BF16/NT and common M/N/K for all descriptors.
+// The caller establishes gfx936, FP16/BF16 NT and common M/N/K for all descriptors.
 template <int Waves, bool FactorPitch, int StageK = 64,
-          SmallMStripePolicy Policy = SmallMStripePolicy::Standard>
+          SmallMStripePolicy Policy = SmallMStripePolicy::Standard, typename DataType = bf16_t>
 __global__ __launch_bounds__(Waves * 64)
 void grouped_gemm_small_m_stripe_kernel(const ck_tile::GemmTransKernelArg* args)
 {
 #if defined(__gfx936__)
-    using P = GemmPipelineAgBgCrSmallMStripe<Waves, true, true, StageK, Policy>;
+    using P = GemmPipelineAgBgCrSmallMStripe<Waves, true, true, StageK, Policy, DataType>;
     __shared__ __align__(16) char smem[P::SmemBytes];
     const auto& p = args[blockIdx.y].group_karg;
     constexpr int BlockM = 32 * Waves;
@@ -281,9 +278,9 @@ void grouped_gemm_small_m_stripe_kernel(const ck_tile::GemmTransKernelArg* args)
     const int mb = (blockIdx.x % mt) * BlockM;
     const int nb = (blockIdx.x / mt) * P::BlockN;
     const int mv = ck_tile::min(p.M - mb, BlockM);
-    const auto* a = static_cast<const ck_tile::bf16_t*>(p.as_ptr[0]) + size_t(mb) * p.stride_As[0];
-    const auto* b = static_cast<const ck_tile::bf16_t*>(p.bs_ptr[0]);
-    auto* c = static_cast<ck_tile::bf16_t*>(p.e_ptr) + size_t(mb) * p.stride_E;
+    const auto* a = static_cast<const DataType*>(p.as_ptr[0]) + size_t(mb) * p.stride_As[0];
+    const auto* b = static_cast<const DataType*>(p.bs_ptr[0]);
+    auto* c = static_cast<DataType*>(p.e_ptr) + size_t(mb) * p.stride_E;
     if(p.K % StageK == 0)
         P::template Run<true>(a, b, c, mv, p.N, p.K, p.stride_As[0], p.stride_Bs[0], p.stride_E, nb, smem);
     else
@@ -293,12 +290,12 @@ void grouped_gemm_small_m_stripe_kernel(const ck_tile::GemmTransKernelArg* args)
 #endif
 }
 template <int Waves, bool FactorPitch, int StageK = 64,
-          SmallMStripePolicy Policy = SmallMStripePolicy::Standard>
+          SmallMStripePolicy Policy = SmallMStripePolicy::Standard, typename DataType = bf16_t>
 CK_TILE_HOST void launch_grouped_gemm_small_m_stripe(const ck_tile::GemmTransKernelArg* args, int g, int m, int n, hipStream_t stream)
 {
-    using P = GemmPipelineAgBgCrSmallMStripe<Waves, true, true, StageK, Policy>;
+    using P = GemmPipelineAgBgCrSmallMStripe<Waves, true, true, StageK, Policy, DataType>;
     const int tiles = ((m + 32 * Waves - 1) / (32 * Waves)) * ((n + P::BlockN - 1) / P::BlockN);
-    grouped_gemm_small_m_stripe_kernel<Waves, FactorPitch, StageK, Policy><<<dim3(tiles, g), dim3(Waves * 64), 0, stream>>>(args);
+    grouped_gemm_small_m_stripe_kernel<Waves, FactorPitch, StageK, Policy, DataType><<<dim3(tiles, g), dim3(Waves * 64), 0, stream>>>(args);
 }
 
 // Descriptors use existing GemmTransKernelArg storage; block_start/end are
@@ -307,6 +304,7 @@ CK_TILE_HOST void launch_grouped_gemm_small_m_stripe(const ck_tile::GemmTransKer
 // A/B descriptor spans M*lda*2 and N*ldb*2 below 2 GiB, including final-row
 // padding. No split-K or workspace.
 // Host parameters are validated here; device descriptors are caller-owned.
+template <typename DataType = bf16_t>
 CK_TILE_HOST hipError_t launch_grouped_gemm_small_m(const GemmTransKernelArg* args,
                                                     index_t groups,
                                                     index_t m,
@@ -321,60 +319,60 @@ CK_TILE_HOST hipError_t launch_grouped_gemm_small_m(const GemmTransKernelArg* ar
     if(cfg.striped)
     {
         if(cfg.waves == 4)
-            launch_grouped_gemm_small_m_stripe<4, true, 128>(args, groups, m, n, stream);
+            launch_grouped_gemm_small_m_stripe<4, true, 128, SmallMStripePolicy::Standard, DataType>(args, groups, m, n, stream);
         else if(cfg.k == 128)
-            launch_grouped_gemm_small_m_stripe<8, true, 128>(args, groups, m, n, stream);
+            launch_grouped_gemm_small_m_stripe<8, true, 128, SmallMStripePolicy::Standard, DataType>(args, groups, m, n, stream);
         else if(cfg.stripe_policy == SmallMStripePolicy::DeferA)
-            launch_grouped_gemm_small_m_stripe<8, true, 64, SmallMStripePolicy::DeferA>(
+            launch_grouped_gemm_small_m_stripe<8, true, 64, SmallMStripePolicy::DeferA, DataType>(
                 args, groups, m, n, stream);
         else if(cfg.stripe_policy == SmallMStripePolicy::FactorBStride)
-            launch_grouped_gemm_small_m_stripe<8, true, 64, SmallMStripePolicy::FactorBStride>(
+            launch_grouped_gemm_small_m_stripe<8, true, 64, SmallMStripePolicy::FactorBStride, DataType>(
                 args, groups, m, n, stream);
         else
-            launch_grouped_gemm_small_m_stripe<8, true>(args, groups, m, n, stream);
+            launch_grouped_gemm_small_m_stripe<8, true, 64, SmallMStripePolicy::Standard, DataType>(args, groups, m, n, stream);
         return hipGetLastError();
     }
     if(cfg.m_waves != 0)
     {
-        launch_grouped_gemm_small_m_cooperative_policy<true>(
+        launch_grouped_gemm_small_m_cooperative_policy<true, DataType>(
             args, groups, m, n, k, cfg, stream);
         return hipGetLastError();
     }
     if(cfg.direct_to_lds)
     {
         if(cfg.waves == 4)
-            launch_grouped_gemm_small_m_config<32,32,128,4,false,true>(args,groups,m,n,stream);
+            launch_grouped_gemm_small_m_config<32, 32, 128, 4, false, true, DataType>(args,groups,m,n,stream);
         else if(cfg.waves == 2)
-            launch_grouped_gemm_small_m_config<32,16,128,2,false,true>(args,groups,m,n,stream);
+            launch_grouped_gemm_small_m_config<32, 16, 128, 2, false, true, DataType>(args,groups,m,n,stream);
         else
-            launch_grouped_gemm_small_m_config<32,16,128,1,false,true>(args,groups,m,n,stream);
+            launch_grouped_gemm_small_m_config<32, 16, 128, 1, false, true, DataType>(args,groups,m,n,stream);
         return hipGetLastError();
     }
     if(cfg.prefetch_after_store)
     {
         if(cfg.m == 64 && cfg.n == 64)
-            launch_grouped_gemm_small_m_config<64, 64, 64, 4, true>(args, groups, m, n, stream);
+            launch_grouped_gemm_small_m_config<64, 64, 64, 4, true, false, DataType>(args, groups, m, n, stream);
         else if(cfg.m == 64)
-            launch_grouped_gemm_small_m_config<64, 32, 64, 4, true>(args, groups, m, n, stream);
+            launch_grouped_gemm_small_m_config<64, 32, 64, 4, true, false, DataType>(args, groups, m, n, stream);
         else if(cfg.waves == 2)
-            launch_grouped_gemm_small_m_config<32, 32, 128, 2, true>(args, groups, m, n, stream);
+            launch_grouped_gemm_small_m_config<32, 32, 128, 2, true, false, DataType>(args, groups, m, n, stream);
         else
-            launch_grouped_gemm_small_m_config<32, 32, 128, 4, true>(args, groups, m, n, stream);
+            launch_grouped_gemm_small_m_config<32, 32, 128, 4, true, false, DataType>(args, groups, m, n, stream);
     }
     else if(cfg.m == 64)
-        launch_grouped_gemm_small_m_config<64, 64, 64, 2>(args, groups, m, n, stream);
+        launch_grouped_gemm_small_m_config<64, 64, 64, 2, false, false, DataType>(args, groups, m, n, stream);
     else if(cfg.m == 16 && cfg.k == 256)
-        launch_grouped_gemm_small_m_config<16, 16, 256, 1>(args, groups, m, n, stream);
+        launch_grouped_gemm_small_m_config<16, 16, 256, 1, false, false, DataType>(args, groups, m, n, stream);
     else if(cfg.m == 16)
-        launch_grouped_gemm_small_m_config<16, 32, 128, 1>(args, groups, m, n, stream);
+        launch_grouped_gemm_small_m_config<16, 32, 128, 1, false, false, DataType>(args, groups, m, n, stream);
     else if(cfg.k == 64)
-        launch_grouped_gemm_small_m_config<32, 64, 64, 1>(args, groups, m, n, stream);
+        launch_grouped_gemm_small_m_config<32, 64, 64, 1, false, false, DataType>(args, groups, m, n, stream);
     else if(cfg.n == 32)
-        launch_grouped_gemm_small_m_config<32, 32, 128, 4>(args, groups, m, n, stream);
+        launch_grouped_gemm_small_m_config<32, 32, 128, 4, false, false, DataType>(args, groups, m, n, stream);
     else if(cfg.waves == 2)
-        launch_grouped_gemm_small_m_config<32, 16, 128, 2>(args, groups, m, n, stream);
+        launch_grouped_gemm_small_m_config<32, 16, 128, 2, false, false, DataType>(args, groups, m, n, stream);
     else
-        launch_grouped_gemm_small_m_config<32, 16, 128, 1>(args, groups, m, n, stream);
+        launch_grouped_gemm_small_m_config<32, 16, 128, 1, false, false, DataType>(args, groups, m, n, stream);
     return hipGetLastError();
 }
 

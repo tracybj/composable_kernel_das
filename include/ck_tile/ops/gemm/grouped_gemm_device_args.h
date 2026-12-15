@@ -69,8 +69,11 @@ typedef enum ck_tile_hcu_grouped_gemm_instance_id_v1
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_V1 = 5000,
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1 = 5001,
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1 = 6000,
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_SMALL_M_V1 = 6001,
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_WASP_V1 = 7000,
-    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_UNIFORM256_V1 = 7001
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_PREFILL_WASP_V1 = 7010,
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_UNIFORM256_V1 = 7001,
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_PREFILL_UNIFORM256_V1 = 7011
 } ck_tile_hcu_grouped_gemm_instance_id_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_candidate_family_v1
@@ -152,15 +155,15 @@ typedef enum ck_tile_hcu_grouped_gemm_problem_flags_v1
     // positive lda/ldb >= K divisible by eight elements, positive ldc >= N,
     // and descriptor byte spans M*lda*2 and N*ldb*2 strictly below 2 GiB,
     // including the last row's padding. These spans bound the buffer resources.
-    // The operation is C=AB (alpha=1, beta=0), with BF16 row-major A[M,K],
+    // The operation is C=AB (alpha=1, beta=0), with BF16/FP16 row-major A[M,K],
     // B[N,K], C[M,N]. Normal allocation and non-overlap obligations apply.
     // SmallM ignores descriptor block_start/end and computes its own grid.
-    // Selection additionally checks gfx936, BF16 NT, common dimensions,
+    // Selection additionally checks gfx936, BF16/FP16 NT, common dimensions,
     // 1<=G<=65535, 1<=M<=256, N>0, K>0, K%8==0, no ragged/empty groups,
     // and packed A/B spans <2 GiB. Sizes/strides use signed 32-bit descriptors.
     // Without this promise the previous selector routes remain in effect.
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1 = 1u << 2,
-    // Each descriptor matches the common M/N/K, with packed BF16 NT A[M,K],
+    // Each descriptor matches the common M/N/K, with packed BF16/FP16 NT A[M,K],
     // B[N,K], C[M,N], 16-byte aligned pointers, k_batch=1 and C=AB.
     // The prefill WASP and uniform kernels both accept this packed-input contract.
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1 = 1u << 3
@@ -177,8 +180,11 @@ typedef enum ck_tile_hcu_grouped_gemm_selection_reason_v1
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_N_ALIGNED_V1     = 6,
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_FALLBACK_V1      = 7,
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_SMALL_M_V1 = 6000,
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_FP16_NT_SMALL_M_V1 = 6001,
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_PREFILL_WASP_V1 = 7000,
-    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_PREFILL_UNIFORM256_V1 = 7001
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_FP16_NT_PREFILL_WASP_V1 = 7010,
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_PREFILL_UNIFORM256_V1 = 7001,
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_FP16_NT_PREFILL_UNIFORM256_V1 = 7011
 } ck_tile_hcu_grouped_gemm_selection_reason_v1;
 
 // These opt-outs expose CK's rollback policy without letting a consumer name

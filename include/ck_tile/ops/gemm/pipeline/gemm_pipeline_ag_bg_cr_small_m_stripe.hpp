@@ -11,10 +11,10 @@ enum class SmallMStripePolicy { Standard, DeferA, FactorBStride };
 // A is loaded directly into MMAC registers once; B is cooperatively DMA-loaded
 // into two 32 KiB LDS slots. Each compute chunk reads eight B vectors per lane.
 template <int Waves, bool VirtualA, bool Transpose, int StageK = 64,
-          SmallMStripePolicy Policy = SmallMStripePolicy::Standard>
+          SmallMStripePolicy Policy = SmallMStripePolicy::Standard, typename DataType = bf16_t>
 struct GemmPipelineAgBgCrSmallMStripe
 {
-    using Helper = GemmPipelineAgBgCrSmallM<32, 64, StageK>;
+    using Helper = GemmPipelineAgBgCrSmallM<32, 64, StageK, false, DataType>;
     using Dword4 = typename Helper::Dword4;
     using Payload = typename Helper::Payload;
     using Acc = typename Helper::Acc;
@@ -142,10 +142,10 @@ struct GemmPipelineAgBgCrSmallMStripe
                 static_for<0, MR, 1>{}([&](auto m) {
                     static_for<0, ChunkNR, 1>{}([&](auto n) {
                         if constexpr(Transpose)
-                            c[m][Chunk * ChunkNR + n] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                            c[m][Chunk * ChunkNR + n] = gemm_mmac_16x16x16<DataType>(
                                 b.b[n][q].half[h], a.a[m][q].half[h], c[m][Chunk * ChunkNR + n]);
                         else
-                            c[m][Chunk * ChunkNR + n] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                            c[m][Chunk * ChunkNR + n] = gemm_mmac_16x16x16<DataType>(
                                 a.a[m][q].half[h], b.b[n][q].half[h], c[m][Chunk * ChunkNR + n]);
                     });
                 });
@@ -176,7 +176,7 @@ struct GemmPipelineAgBgCrSmallMStripe
         Compute<3>(a, b[1], c);
     }
     template <bool Aligned>
-    CK_TILE_DEVICE static void Run(const bf16_t* a, const bf16_t* b, bf16_t* out,
+    CK_TILE_DEVICE static void Run(const DataType* a, const DataType* b, DataType* out,
                                      int M, int N, int K, int lda, int ldb, int ldc,
                                      int nbase, char* smem)
     {
@@ -254,13 +254,7 @@ struct GemmPipelineAgBgCrSmallMStripe
                     static_for<0, 4, 1>{}([&](auto j) {
                         const int row = Transpose ? (lane >> 4) + j * 4 : lane & 15;
                         const int col = n * 16 + (Transpose ? lane & 15 : (lane >> 4) + j * 4);
-                        uint16_t value;
-                        if constexpr(CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT ==
-                                     CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
-                            value = Helper::FastBf16(c[m][chunk * OutputNR + n][j.value]);
-                        else
-                            value = bit_cast<uint16_t>(type_convert<bf16_t>(
-                                c[m][chunk * OutputNR + n][j.value]));
+                        const auto value = Helper::ConvertOutput(c[m][chunk * OutputNR + n][j.value]);
                         *reinterpret_cast<uint16_t*>(epi + Helper::OutputOffset(row, col)) = value;
                     });
                 });

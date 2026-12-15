@@ -50,7 +50,7 @@ namespace ck_tile {
 // TileSize=128 is an experimental occupancy control. Eight waves use 32x64
 // wave tiles; four waves use 64x64 wave tiles. Both retain the K32 ring and
 // use 32 KiB LDS. The default remains the measured 256x256 / eight-wave path.
-template <bool VectorEpilogue = false, int TileSize = 256, int NumWaves = 8>
+template <bool VectorEpilogue = false, int TileSize = 256, int NumWaves = 8, typename DataType = bf16_t>
 struct GemmPipelineAgBgCrPrefill
 {
     static_assert((TileSize == 256 && NumWaves == 8) ||
@@ -76,7 +76,7 @@ struct GemmPipelineAgBgCrPrefill
     using Operand  = uint16_t __attribute__((ext_vector_type(4)));
     using Fragment = uint16_t __attribute__((ext_vector_type(8)));
     using Acc      = float __attribute__((ext_vector_type(4)));
-    using Helpers  = GemmPipelineAgBgCrSmallM<64, 64, 32>;
+    using Helpers  = GemmPipelineAgBgCrSmallM<64, 64, 32, false, DataType>;
 
     struct Operands
     {
@@ -183,7 +183,7 @@ struct GemmPipelineAgBgCrPrefill
                     const auto initial = First && half.value == 0 ? zero : accumulators.c[m][n];
                     const Operand av = HalfOperand<half.value>(operands.a[Bank][m]);
                     const Operand bv = HalfOperand<half.value>(operands.b[Bank][n]);
-                    accumulators.c[m][n] = __builtin_hcu_mmac_f32_16x16x16_bf16(bv, av, initial);
+                    accumulators.c[m][n] = gemm_mmac_16x16x16<DataType>(bv, av, initial);
                 });
             });
         });
@@ -242,10 +242,7 @@ struct GemmPipelineAgBgCrPrefill
 
     CK_TILE_DEVICE static uint16_t Convert(float value)
     {
-        if constexpr(CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
-            return Helpers::FastBf16NanClass(value);
-        else
-            return bit_cast<uint16_t>(type_convert<bf16_t>(value));
+        return Helpers::template ConvertOutput<true>(value);
     }
     CK_TILE_DEVICE static int OutputOffset(int row, int col)
     {
@@ -260,7 +257,7 @@ struct GemmPipelineAgBgCrPrefill
                "n"(Offset) : "memory");
     }
     CK_TILE_DEVICE static void Store(const Accumulators& accumulators,
-                                     bf16_t* out,
+                                     DataType* out,
                                      int M,
                                      int N,
                                      int ldc,
@@ -364,9 +361,9 @@ struct GemmPipelineAgBgCrPrefill
         }
     }
 
-    CK_TILE_DEVICE static void Run(const bf16_t* a,
-                                   const bf16_t* b,
-                                   bf16_t* out,
+    CK_TILE_DEVICE static void Run(const DataType* a,
+                                   const DataType* b,
+                                   DataType* out,
                                    index_t M,
                                    index_t N,
                                    index_t K,

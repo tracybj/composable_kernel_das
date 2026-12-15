@@ -18,8 +18,7 @@
 #include <string>
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
-int launch_grouped_gemm_prefill_wasp(void*, int groups, int m, int n, int k, hipStream_t);
-int launch_grouped_gemm_prefill_uniform256(void*, int groups, int m, int n, int k, hipStream_t);
+#include "instances/grouped_gemm_prefill_device_args.hpp"
 #endif
 extern "C" int ck_tile_hcu_grouped_gemm_bw_family_fp16_device_args(
     void*, int, std::uint32_t, hipStream_t);
@@ -44,8 +43,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_device_args(
     std::uint32_t, std::uint32_t, void*, int, std::uint32_t, hipStream_t);
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
-extern "C" int ck_tile_hcu_grouped_gemm_small_m_bf16_nt_device_args(
-    void*, int, std::int64_t, std::int64_t, std::int64_t, hipStream_t);
+int launch_grouped_gemm_small_m_device_args(
+    const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
 #endif
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_GFX936_PROMOTED)
@@ -424,7 +423,10 @@ bool requires_default_num_cu(InstanceId id)
 {
     return id == InstanceId::gfx936_bf16_nt_small_m ||
            id == InstanceId::gfx936_bf16_nt_prefill_wasp ||
-           id == InstanceId::gfx936_bf16_nt_prefill_uniform256;
+           id == InstanceId::gfx936_bf16_nt_prefill_uniform256 ||
+           id == InstanceId::gfx936_fp16_nt_small_m ||
+           id == InstanceId::gfx936_fp16_nt_prefill_wasp ||
+           id == InstanceId::gfx936_fp16_nt_prefill_uniform256;
 }
 
 int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
@@ -439,29 +441,40 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
 
     switch(instance_id)
     {
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_prefill_uniform256:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
-        return launch_grouped_gemm_prefill_uniform256(
+    {
+        const auto launch_kernel = dtype == ck_tile::GroupedGemmDataType::fp16
+            ? launch_grouped_gemm_prefill_uniform256<ck_tile::half_t>
+            : launch_grouped_gemm_prefill_uniform256<ck_tile::bf16_t>;
+        return launch_kernel(
             device_args, groups, problem.m.extent, problem.n.extent, problem.k.extent, stream);
+    }
 #else
         break;
 #endif
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_prefill_wasp:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
-        return launch_grouped_gemm_prefill_wasp(
+    {
+        const auto launch_kernel = dtype == ck_tile::GroupedGemmDataType::fp16
+            ? launch_grouped_gemm_prefill_wasp<ck_tile::half_t>
+            : launch_grouped_gemm_prefill_wasp<ck_tile::bf16_t>;
+        return launch_kernel(
             device_args, groups, problem.m.extent, problem.n.extent, problem.k.extent, stream);
+    }
 #else
         break;
 #endif
     case ck_tile::GroupedGemmInstanceId::none: break;
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_small_m:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_small_m:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
-        if(ck_tile::is_grouped_gemm_small_m_compatible(problem))
-            return ck_tile_hcu_grouped_gemm_small_m_bf16_nt_device_args(
-                device_args, groups, problem.m.extent, problem.n.extent, problem.k.extent,
-                stream);
-#endif
+        return launch_grouped_gemm_small_m_device_args(problem, device_args, stream);
+#else
         break;
+#endif
     case ck_tile::GroupedGemmInstanceId::bw_family_selected:
         if(dtype == ck_tile::GroupedGemmDataType::fp16)
         {
@@ -584,17 +597,21 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
     contract_flags     = 0;
     switch(id)
     {
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_prefill_uniform256:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256:
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_prefill_wasp:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp:
         architecture_mask = ArchGfx936;
-        data_type_mask = DTypeBf16;
+        data_type_mask = (id == InstanceId::gfx936_fp16_nt_prefill_wasp ||
+                          id == InstanceId::gfx936_fp16_nt_prefill_uniform256) ? DTypeFp16 : DTypeBf16;
         layout_mask = LayoutNt;
         contract_flags = CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1;
         break;
     case ck_tile::GroupedGemmInstanceId::none: break;
+    case ck_tile::GroupedGemmInstanceId::gfx936_fp16_nt_small_m:
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_small_m:
         architecture_mask = ArchGfx936;
-        data_type_mask     = DTypeBf16;
+        data_type_mask     = id == InstanceId::gfx936_fp16_nt_small_m ? DTypeFp16 : DTypeBf16;
         layout_mask        = LayoutNt;
         contract_flags = CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1;
         break;

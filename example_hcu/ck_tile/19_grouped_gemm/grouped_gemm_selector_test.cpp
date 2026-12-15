@@ -481,11 +481,11 @@ int run_table_tests()
                       GroupedGemmLayout::nt, 1, 512, 512, 513),
          defaults,
          GroupedGemmInstanceId::v4_128_full_padding},
-        {"FP16 N aligned fallback",
+        {"FP16 N aligned K tail fallback",
          make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nt, 1, 511, 512, 511),
          defaults,
-         GroupedGemmInstanceId::v4_64_nonpadding},
+         GroupedGemmInstanceId::v4_64_full_padding},
         {"full fallback",
          make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nt, 1, 511, 513, 511),
@@ -546,11 +546,11 @@ int run_table_tests()
                       GroupedGemmLayout::nn, 1, 255, 3072, 1232),
          defaults,
          GroupedGemmInstanceId::v4_64_nonpadding},
-        {"Family-B NT near miss",
+        {"gfx936 FP16 NT K tail without SmallM contract",
          make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nt, 1, 255, 3072, 1232),
          defaults,
-         GroupedGemmInstanceId::v4_64_nonpadding},
+         GroupedGemmInstanceId::v4_64_full_padding},
         {"Family-B N near miss",
          make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nn, 1, 255, 2944, 1232),
@@ -639,6 +639,14 @@ int run_wasp_selection_tests()
            selected.reason != GroupedGemmSelectionReason::gfx936_bf16_nt_prefill_uniform256)
             return 1;
     }
+    auto fp16 = narrow;
+    fp16.data_type = GroupedGemmDataType::fp16;
+    if(select_grouped_gemm_candidate(fp16).instance_id !=
+       GroupedGemmInstanceId::gfx936_fp16_nt_prefill_uniform256)
+        return 1;
+    fp16.n = GroupedGemmDimensionSummary::Common(4096);
+    if(select_grouped_gemm_candidate(fp16).instance_id != GroupedGemmInstanceId::gfx936_fp16_nt_prefill_wasp)
+        return 1;
     narrow.m = GroupedGemmDimensionSummary::Common(2049);
     if(select_grouped_gemm_candidate(narrow).instance_id != wasp)
         return 1;
@@ -701,7 +709,10 @@ int run_small_m_tests()
         }
     };
     reject("missing descriptor promise", [](auto& p) { p.small_m_inputs_are_compatible = false; });
-    reject("fp16", [](auto& p) { p.data_type = GroupedGemmDataType::fp16; });
+    auto fp16 = baseline;
+    fp16.data_type = GroupedGemmDataType::fp16;
+    if(select_grouped_gemm_candidate(fp16).instance_id != GroupedGemmInstanceId::gfx936_fp16_nt_small_m)
+        ++failures;
     reject("NN", [](auto& p) { p.layout = GroupedGemmLayout::nn; });
     reject("TN", [](auto& p) { p.layout = GroupedGemmLayout::tn; });
     reject("gfx938", [](auto& p) { p.arch = GroupedGemmArch::gfx938; });
