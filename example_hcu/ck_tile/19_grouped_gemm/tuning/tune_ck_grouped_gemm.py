@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
 """Offline two-stage autotuner for CK grouped_gemm across all integrated families."""
 
 from __future__ import annotations
@@ -628,11 +631,13 @@ def main() -> int:
     parser.add_argument("--detach", action="store_true", help="Run detached in background writing runner.log")
     parser.add_argument("--screen-warmup", type=int, default=3)
     parser.add_argument("--screen-repeat", type=int, default=5)
-    parser.add_argument("--screen-validate", type=int, default=1)
+    parser.add_argument("--screen-validate", type=int, choices=(0, 1, 2), default=1,
+                        help="Validation mode: 0=none, 1=GPU ref (default), 2=CPU ref")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeat", type=int, default=20)
-    parser.add_argument("--validate", type=int, default=1)
+    parser.add_argument("-v", "--validate", type=int, choices=(0, 1, 2), default=1,
+                        help="Validation mode: 0=none, 1=GPU ref (default), 2=CPU ref")
     parser.add_argument("--validation-elements", type=int, default=4096)
     parser.add_argument("--output-redzone", type=int, default=1)
     parser.add_argument("--timeout-sec", type=int, default=120)
