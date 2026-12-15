@@ -1288,6 +1288,18 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                     return launch_w4a8_wasp<C, W4WaspBatchedA<64, 4, 2, 2>, true>(
                         args, scales, groups, m, n, k, stream);
             }
+            if(m == 128 && n >= 3072 && n % 512 == 0)
+            {
+                // Large grids keep the wider batched LDS tile busy.
+                if(k == 7168 && columns >= 140 * 1024)
+                    return launch_w4a8_wasp<C, W4WaspBatchedA<128, 8, 1, 8>, true>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 4096 && columns >= 49152) ||
+                   (k == 6144 && columns >= 65536) ||
+                   (k == 7168 && columns >= 98304))
+                    return launch_w4a8_wasp<C, W4WaspBatchedA<128, 4, 1, 2>, true>(
+                        args, scales, groups, m, n, k, stream);
+            }
             if(m == 128 && n >= 1024 &&
                ((k == 2048 && columns >= 131072) ||
                 (k == 3072 && columns >= 65536 && columns < 131072)))
