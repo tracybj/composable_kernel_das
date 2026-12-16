@@ -43,20 +43,23 @@ inline Int8NNInstanceId select_int8_nn_instance(int g, int m, int n, int k)
             return (k == 4096 && m <= 4) ? Id::decode32_bk64_no_priority : Id::decode_bk64;
         if(g >= 32 && n == 4096 && k >= 1536)
             return Id::decode64_bk64_two_slots_no_priority;
-        if(k <= 2048)
+        if(k <= 1536 || (n == 4096 && k == 2048) || (k == 2048 && n <= 1536 && g <= 16))
             return Id::wave16_n128_three_slots_slc_b;
         return Id::decode32_bk64_no_priority;
     }
     if(m <= 16)
     {
         if(k == 2048 && n <= 1536)
-            return Id::wave32_n64_slc_b;
+            return g <= 8 ? Id::wave32_n64_slc_b
+                          : (g >= 32 ? Id::decode32_bk64_no_priority : Id::wave16_n128_aligned_slc_b);
         return k >= 1024 ? Id::decode32_bk64_no_priority : Id::wave16_n128_aligned_slc_b;
     }
     if(m == 32)
     {
-        if(k == 512 && n <= 2048)
+        if(n <= 2048 && (k == 512 || (k <= 768 && g >= 8)))
             return Id::wave32_n128_vector_a_first;
+        if(k == 2048 && n <= 1536 && g <= 8)
+            return Id::wave32_pair_scale_reverse_n;
         if(k <= 768 || (k == 2048 && n <= 1536) || (n >= 3072 && k >= 1024))
             return Id::decode32_bk64_no_priority;
         return Id::decode_bk64;

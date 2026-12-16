@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -42,6 +43,81 @@ void api_check(int status)
 {
     if(status != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1)
         throw std::runtime_error("CK public ABI status=" + std::to_string(status));
+}
+
+enum class InitMethod
+{
+    Rand,
+    Fast,
+    Zero,
+};
+
+inline InitMethod parse_init_method(const std::string& s)
+{
+    if(s == "rand")
+        return InitMethod::Rand;
+    if(s == "fast")
+        return InitMethod::Fast;
+    if(s == "zero")
+        return InitMethod::Zero;
+    throw std::runtime_error("unknown --init=" + s + " (expected rand, fast, or zero)");
+}
+
+template <typename T>
+void fill_random_fp(std::vector<T>& dst, std::mt19937& rng, float lo = -0.75f, float hi = 0.75f)
+{
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for(auto& v : dst)
+        v = ck_tile::type_convert<T>(dist(rng));
+}
+
+inline void fill_random_i8(std::vector<signed char>& dst, std::mt19937& rng)
+{
+    std::uniform_int_distribution<int> dist(-3, 3);
+    for(auto& v : dst)
+        v = static_cast<signed char>(dist(rng));
+}
+
+inline void fill_random_scale(std::vector<float>& dst, std::mt19937& rng)
+{
+    std::uniform_real_distribution<float> dist(0.5f, 1.25f);
+    for(auto& v : dst)
+        v = dist(rng);
+}
+
+template <typename T>
+__global__ void gpu_fill_fp_fast_kernel(T* dst, size_t n)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        dst[i] = ck_tile::type_convert<T>((i & 1u) ? -0.25f : 0.25f);
+}
+
+__global__ void gpu_fill_i8_fast_kernel(signed char* dst, size_t n)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        dst[i] = (i & 1u) ? static_cast<signed char>(-1) : static_cast<signed char>(1);
+}
+
+__global__ void gpu_fill_scale_one_kernel(float* dst, size_t n)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        dst[i] = 1.0f;
+}
+
+__global__ void gpu_fill_sentinel_kernel(uint16_t* dst, size_t n, uint16_t sentinel)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        dst[i] = sentinel;
+}
+
+inline unsigned gpu_init_grid(size_t n)
+{
+    const size_t blocks = (n + 255) / 256;
+    return static_cast<unsigned>(blocks < 4096 ? (blocks > 0 ? blocks : 1) : 4096);
 }
 
 struct Stream
@@ -129,6 +205,8 @@ struct BenchOptions
     std::string output_dtype   = "bf16";
     std::string backend        = "ck";
     std::string scale          = "rowcol";
+    std::string init           = "rand";
+    InitMethod init_method     = InitMethod::Rand;
     int groups                 = 4;
     int m                      = 32;
     int n                      = 1024;
@@ -171,6 +249,7 @@ BenchOptions parse_options(int argc, char* argv[])
                                                 "output-dtype",
                                                 "backend",
                                                 "scale",
+                                                "init",
                                                 "groups",
                                                 "m",
                                                 "n",
@@ -219,6 +298,8 @@ BenchOptions parse_options(int argc, char* argv[])
     opts.output_dtype        = text("output-dtype", opts.output_dtype);
     opts.backend             = text("backend", opts.backend);
     opts.scale               = text("scale", opts.scale);
+    opts.init                = to_lower_copy(text("init", opts.init));
+    opts.init_method         = parse_init_method(opts.init);
     opts.groups              = integer("groups", opts.groups);
     opts.m                   = integer("m", opts.m);
     opts.n                   = integer("n", opts.n);
@@ -255,7 +336,7 @@ BenchOptions parse_options(int argc, char* argv[])
     opts.json                = integer("json", opts.json);
 
     if(opts.validate < 0 || opts.validate > 2)
-        throw std::runtime_error("--validate must be 0 (off), 1 (CPU), or 2 (GPU)");
+        throw std::runtime_error("--validate must be 0 (off), 1 (GPU), or 2 (CPU)");
     if(opts.groups < 1 || opts.m < 1 || opts.n < 1 || opts.k < 1 || opts.warmup < 0 ||
        opts.repeat < 1 || opts.correctness_repeats < (opts.validate == 0 ? 0 : 1) ||
        opts.validation_elements < 0)
@@ -950,18 +1031,34 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? ck_tile::type_convert<T>(
-                                       0.25f * static_cast<float>(static_cast<int>((i + seed * 3) % 7) - 3))
-                                 : ck_tile::type_convert<T>(0.0f);
-        for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? ck_tile::type_convert<T>(
-                                       0.25f * static_cast<float>(static_cast<int>((i * 3 + seed) % 7) - 3))
-                                 : ck_tile::type_convert<T>(0.0f);
-        da.ToDevice(a.data());
-        db.ToDevice(b.data());
-        std::fill(c.begin(), c.end(), sentinel);
-        dc.ToDevice(c.data());
+        if(opts.init_method == InitMethod::Zero)
+        {
+            hip_check(hipMemsetAsync(da.GetDeviceBuffer(), 0, a.size() * sizeof(T), stream.value));
+            hip_check(hipMemsetAsync(db.GetDeviceBuffer(), 0, b.size() * sizeof(T), stream.value));
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else if(opts.init_method == InitMethod::Fast)
+        {
+            gpu_fill_fp_fast_kernel<T><<<gpu_init_grid(a.size()), 256, 0, stream.value>>>(
+                static_cast<T*>(da.GetDeviceBuffer()), a.size());
+            gpu_fill_fp_fast_kernel<T><<<gpu_init_grid(b.size()), 256, 0, stream.value>>>(
+                static_cast<T*>(db.GetDeviceBuffer()), b.size());
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else
+        {
+            std::mt19937 rng(0x5A170001u + static_cast<uint32_t>(seed));
+            fill_random_fp(a, rng);
+            fill_random_fp(b, rng);
+            da.ToDevice(a.data());
+            db.ToDevice(b.data());
+            std::fill(c.begin(), c.end(), sentinel);
+            dc.ToDevice(c.data());
+        }
     };
 
     fill(0);
@@ -984,6 +1081,11 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
+        if(opts.init_method != InitMethod::Rand)
+        {
+            da.FromDevice(a.data());
+            db.FromDevice(b.data());
+        }
         dc.FromDevice(c.data());
 
         size_t checked = 0, failed = 0;
@@ -1338,20 +1440,44 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? static_cast<signed char>((i + seed * 3) % 7 - 3) : 0;
-        for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? static_cast<signed char>((i * 3 + seed) % 7 - 3) : 0;
-        for(size_t i = 0; i < sa.size(); ++i)
-            sa[i] = 0.5f + 0.125f * ((i + seed) % 7);
-        for(size_t i = 0; i < sb.size(); ++i)
-            sb[i] = 0.75f + 0.125f * ((i + seed) % 5);
-        da.ToDevice(a.data());
-        db.ToDevice(b.data());
-        dsa.ToDevice(sa.data());
-        dsb.ToDevice(sb.data());
-        std::fill(c.begin(), c.end(), sentinel);
-        dc.ToDevice(c.data());
+        if(opts.init_method == InitMethod::Zero)
+        {
+            hip_check(hipMemsetAsync(da.GetDeviceBuffer(), 0, a.size(), stream.value));
+            hip_check(hipMemsetAsync(db.GetDeviceBuffer(), 0, b.size(), stream.value));
+            hip_check(hipMemsetAsync(dsa.GetDeviceBuffer(), 0, sa.size() * sizeof(float), stream.value));
+            hip_check(hipMemsetAsync(dsb.GetDeviceBuffer(), 0, sb.size() * sizeof(float), stream.value));
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else if(opts.init_method == InitMethod::Fast)
+        {
+            gpu_fill_i8_fast_kernel<<<gpu_init_grid(a.size()), 256, 0, stream.value>>>(
+                static_cast<signed char*>(da.GetDeviceBuffer()), a.size());
+            gpu_fill_i8_fast_kernel<<<gpu_init_grid(b.size()), 256, 0, stream.value>>>(
+                static_cast<signed char*>(db.GetDeviceBuffer()), b.size());
+            gpu_fill_scale_one_kernel<<<gpu_init_grid(sa.size()), 256, 0, stream.value>>>(
+                static_cast<float*>(dsa.GetDeviceBuffer()), sa.size());
+            gpu_fill_scale_one_kernel<<<gpu_init_grid(sb.size()), 256, 0, stream.value>>>(
+                static_cast<float*>(dsb.GetDeviceBuffer()), sb.size());
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else
+        {
+            std::mt19937 rng(0x5A170002u + static_cast<uint32_t>(seed));
+            fill_random_i8(a, rng);
+            fill_random_i8(b, rng);
+            fill_random_scale(sa, rng);
+            fill_random_scale(sb, rng);
+            da.ToDevice(a.data());
+            db.ToDevice(b.data());
+            dsa.ToDevice(sa.data());
+            dsb.ToDevice(sb.data());
+            std::fill(c.begin(), c.end(), sentinel);
+            dc.ToDevice(c.data());
+        }
     };
 
     fill(0);
@@ -1414,6 +1540,13 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
+        if(opts.init_method != InitMethod::Rand)
+        {
+            da.FromDevice(a.data());
+            db.FromDevice(b.data());
+            dsa.FromDevice(sa.data());
+            dsb.FromDevice(sb.data());
+        }
         dc.FromDevice(c.data());
 
         size_t checked = 0, failed = 0;
@@ -1807,20 +1940,44 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? static_cast<signed char>((i + seed * 3) % 7 - 3) : 0;
-        for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? static_cast<signed char>((i * 3 + seed) % 7 - 3) : 0;
-        for(size_t i = 0; i < sa.size(); ++i)
-            sa[i] = 0.5f + 0.125f * ((i + seed) % 7);
-        for(size_t i = 0; i < sb.size(); ++i)
-            sb[i] = 0.75f + 0.125f * ((i + seed) % 5);
-        da.ToDevice(a.data());
-        db.ToDevice(b.data());
-        dsa.ToDevice(sa.data());
-        dsb.ToDevice(sb.data());
-        std::fill(c.begin(), c.end(), sentinel);
-        dc.ToDevice(c.data());
+        if(opts.init_method == InitMethod::Zero)
+        {
+            hip_check(hipMemsetAsync(da.GetDeviceBuffer(), 0, a.size(), stream.value));
+            hip_check(hipMemsetAsync(db.GetDeviceBuffer(), 0, b.size(), stream.value));
+            hip_check(hipMemsetAsync(dsa.GetDeviceBuffer(), 0, sa.size() * sizeof(float), stream.value));
+            hip_check(hipMemsetAsync(dsb.GetDeviceBuffer(), 0, sb.size() * sizeof(float), stream.value));
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else if(opts.init_method == InitMethod::Fast)
+        {
+            gpu_fill_i8_fast_kernel<<<gpu_init_grid(a.size()), 256, 0, stream.value>>>(
+                static_cast<signed char*>(da.GetDeviceBuffer()), a.size());
+            gpu_fill_i8_fast_kernel<<<gpu_init_grid(b.size()), 256, 0, stream.value>>>(
+                static_cast<signed char*>(db.GetDeviceBuffer()), b.size());
+            gpu_fill_scale_one_kernel<<<gpu_init_grid(sa.size()), 256, 0, stream.value>>>(
+                static_cast<float*>(dsa.GetDeviceBuffer()), sa.size());
+            gpu_fill_scale_one_kernel<<<gpu_init_grid(sb.size()), 256, 0, stream.value>>>(
+                static_cast<float*>(dsb.GetDeviceBuffer()), sb.size());
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else
+        {
+            std::mt19937 rng(0x5A170002u + static_cast<uint32_t>(seed));
+            fill_random_i8(a, rng);
+            fill_random_i8(b, rng);
+            fill_random_scale(sa, rng);
+            fill_random_scale(sb, rng);
+            da.ToDevice(a.data());
+            db.ToDevice(b.data());
+            dsa.ToDevice(sa.data());
+            dsb.ToDevice(sb.data());
+            std::fill(c.begin(), c.end(), sentinel);
+            dc.ToDevice(c.data());
+        }
     };
 
     fill(0);
@@ -1844,6 +2001,13 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
+        if(opts.init_method != InitMethod::Rand)
+        {
+            da.FromDevice(a.data());
+            db.FromDevice(b.data());
+            dsa.FromDevice(sa.data());
+            dsb.FromDevice(sb.data());
+        }
         dc.FromDevice(c.data());
 
         size_t checked = 0, failed = 0;
