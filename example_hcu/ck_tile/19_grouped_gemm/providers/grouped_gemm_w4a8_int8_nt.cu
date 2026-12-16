@@ -938,6 +938,11 @@ using W4WaspBatchedA =
     W4WaspPackedOutput<W4WaspProblem<Rows, Rows == 16 ? 1 : 2, Waves, false, KTeams,
                                       true, false, false, false, ReadBatch>>;
 
+template <int Rows, int Waves, int KTeams, int ReadBatch, bool MaskNTail = false, bool PipeKTail = false>
+using W4WaspBatchedAFlex =
+    W4WaspPackedOutput<W4WaspProblem<Rows, Rows == 16 ? 1 : 2, Waves, false, KTeams,
+                                      true, false, MaskNTail, PipeKTail, ReadBatch>>;
+
 template <int Rows, int Batch, int Waves>
 using W4WaspPackedKTail =
     W4WaspPackedOutput<W4WaspProblem<Rows, Batch, Waves, false, 1, true, false, true, true>>;
@@ -978,6 +983,45 @@ CK_TILE_DEVICE uint32_t round_w4a8_bf16_high_bits(float value)
     // Keep the NaN payload rule of float_to_bf16_rtn_raw before packing.
     const uint32_t nan = bits | ((bits & 0xffffu) ? 0x10000u : 0u);
     return value != value ? nan : rounded;
+}
+
+template <class C, bool PackBf16>
+CK_TILE_DEVICE void store_w4a8_mmac_packed(void* dst_ptr,
+                                           int r0,
+                                           int r1,
+                                           int r2,
+                                           int r3,
+                                           float sa,
+                                           const float (&sb)[4])
+{
+    auto* dst = __builtin_assume_aligned(dst_ptr, 8);
+    using ck_tile::int8_nt_paired_fast::FloatPair;
+    using ck_tile::int8_nt_paired_fast::pk_mul;
+    const FloatPair scale_a{sa, sa};
+    // W4A8 accumulators are multiples of 16. Remove that
+    // factor and preserve the FP32 rounding between A and B scales.
+    const auto low = pk_mul(pk_mul(FloatPair{float(r0 >> 4), float(r1 >> 4)}, scale_a),
+                            FloatPair{sb[0], sb[1]});
+    const auto high = pk_mul(pk_mul(FloatPair{float(r2 >> 4), float(r3 >> 4)}, scale_a),
+                             FloatPair{sb[2], sb[3]});
+    if constexpr(PackBf16 &&
+                 std::is_same_v<C, ck_tile::bf16_t> &&
+                 CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
+    {
+        using ck_tile::int8_nt_paired_fast::bf16_pack_halves;
+        const uint32_t out[] = {
+            bf16_pack_halves(round_w4a8_bf16_high_bits(low[0]),
+                             round_w4a8_bf16_high_bits(low[1])),
+            bf16_pack_halves(round_w4a8_bf16_high_bits(high[0]),
+                             round_w4a8_bf16_high_bits(high[1]))};
+        __builtin_memcpy(dst, out, sizeof(out));
+    }
+    else
+    {
+        const C out[] = {ck_tile::type_convert<C>(low[0]), ck_tile::type_convert<C>(low[1]),
+                         ck_tile::type_convert<C>(high[0]), ck_tile::type_convert<C>(high[1])};
+        __builtin_memcpy(dst, &out, sizeof(out));
+    }
 }
 
 template <class C, class P, bool VectorEpilogue>
@@ -1031,35 +1075,7 @@ struct W4WaspEpilogue
                     continue;
                 auto* dst = __builtin_assume_aligned(row_ptr + j * 16, 8);
                 if constexpr(VectorEpilogue)
-                {
-                    using ck_tile::int8_nt_paired_fast::FloatPair;
-                    using ck_tile::int8_nt_paired_fast::pk_mul;
-                    const FloatPair scale_a{sa, sa};
-                    // W4A8 accumulators are multiples of 16. Remove that
-                    // factor and preserve the FP32 rounding between A and B scales.
-                    const auto low = pk_mul(pk_mul(FloatPair{float(r0 >> 4), float(r1 >> 4)}, scale_a),
-                                            FloatPair{sb[j][0], sb[j][1]});
-                    const auto high = pk_mul(pk_mul(FloatPair{float(r2 >> 4), float(r3 >> 4)}, scale_a),
-                                             FloatPair{sb[j][2], sb[j][3]});
-                    if constexpr(P::PackBf16 &&
-                                 std::is_same_v<C, ck_tile::bf16_t> &&
-                                 CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
-                    {
-                        using ck_tile::int8_nt_paired_fast::bf16_pack_halves;
-                        const uint32_t out[] = {
-                            bf16_pack_halves(round_w4a8_bf16_high_bits(low[0]),
-                                             round_w4a8_bf16_high_bits(low[1])),
-                            bf16_pack_halves(round_w4a8_bf16_high_bits(high[0]),
-                                             round_w4a8_bf16_high_bits(high[1]))};
-                        __builtin_memcpy(dst, out, sizeof(out));
-                    }
-                    else
-                    {
-                        const C out[] = {ck_tile::type_convert<C>(low[0]), ck_tile::type_convert<C>(low[1]),
-                                         ck_tile::type_convert<C>(high[0]), ck_tile::type_convert<C>(high[1])};
-                        __builtin_memcpy(dst, &out, sizeof(out));
-                    }
-                }
+                    store_w4a8_mmac_packed<C, P::PackBf16>(dst, r0, r1, r2, r3, sa, sb[j]);
                 else
                 {
                     const C out[] = {dequantize_w4a8<C>(r0, sa, sb[j][0]),
@@ -1191,6 +1207,751 @@ void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups,
         args, scales, groups, m, n, k, stream);
 }
 
+
+// Wide raw-NT B kernel (4r x 256B at BK=512 or 8r x 128B at BK=256) with
+// per-warp in-place LDS transpose into MMAC B operand layout. Keeps total LDS
+// <= 32 KiB for high occupancy while amortizing contiguous B loads.
+// BOverlapMode: 0 = unbuffered B, 1 = safe double-buffered PingPongB,
+//               2 = race-free FullOverlapB (A[1..] in VGPRs before B[next]),
+//               3 = InPlaceB_g (reuse dead b_buf[*][0..3] slots during sub=1..3).
+// XposeOpt: bit 0 = HalfXpose (2-phase wave transpose halves LDS), bit 1 = AliasA1 (overlay StageA[1]).
+template <typename C, int BM, int WavesN, int KParts, int N16Tiles, int BK, int SubK,
+          bool MaskRows, bool AllowPackedTail, bool MaskNTail, int BOverlapMode, int XposeOpt = 0>
+__global__ __launch_bounds__(WavesN * KParts * WaveSize)
+void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, int k)
+{
+    using namespace ck_tile::grouped_int8_nt_wasp_core_detail;
+    const auto& arg = args[blockIdx.z].group_karg;
+    if(arg.M <= 0 || arg.N != n || arg.K != k)
+        return;
+
+    constexpr int BlockWaves = WavesN * KParts;
+    constexpr int BN = WavesN * 16 * N16Tiles;
+    constexpr int MIters = BM / 16;
+    constexpr int KSub = BK / SubK;
+    constexpr int SubK128 = SubK / 128;
+    constexpr int K128Steps = BK / 128;
+    constexpr int PackedBK = BK / 2;
+    constexpr int BColsPerLoad = PackedBK / 16;
+    constexpr int BRowsPerLoad = 64 / BColsPerLoad;
+    constexpr int ChunksPerN16 = K128Steps;
+
+    constexpr int AColsPerLoad = SubK / 16;
+    constexpr int ARowsPerLoad = 64 / AColsPerLoad;
+    constexpr int ALoadsTotal = (BM * SubK) / 1024;
+    constexpr int ALoadsPerWave = ALoadsTotal >= WavesN ? ALoadsTotal / WavesN : 1;
+
+    static_assert(BM % 16 == 0 && N16Tiles >= 1);
+    static_assert(BK == 256 || BK == 512);
+    static_assert(SubK == 128 || SubK == 256);
+    static_assert(BK % SubK == 0 && KSub >= 2 && (KSub % 2 == 0));
+    static_assert((BM * SubK) % 1024 == 0 && (ALoadsTotal < WavesN || ALoadsTotal % WavesN == 0));
+    static_assert(BOverlapMode != 3 || (BK == 512 && SubK == 128 && ChunksPerN16 == 4));
+
+    const int mb = int(blockIdx.y) * BM;
+    const int nb = int(blockIdx.x) * BN;
+    if(mb >= arg.M || nb >= n)
+        return;
+
+    const auto a_alignment = reinterpret_cast<uintptr_t>(arg.as_ptr[0]) | uint32_t(arg.stride_As[0]);
+    const auto b_alignment = reinterpret_cast<uintptr_t>(arg.bs_ptr[0]) | uint32_t(arg.stride_Bs[0]);
+    const auto c_alignment = reinterpret_cast<uintptr_t>(arg.e_ptr) | (uint64_t{uint32_t(arg.stride_E)} * 2);
+    if((a_alignment & 15u) != 0 || (b_alignment & 7u) != 0 || (c_alignment & 7u) != 0 ||
+       (!MaskRows && arg.M % BM != 0) || (!MaskNTail && n % BN != 0) ||
+       (!AllowPackedTail && k % BK != 0) || (AllowPackedTail && k % 16 != 0))
+    {
+        constexpr int FallbackM = Mmac::kM;
+        constexpr int FallbackN = 2 * Mmac::kN;
+        const int tiles_m = (ck_tile::min(BM, arg.M - mb) - 1) / FallbackM + 1;
+        const int tiles_n = (ck_tile::min(BN, n - nb) - 1) / FallbackN + 1;
+        const int lane = threadIdx.x & 63;
+        const auto& scale = scales[blockIdx.z];
+        for(int t = threadIdx.x / 64; t < tiles_m * tiles_n; t += BlockWaves)
+            compute_w4a8_tile<C, 1, 2, false, true>(
+                arg, scale, mb + (t / tiles_n) * FallbackM, nb + (t % tiles_n) * FallbackN, lane);
+        return;
+    }
+
+    constexpr int StageBytesA = BM * SubK;
+    constexpr int XposeWarpBytes = ChunksPerN16 * 1024;
+    constexpr bool HalfXpose = (XposeOpt & 1) != 0 && (WavesN >= 2) && (WavesN % 2 == 0);
+    constexpr bool AliasA1 = (XposeOpt & 2) != 0 && (BOverlapMode == 0 || BOverlapMode == 1);
+    constexpr int TeamABytes = 2 * StageBytesA;
+    constexpr int XposeSlots = HalfXpose ? (WavesN / 2) : WavesN;
+    constexpr int TeamXposeBytes = XposeSlots * XposeWarpBytes;
+    constexpr int TeamLdsBytes = AliasA1
+        ? (StageBytesA + (TeamXposeBytes > StageBytesA ? TeamXposeBytes : StageBytesA))
+        : (TeamABytes + TeamXposeBytes);
+    constexpr int TotalBytes = KParts * TeamLdsBytes;
+    constexpr int ReduceInts = KParts > 1 ? (KParts - 1) * MIters * N16Tiles * WavesN * WaveSize * 4 : 1;
+    constexpr int TotalLdsBytes = TotalBytes > ReduceInts * 4 ? TotalBytes : ReduceInts * 4;
+    __shared__ __align__(16) int8_t smem[TotalLdsBytes];
+
+    const int tid = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int lane = tid & 63;
+    const int k_part = KParts == 1 ? 0 : wave / WavesN;
+    const int n_wave = KParts == 1 ? wave : wave % WavesN;
+
+    const int valid_m = MaskRows ? ck_tile::min(BM, arg.M - mb) : BM;
+    const uint32_t a_pitch = uint32_t(arg.stride_As[0]);
+    const auto* a_base = static_cast<const int8_t*>(arg.as_ptr[0]) + int64_t(mb) * a_pitch;
+    const buffer_rsrc_t a_rsrc = wasp_make_buffer_rsrc(a_base, a_pitch, uint32_t(valid_m) * a_pitch, false);
+
+    uint32_t a_voff[ALoadsPerWave];
+    const uint32_t a_r_local = uint32_t(lane) / uint32_t(AColsPerLoad);
+    const uint32_t a_c_local = uint32_t(lane) % uint32_t(AColsPerLoad);
+    uint32_t a_kbyte[ALoadsPerWave];
+    #pragma unroll
+    for(int i = 0; i < ALoadsPerWave; ++i)
+    {
+        const int row = (n_wave * ALoadsPerWave + i) * ARowsPerLoad + int(a_r_local);
+        const uint32_t c_swiz = a_c_local ^ uint32_t(row & 7);
+        a_kbyte[i] = c_swiz * 16u;
+        const uint32_t v = uint32_t(row) * a_pitch + c_swiz * 16u;
+        a_voff[i] = row < valid_m ? v : (v | kBufferOutOfBounds);
+    }
+
+    const uint32_t b_pitch = uint32_t(arg.stride_Bs[0]);
+    const auto* b_base = static_cast<const uint8_t*>(arg.bs_ptr[0]);
+    const uint32_t b_size = uint32_t(n) * b_pitch;
+    uint32_t b_stride = 0x3fffu;
+    {
+        uint32_t lb = b_pitch & (~b_pitch + 1u);
+        while(lb > 8192u) lb >>= 1;
+        if(lb >= kBufferSwizzleGranuleBytes) b_stride = lb;
+    }
+    const buffer_rsrc_t b_rsrc = wasp_make_buffer_rsrc(b_base, b_stride, b_size);
+
+    const uint32_t b_r_local = uint32_t(lane) / uint32_t(BColsPerLoad);
+    const uint32_t b_c_local = uint32_t(lane) % uint32_t(BColsPerLoad);
+    const uint32_t b_kbyte = b_c_local * 16u;
+    uint32_t b_voff_0[ChunksPerN16];
+    const int b_row_base_0 = nb + n_wave * N16Tiles * 16 + int(b_r_local);
+    #pragma unroll
+    for(int g = 0; g < ChunksPerN16; ++g)
+        b_voff_0[g] = uint32_t(b_row_base_0 + g * BRowsPerLoad) * b_pitch + b_kbyte;
+    const uint32_t b_nt_stride = __builtin_amdgcn_readfirstlane(uint32_t(16) * b_pitch);
+
+    const int num_stages = AllowPackedTail ? (k + BK - 1) / BK : k / BK;
+    const int tail_bytes = AllowPackedTail && (k % BK != 0) ? (k % BK) / 2 : 0;
+    const int tail_stage = tail_bytes > 0 ? num_stages - 1 : -1;
+    const int loop_iters = KParts == 1 ? num_stages : (num_stages + KParts - 1) / KParts;
+    if(loop_iters == 0)
+        return;
+
+    const uint32_t lds_team_base = uint32_t(reinterpret_cast<uintptr_t>(smem)) + uint32_t(k_part * TeamLdsBytes);
+    const uint32_t lds_xpose_base = lds_team_base + uint32_t(AliasA1 ? StageBytesA : TeamABytes);
+    const uint32_t lds_xpose_warp = lds_xpose_base + uint32_t((HalfXpose ? (n_wave % XposeSlots) : n_wave) * XposeWarpBytes);
+
+    const uint32_t b_xpose_w0 = lds_xpose_warp + b_r_local * uint32_t(PackedBK) + (b_c_local ^ (b_r_local & 7u)) * 16u;
+    const uint32_t b_cons_row = lane & 15u;
+    const uint32_t b_cons_sw = b_cons_row & 7u;
+    const uint32_t b_cons_kgroup = lane >> 4;
+    const uint32_t b_xpose_rbase = lds_xpose_warp + b_cons_row * uint32_t(PackedBK);
+
+    const uint32_t a_read_row = lane & 15u;
+    const uint32_t a_read_colg = lane >> 4;
+    const uint32_t a_read_sw = a_read_row & 7u;
+    uint32_t a_read_base[SubK128][2];
+    #pragma unroll
+    for(int s128 = 0; s128 < SubK128; ++s128)
+    {
+        const uint32_t c0 = uint32_t(s128 * 8) + a_read_colg * 2u;
+        const uint32_t c1 = c0 + 1u;
+        a_read_base[s128][0] = lds_team_base + a_read_row * uint32_t(SubK) + (c0 ^ a_read_sw) * 16u;
+        a_read_base[s128][1] = lds_team_base + a_read_row * uint32_t(SubK) + (c1 ^ a_read_sw) * 16u;
+    }
+
+    const auto issue_a_sub = [&](int k_sub_offset, int a_slot) {
+        if(ALoadsTotal < WavesN && n_wave >= ALoadsTotal)
+            return;
+        const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(k_sub_offset));
+        const uint32_t m0_base = __builtin_amdgcn_readfirstlane(
+            lds_team_base + uint32_t(a_slot * StageBytesA + n_wave * ALoadsPerWave * 1024));
+        const bool is_tail_k = AllowPackedTail && (k_sub_offset + SubK > k);
+        const int rem = k - k_sub_offset;
+        #pragma unroll
+        for(int i = 0; i < ALoadsPerWave; ++i)
+        {
+            const bool oob = is_tail_k && (int(a_kbyte[i]) >= rem);
+            const uint32_t vo = !oob ? a_voff[i] : kBufferOutOfBounds;
+            const uint32_t m0 = __builtin_amdgcn_readfirstlane(m0_base + uint32_t(i * 1024));
+            asm volatile("s_mov_b32 m0, %0\n\tbuffer_load_dwordx4 %1, %2, %3 offen lds\n"
+                         ::"s"(m0), "v"(vo), "s"(a_rsrc), "s"(soff) : "memory");
+        }
+    };
+
+    const auto issue_a_sub_vgpr = [&](int k_sub_offset, dword4_t (&dst)[ALoadsPerWave]) {
+        if(ALoadsTotal < WavesN && n_wave >= ALoadsTotal)
+            return;
+        const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(k_sub_offset));
+        const bool is_tail_k = AllowPackedTail && (k_sub_offset + SubK > k);
+        const int rem = k - k_sub_offset;
+        #pragma unroll
+        for(int i = 0; i < ALoadsPerWave; ++i)
+        {
+            const bool oob = is_tail_k && (int(a_kbyte[i]) >= rem);
+            const uint32_t vo = !oob ? a_voff[i] : kBufferOutOfBounds;
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                         : "=&v"(dst[i]) : "v"(vo), "s"(a_rsrc), "s"(soff) : "memory");
+        }
+    };
+
+    const auto write_a_vgpr_to_lds = [&](const dword4_t (&src)[ALoadsPerWave], int a_slot) {
+        if(ALoadsTotal < WavesN && n_wave >= ALoadsTotal)
+            return;
+        const uint32_t base = lds_team_base + uint32_t(a_slot * StageBytesA + n_wave * ALoadsPerWave * 1024) + uint32_t(lane) * 16u;
+        #pragma unroll
+        for(int i = 0; i < ALoadsPerWave; ++i)
+            asm volatile("ds_write_b128 %0, %1\n" :: "v"(base + uint32_t(i * 1024)), "v"(src[i]) : "memory");
+    };
+
+    const auto issue_b_stage = [&](int stage_idx, dword4_t (&b_dst)[N16Tiles][ChunksPerN16]) {
+        const bool valid_stage = KParts == 1 || stage_idx < num_stages;
+        if(!valid_stage)
+        {
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+                #pragma unroll
+                for(int g = 0; g < ChunksPerN16; ++g)
+                    b_dst[nt][g] = dword4_t{0, 0, 0, 0};
+            return;
+        }
+        const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(stage_idx * PackedBK));
+        const bool is_tail = AllowPackedTail && tail_bytes > 0 && stage_idx == tail_stage;
+        if(is_tail)
+        {
+            const int kb = int(b_kbyte);
+            const bool full16 = (kb + 16 <= tail_bytes);
+            const bool half8 = !full16 && (kb + 8 <= tail_bytes);
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+                #pragma unroll
+                for(int g = 0; g < ChunksPerN16; ++g)
+                {
+                    const int row = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+                    const uint32_t vo = (full16 && (!MaskNTail || row < n))
+                                            ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
+                                            : kBufferOutOfBounds;
+                    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                                 : "=&v"(b_dst[nt][g]) : "v"(vo), "s"(b_rsrc), "s"(soff) : "memory");
+                }
+            if((tail_bytes & 8) != 0 && half8)
+            {
+                frag_a_t tmp[N16Tiles][ChunksPerN16]{};
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                    #pragma unroll
+                    for(int g = 0; g < ChunksPerN16; ++g)
+                    {
+                        const int row = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+                        if(!MaskNTail || row < n)
+                        {
+                            const uint32_t vo = b_voff_0[g] + uint32_t(nt) * b_nt_stride;
+                            asm volatile("buffer_load_dwordx2 %0, %1, %2, %3 offen\n"
+                                         : "=&v"(tmp[nt][g]) : "v"(vo), "s"(b_rsrc), "s"(soff) : "memory");
+                        }
+                    }
+                wasp_wait_vmcnt0();
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                    #pragma unroll
+                    for(int g = 0; g < ChunksPerN16; ++g)
+                    {
+                        b_dst[nt][g][0] = tmp[nt][g][0];
+                        b_dst[nt][g][1] = tmp[nt][g][1];
+                    }
+            }
+            return;
+        }
+        #pragma unroll
+        for(int nt = 0; nt < N16Tiles; ++nt)
+            #pragma unroll
+            for(int g = 0; g < ChunksPerN16; ++g)
+            {
+                const int row = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+                const uint32_t vo = (!MaskNTail || row < n)
+                                        ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
+                                        : kBufferOutOfBounds;
+                asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                             : "=&v"(b_dst[nt][g]) : "v"(vo), "s"(b_rsrc), "s"(soff) : "memory");
+            }
+    };
+
+    const auto issue_b_chunk_g = [&](int stage_idx, int g, dword4_t (&b_dst)[N16Tiles][ChunksPerN16]) {
+        const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(stage_idx * PackedBK));
+        #pragma unroll
+        for(int nt = 0; nt < N16Tiles; ++nt)
+        {
+            const int row = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+            const uint32_t vo = (!MaskNTail || row < n)
+                                    ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
+                                    : kBufferOutOfBounds;
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                         : "=&v"(b_dst[nt][g]) : "v"(vo), "s"(b_rsrc), "s"(soff) : "memory");
+        }
+    };
+
+    const auto xpose_b_one = [&](dword4_t (&b_arr)[N16Tiles][ChunksPerN16]) {
+        #pragma unroll
+        for(int nt = 0; nt < N16Tiles; ++nt)
+        {
+            #pragma unroll
+            for(int g = 0; g < ChunksPerN16; ++g)
+            {
+                const uint32_t row_w = uint32_t(g * BRowsPerLoad) + b_r_local;
+                const uint32_t waddr = (g == 0) ? b_xpose_w0
+                    : (lds_xpose_warp + row_w * uint32_t(PackedBK) + (b_c_local ^ (row_w & 7u)) * 16u);
+                asm volatile("ds_write_b128 %0, %1\n" :: "v"(waddr), "v"(b_arr[nt][g]) : "memory");
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+            #pragma unroll
+            for(int ks = 0; ks < K128Steps; ++ks)
+            {
+                const uint32_t c_r = uint32_t(ks * 4) + b_cons_kgroup;
+                const uint32_t raddr = b_xpose_rbase + (c_r ^ b_cons_sw) * 16u;
+                asm volatile("ds_read_b128 %0, %1\n" : "=&v"(b_arr[nt][ks]) : "v"(raddr) : "memory");
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+        }
+    };
+    const auto xpose_b = [&](dword4_t (&b_arr)[N16Tiles][ChunksPerN16], bool active = true) {
+        if constexpr(HalfXpose)
+        {
+            if(active && n_wave < XposeSlots)
+                xpose_b_one(b_arr);
+            __syncthreads();
+            if(active && n_wave >= XposeSlots)
+                xpose_b_one(b_arr);
+            if constexpr(AliasA1)
+                __syncthreads();
+        }
+        else
+        {
+            if(active)
+                xpose_b_one(b_arr);
+            if constexpr(AliasA1 && WavesN > 1)
+                __syncthreads();
+        }
+    };
+
+    const auto compute_sub = [&](int a_slot, int sub, int k_sub_off, const dword4_t (&b_ready)[N16Tiles][K128Steps], frag_c_t (&acc)[MIters][N16Tiles]) {
+        const uint32_t a_off = uint32_t(a_slot * StageBytesA);
+        #pragma unroll
+        for(int s128 = 0; s128 < SubK128; ++s128)
+        {
+            if(AllowPackedTail && (k_sub_off + s128 * 128 >= k))
+                continue;
+            const int ks = sub * SubK128 + s128;
+            #pragma unroll
+            for(int h = 0; h < 2; ++h)
+            {
+                stage16_t ah[MIters];
+                const uint32_t base_h = a_read_base[s128][h] + a_off;
+                #pragma unroll
+                for(int m = 0; m < MIters; ++m)
+                    asm volatile("ds_read_b128 %0, %1\n" : "=&v"(ah[m].d4) : "v"(base_h + uint32_t(m * 16 * SubK)) : "memory");
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                #pragma unroll
+                for(int kw = 0; kw < 2; ++kw)
+                {
+                    const int d_idx = h * 2 + kw;
+                    frag_a_t b_frag[N16Tiles];
+                    #pragma unroll
+                    for(int nt = 0; nt < N16Tiles; ++nt)
+                    {
+                        const uint32_t raw = uint32_t(b_ready[nt][ks][d_idx]);
+                        const uint32_t evens = raw & 0xf0f0f0f0u;
+                        const uint32_t odds = (raw << 4) & 0xf0f0f0f0u;
+                        b_frag[nt] = frag_a_t{
+                            int32_t(__builtin_amdgcn_perm(odds, evens, 0x05010400u)),
+                            int32_t(__builtin_amdgcn_perm(odds, evens, 0x07030602u))};
+                    }
+                    #pragma unroll
+                    for(int m = 0; m < MIters; ++m)
+                        #pragma unroll
+                        for(int nt = 0; nt < N16Tiles; ++nt)
+                            acc[m][nt] = mmac_i8(ah[m].frag[kw], b_frag[nt], acc[m][nt]);
+                }
+            }
+        }
+    };
+
+    frag_c_t acc[MIters][N16Tiles]{};
+    if constexpr(BOverlapMode == 3)
+    {
+        (void)issue_b_stage;
+        // Overlaps next B chunks into dead b_buf[*][0..3] slots after preloading A[1..3].
+        dword4_t b_buf[N16Tiles][ChunksPerN16];
+        dword4_t a_vgpr[2][ALoadsPerWave];
+
+        issue_b_stage(k_part, b_buf);
+        issue_a_sub(k_part * BK, 0);
+        wasp_wait_vmcnt0();
+        if constexpr(WavesN > 1)
+            __syncthreads();
+        xpose_b(b_buf);
+
+        for(int iter = 0; iter < loop_iters; ++iter)
+        {
+            const int stage_idx = k_part + iter * KParts;
+            const int next_stage = stage_idx + KParts;
+            const bool has_next = iter + 1 < loop_iters;
+            const bool next_valid = has_next && (KParts == 1 || next_stage < num_stages);
+            const bool do_comp = KParts == 1 || stage_idx < num_stages;
+
+            const int k0 = stage_idx * BK;
+            const int k1 = k0 + 128;
+            const int k2 = k0 + 256;
+            const int k3 = k0 + 384;
+            const bool v0 = do_comp && (!AllowPackedTail || k0 < k);
+            const bool v1 = do_comp && (!AllowPackedTail || k1 < k);
+            const bool v2 = do_comp && (!AllowPackedTail || k2 < k);
+            const bool v3 = do_comp && (!AllowPackedTail || k3 < k);
+
+            if(v1) issue_a_sub(k1, 1);
+            if(v2) issue_a_sub_vgpr(k2, a_vgpr[0]);
+            if(v3) issue_a_sub_vgpr(k3, a_vgpr[1]);
+            if(v0) compute_sub(0, 0, k0, b_buf, acc);
+            if(v1 || v2 || v3)
+            {
+                wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+            }
+
+            if(next_valid) issue_b_chunk_g(next_stage, 0, b_buf);
+            if(v2) write_a_vgpr_to_lds(a_vgpr[0], 0);
+            if(v1) compute_sub(1, 1, k1, b_buf, acc);
+            if(next_valid) issue_b_chunk_g(next_stage, 1, b_buf);
+            if(v2)
+            {
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+            }
+
+            if(v3) write_a_vgpr_to_lds(a_vgpr[1], 1);
+            if(v2) compute_sub(0, 2, k2, b_buf, acc);
+            if(next_valid) issue_b_chunk_g(next_stage, 2, b_buf);
+            if(v3)
+            {
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+            }
+
+            if(next_valid) issue_a_sub(next_stage * BK, 0);
+            if(v3) compute_sub(1, 3, k3, b_buf, acc);
+            if(next_valid) issue_b_chunk_g(next_stage, 3, b_buf);
+            if(has_next)
+            {
+                if(next_valid)
+                    wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+                if(next_valid)
+                    xpose_b(b_buf);
+            }
+        }
+    }
+    else if constexpr(BOverlapMode == 2)
+    {
+        (void)issue_b_chunk_g;
+        dword4_t b_buf[2][N16Tiles][ChunksPerN16];
+        dword4_t a_vgpr[KSub - 1][ALoadsPerWave];
+
+        issue_b_stage(k_part, b_buf[0]);
+        issue_a_sub(k_part * BK, 0);
+        wasp_wait_vmcnt0();
+        if constexpr(WavesN > 1)
+            __syncthreads();
+        xpose_b(b_buf[0]);
+
+        const auto run_stage = [&](int b_slot, int iter) {
+            const int stage_idx = k_part + iter * KParts;
+            const int next_stage = stage_idx + KParts;
+            const bool has_next = iter + 1 < loop_iters;
+            const bool next_valid = has_next && (KParts == 1 || next_stage < num_stages);
+            const bool do_comp = KParts == 1 || stage_idx < num_stages;
+            dword4_t (&b_cur)[N16Tiles][ChunksPerN16] = b_slot == 0 ? b_buf[0] : b_buf[1];
+            dword4_t (&b_nxt)[N16Tiles][ChunksPerN16] = b_slot == 0 ? b_buf[1] : b_buf[0];
+
+            if(do_comp)
+            {
+                #pragma unroll
+                for(int s = 1; s < KSub; ++s)
+                {
+                    const int ks_off = stage_idx * BK + s * SubK;
+                    if(!AllowPackedTail || ks_off < k)
+                        issue_a_sub_vgpr(ks_off, a_vgpr[s - 1]);
+                }
+                wasp_wait_vmcnt0();
+            }
+            if(next_valid)
+                issue_b_stage(next_stage, b_nxt);
+
+            #pragma unroll
+            for(int s = 0; s < KSub; ++s)
+            {
+                const int cur_a = s & 1;
+                const int nxt_a = cur_a ^ 1;
+                const int k_off = stage_idx * BK + s * SubK;
+                const bool v_cur = do_comp && (!AllowPackedTail || k_off < k);
+                if(s + 1 < KSub)
+                {
+                    const int nk_off = stage_idx * BK + (s + 1) * SubK;
+                    if(do_comp && (!AllowPackedTail || nk_off < k))
+                        write_a_vgpr_to_lds(a_vgpr[s], nxt_a);
+                }
+                if(v_cur)
+                    compute_sub(cur_a, s, k_off, b_cur, acc);
+                if(s + 1 < KSub)
+                {
+                    const int nk_off = stage_idx * BK + (s + 1) * SubK;
+                    if(do_comp && (!AllowPackedTail || nk_off < k))
+                        asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                    if constexpr(WavesN > 1)
+                        __syncthreads();
+                }
+            }
+
+            if(has_next)
+            {
+                if(next_valid)
+                    issue_a_sub(next_stage * BK, 0);
+                if(next_valid)
+                    wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+                if(next_valid)
+                    xpose_b(b_nxt);
+            }
+        };
+
+        int iter = 0;
+        for(; iter + 1 < loop_iters; iter += 2)
+        {
+            run_stage(0, iter);
+            run_stage(1, iter + 1);
+        }
+        if(iter < loop_iters)
+            run_stage(0, iter);
+    }
+    else if constexpr(BOverlapMode == 1)
+    {
+        (void)issue_a_sub_vgpr;
+        (void)write_a_vgpr_to_lds;
+        (void)issue_b_chunk_g;
+        dword4_t b_buf[2][N16Tiles][ChunksPerN16];
+        issue_b_stage(k_part, b_buf[0]);
+        issue_a_sub(k_part * BK, 0);
+        wasp_wait_vmcnt0();
+        if constexpr(WavesN > 1)
+            __syncthreads();
+        xpose_b(b_buf[0]);
+
+        const auto run_stage = [&](int b_slot, int iter) {
+            const int stage_idx = k_part + iter * KParts;
+            const int next_stage = stage_idx + KParts;
+            const bool has_next = iter + 1 < loop_iters;
+            const bool next_valid = has_next && (KParts == 1 || next_stage < num_stages);
+            const bool do_comp = KParts == 1 || stage_idx < num_stages;
+            dword4_t (&b_cur)[N16Tiles][ChunksPerN16] = b_slot == 0 ? b_buf[0] : b_buf[1];
+            dword4_t (&b_nxt)[N16Tiles][ChunksPerN16] = b_slot == 0 ? b_buf[1] : b_buf[0];
+
+            #pragma unroll
+            for(int sub = 0; sub < KSub; ++sub)
+            {
+                const int cur_a = sub & 1;
+                const int nxt_a = cur_a ^ 1;
+                const int k_off = stage_idx * BK + sub * SubK;
+                const bool sub_valid = do_comp && (!AllowPackedTail || k_off < k);
+                if(sub + 1 < KSub)
+                {
+                    const int nk_off = k_off + SubK;
+                    if(do_comp && (!AllowPackedTail || nk_off < k))
+                        issue_a_sub(nk_off, nxt_a);
+                }
+                else if(next_valid)
+                {
+                    issue_b_stage(next_stage, b_nxt);
+                    issue_a_sub(next_stage * BK, 0);
+                }
+
+                if(sub_valid)
+                    compute_sub(cur_a, sub, k_off, b_cur, acc);
+
+                if(sub + 1 < KSub)
+                {
+                    wasp_wait_vmcnt0();
+                    if constexpr(WavesN > 1)
+                        __syncthreads();
+                }
+            }
+            if(has_next)
+            {
+                if(next_valid)
+                    wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+                xpose_b(b_nxt, next_valid);
+            }
+        };
+
+        int iter = 0;
+        for(; iter + 1 < loop_iters; iter += 2)
+        {
+            run_stage(0, iter);
+            run_stage(1, iter + 1);
+        }
+        if(iter < loop_iters)
+            run_stage(0, iter);
+    }
+    else
+    {
+        (void)issue_a_sub_vgpr;
+        (void)write_a_vgpr_to_lds;
+        (void)issue_b_chunk_g;
+        dword4_t b_buf[N16Tiles][ChunksPerN16];
+        for(int iter = 0; iter < loop_iters; ++iter)
+        {
+            const int stage_idx = k_part + iter * KParts;
+            const bool do_comp = KParts == 1 || stage_idx < num_stages;
+            issue_b_stage(stage_idx, b_buf);
+            if(do_comp)
+                issue_a_sub(stage_idx * BK, 0);
+            wasp_wait_vmcnt0();
+            if constexpr(WavesN > 1)
+                __syncthreads();
+            if constexpr(HalfXpose || AliasA1)
+                xpose_b(b_buf, do_comp);
+            if(do_comp)
+            {
+                if constexpr(!(HalfXpose || AliasA1))
+                    xpose_b(b_buf);
+                #pragma unroll
+                for(int sub = 0; sub < KSub; ++sub)
+                {
+                    const int cur_a = sub & 1;
+                    const int nxt_a = cur_a ^ 1;
+                    const int k_off = stage_idx * BK + sub * SubK;
+                    const bool sub_valid = !AllowPackedTail || k_off < k;
+                    if(sub + 1 < KSub)
+                    {
+                        const int nk_off = k_off + SubK;
+                        if(!AllowPackedTail || nk_off < k)
+                            issue_a_sub(nk_off, nxt_a);
+                    }
+                    if(sub_valid)
+                        compute_sub(cur_a, sub, k_off, b_buf, acc);
+                    if(sub + 1 < KSub)
+                    {
+                        wasp_wait_vmcnt0();
+                        if constexpr(WavesN > 1)
+                            __syncthreads();
+                    }
+                }
+            }
+            else if constexpr(WavesN > 1)
+            {
+                #pragma unroll
+                for(int sub = 0; sub + 1 < KSub; ++sub)
+                    __syncthreads();
+            }
+        }
+    }
+
+    if constexpr(KParts > 1)
+    {
+        __syncthreads();
+        auto* red_base = reinterpret_cast<int32_t*>(smem);
+        constexpr int Slice = MIters * N16Tiles * WavesN * WaveSize * 4;
+        if(k_part > 0)
+        {
+            auto* dst = red_base + (k_part - 1) * Slice + (n_wave * WaveSize + lane) * 4;
+            #pragma unroll
+            for(int i = 0; i < MIters; ++i)
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                {
+                    const int idx = (i * N16Tiles + nt) * WavesN * WaveSize * 4;
+                    dst[idx + 0] = acc[i][nt][0];
+                    dst[idx + 1] = acc[i][nt][1];
+                    dst[idx + 2] = acc[i][nt][2];
+                    dst[idx + 3] = acc[i][nt][3];
+                }
+        }
+        __syncthreads();
+        if(k_part > 0)
+            return;
+        #pragma unroll
+        for(int kp = 1; kp < KParts; ++kp)
+        {
+            const auto* src = red_base + (kp - 1) * Slice + (n_wave * WaveSize + lane) * 4;
+            #pragma unroll
+            for(int i = 0; i < MIters; ++i)
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                {
+                    const int idx = (i * N16Tiles + nt) * WavesN * WaveSize * 4;
+                    acc[i][nt][0] += src[idx + 0];
+                    acc[i][nt][1] += src[idx + 1];
+                    acc[i][nt][2] += src[idx + 2];
+                    acc[i][nt][3] += src[idx + 3];
+                }
+        }
+    }
+    else
+    {
+        if(k_part > 0)
+            return;
+    }
+
+    const auto& scale = scales[blockIdx.z];
+    #pragma unroll
+    for(int nt = 0; nt < N16Tiles; ++nt)
+    {
+        const int col_base = nb + (n_wave * N16Tiles + nt) * 16 + int(lane / 16) * 4;
+        float sb[4];
+        #pragma unroll
+        for(int col = 0; col < 4; ++col)
+            sb[col] = scale.b && (!MaskNTail || col_base + col < n)
+                          ? scale.b[int64_t(col_base + col) * scale.b_stride]
+                          : 1.0f;
+        #pragma unroll
+        for(int i = 0; i < MIters; ++i)
+        {
+            const int row = mb + i * 16 + int(lane & 15);
+            const bool valid_row = !MaskRows || row < arg.M;
+            const float sa = valid_row && scale.a ? scale.a[int64_t(row) * scale.a_stride] : 1.0f;
+            auto v = acc[i][nt];
+            int r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
+            ck_tile::transpose_mmac_4x4(int(lane), int(lane / 16), r0, r1, r2, r3);
+            if(!valid_row)
+                continue;
+            if(MaskNTail && col_base >= n)
+                continue;
+            store_w4a8_mmac_packed<C, true>(
+                static_cast<C*>(arg.e_ptr) + int64_t(row) * arg.stride_E + col_base,
+                r0, r1, r2, r3, sa, sb);
+        }
+    }
+}
+
+template <typename C, int BM, int WavesN, int KParts, int N16Tiles, int BK, int SubK,
+          bool MaskRows, bool AllowPackedTail, bool MaskNTail, int BOverlapMode, int XposeOpt = 0>
+void launch_w4a8_wideb_xpose(const Args* args, const Scales* scales, int groups, int m, int n, int k,
+                             hipStream_t stream)
+{
+    constexpr int BN = WavesN * 16 * N16Tiles;
+    const dim3 grid((n - 1) / BN + 1, (m - 1) / BM + 1, groups);
+    grouped_w4a8_nt_wideb_xpose<C, BM, WavesN, KParts, N16Tiles, BK, SubK,
+                                MaskRows, AllowPackedTail, MaskNTail, BOverlapMode, XposeOpt>
+        <<<grid, WavesN * KParts * WaveSize, 0, stream>>>(args, scales, n, k);
+}
+
 template <typename C>
 void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                     hipStream_t stream)
@@ -1265,6 +2026,61 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     if(k % SharedK == 0 && n >= 128 && n % 32 == 0)
     {
         const int64_t columns = int64_t{groups} * n;
+        // Direct wide-B (4r x 256B) with per-warp LDS transpose improves HBM
+        // bandwidth utilization for deep-K M=16/32/64 decode tiles.
+        if(k >= 2048 && k % 512 == 0 && n % 128 == 0)
+        {
+            if(m == 16)
+            {
+                if((k == 6144 && groups >= 16) ||
+                   (k == 7168 && ((n == 4096 && (groups == 12 || groups == 16 || groups == 32)) ||
+                                  (n == 6144 && groups == 24))) ||
+                   k == 8192)
+                    return launch_w4a8_wideb_xpose<C, 16, 2, 2, 2, 512, 256, false, false, false, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 3072 && n == 3072 && groups == 16) ||
+                   (k == 4096 && n == 3072 && groups == 8))
+                    return launch_w4a8_wideb_xpose<C, 16, 2, 1, 2, 512, 128, false, false, false, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if((k >= 3584 && k != 4096) || (k == 3072 && columns >= 98304) ||
+                   (k == 4096 && columns < 24576))
+                    return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 256, false, false, false, 1>(
+                        args, scales, groups, m, n, k, stream);
+            }
+            if(m == 32)
+            {
+                if((k == 2048 && n >= 4096 && columns >= 172032) ||
+                   (k == 3072 && columns >= 344064))
+                    return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 256, false, false, false, 1, 3>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 7168 && ((n == 4096 && groups >= 24 && groups <= 64) ||
+                                  (n == 6144 && groups >= 12 && groups <= 48))) ||
+                   (k == 8192 && groups <= 64))
+                    return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 256, false, false, false, 1, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 2048 && ((n == 1536 && groups == 32) ||
+                                  (n >= 4096 && columns >= 49152 && !(n == 7168 && groups == 8)))) ||
+                   (k == 3072 && columns >= 24576) || k == 3584 ||
+                   (k == 4096 && columns >= 24576 && columns <= 147456 &&
+                    !(n == 3072 && groups <= 6)) ||
+                   ((k == 6144 || k == 7168) && groups <= 16))
+                    return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 128, false, false, false, 1, 3>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 4096 && n == 3072 && groups == 6) || k >= 6144)
+                    return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 256, false, false, false, 1>(
+                        args, scales, groups, m, n, k, stream);
+            }
+            if(m == 64 &&
+               ((k >= 3584 && columns >= 24576) ||
+                (k == 3072 && columns >= 49152) ||
+                (k == 2048 && n == 7168 && groups >= 48)))
+                return launch_w4a8_wideb_xpose<C, 64, 4, 1, 2, 512, 128, false, false, false, 1, 3>(
+                    args, scales, groups, m, n, k, stream);
+        }
+        // M=256 small-group tail-effect fix: BN=160 gives exact 2*80 CTAs on 80 CUs.
+        if(m == 256 && groups <= 4 && n == 3072 && k == 4096)
+            return launch_w4a8_wasp<C, W4WaspBatchedAFlex<128, 5, 1, 8, true>, true>(
+                args, scales, groups, m, n, k, stream);
         if(n % 128 == 0)
         {
             // For short M tiles, select the A read batch and K-team count
@@ -1278,6 +2094,12 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                     args, scales, groups, m, n, k, stream);
             if(m == 64)
             {
+                if(n % 256 == 0 &&
+                   ((k == 1536 && ((n == 4096 && (groups == 8 || groups == 24 || groups == 48)) ||
+                                   (n == 3072 && groups >= 32))) ||
+                    (k == 2048 && n == 4096 && groups == 8)))
+                    return launch_w4a8_wasp<C, W4WaspBatchedAFlex<64, 8, 1, 4>, true>(
+                        args, scales, groups, m, n, k, stream);
                 if(k == 2048 && n >= 768 && columns >= 131072)
                     return launch_w4a8_wasp<C, W4WaspBatchedA<64, 4, 1, 4>, true>(
                         args, scales, groups, m, n, k, stream);
@@ -1294,6 +2116,15 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                 if(k == 7168 && columns >= 140 * 1024)
                     return launch_w4a8_wasp<C, W4WaspBatchedA<128, 8, 1, 8>, true>(
                         args, scales, groups, m, n, k, stream);
+                if((k == 4096 && n == 3072 && (groups == 8 || groups == 24 || groups == 48)) ||
+                   (k == 4096 && n == 4096 && groups >= 64) ||
+                   (k == 6144 && n == 4096 && groups >= 64))
+                    return launch_w4a8_wasp<C, W4WaspBatchedAFlex<128, 6, 1, 4, true>, true>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 4096 && n == 3072 && groups == 6) ||
+                   ((k == 6144 || k == 7168) && n == 4096 && groups >= 12 && groups <= 32))
+                    return launch_w4a8_wasp<C, W4WaspBatchedA<128, 4, 1, 4>, true>(
+                        args, scales, groups, m, n, k, stream);
                 if((k == 4096 && columns >= 49152) ||
                    (k == 6144 && columns >= 65536) ||
                    (k == 7168 && columns >= 98304))
@@ -1301,8 +2132,17 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                         args, scales, groups, m, n, k, stream);
             }
             if(m == 128 && n >= 1024 &&
-               ((k == 2048 && columns >= 131072) ||
-                (k == 3072 && columns >= 65536 && columns < 131072)))
+               (((k == 2048 && columns >= 131072) ||
+                 (k == 3072 && columns >= 65536 && columns < 131072)) ||
+                (n % 256 == 0 &&
+                 ((k == 1536 && n >= 3072 && columns != 24576 && columns != 65536 &&
+                   (n == 3072 || groups <= 24)) ||
+                  (k == 2048 && columns >= 32768 && columns != 65536 && n != 1536 &&
+                   !((n == 6144 && groups == 8) || (n == 7168 && groups == 12))) ||
+                  (k == 3072 && n == 3072 && columns >= 98304) ||
+                  (k == 3584 && columns >= 172032) ||
+                  (k == 4096 && ((n == 2048 && columns >= 32768) || (n == 3072 && groups == 12) || (n == 4096 && groups == 8))) ||
+                  ((k == 6144 || k == 7168) && n == 4096 && groups == 8)))))
                 return launch_w4a8_wasp<C, W4WaspShortPrefill, true>(
                     args, scales, groups, m, n, k, stream);
         }
@@ -1566,8 +2406,14 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     if(n >= 128 && n % 32 == 0 && k >= 1024 && k <= 2048 &&
        k % 16 == 0 && k % SharedK != 0 && groups >= 128)
     {
+        if(m == 16 && n >= 2048 && n % 128 == 0)
+            return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 256, 128, false, true, false, 2>(
+                args, scales, groups, m, n, k, stream);
         if(m == 32)
             return launch_w4a8_wasp<C, W4WaspPackedKTail<32, 2, 2>, true, true>(
+                args, scales, groups, m, n, k, stream);
+        if(m == 64 && n % 256 == 0)
+            return launch_w4a8_wasp<C, W4WaspBatchedAFlex<64, 8, 1, 4, false, true>, true, true>(
                 args, scales, groups, m, n, k, stream);
         if(m == 64)
             return launch_w4a8_wasp<C, W4WaspPackedKTail<64, 2, 4>, true, true>(
