@@ -868,6 +868,122 @@ void launch_w4a8_one_row(const Args* args, const Scales* scales, int groups, int
     w4a8_dot_one_row<C, KLanes, Waves><<<grid, WaveSize * Waves, 0, stream>>>(args, scales, n, k);
 }
 
+template <typename C, int KLanes, int Waves, int UnrollFactor, bool Aligned>
+CK_TILE_DEVICE void w4a8_one_row_step16_impl(const ck_tile::UniversalGemmKernelArgs<>& a,
+                                             const Scales& scale,
+                                             int col,
+                                             int k_lane,
+                                             int k)
+{
+    constexpr int StepK = 16;
+    using AVector = ck_tile::ext_vector_t<int32_t, StepK / 4>;
+    using BVector = ck_tile::ext_vector_t<uint32_t, StepK / 8>;
+    const auto* ap = static_cast<const int8_t*>(a.as_ptr[0]);
+    const auto* bp = static_cast<const uint8_t*>(a.bs_ptr[0]) + int64_t(col) * a.stride_Bs[0];
+    int32_t low = 0, high = 0;
+    constexpr int StrideK = KLanes * StepK;
+    int at = k_lane * StepK;
+    for(; at + (UnrollFactor - 1) * StrideK < k; at += UnrollFactor * StrideK)
+    {
+        BVector bv[UnrollFactor];
+        AVector av[UnrollFactor];
+        #pragma unroll
+        for(int u = 0; u < UnrollFactor; ++u)
+        {
+            const auto* bs = bp + (at + u * StrideK) / 2;
+            const auto* as = ap + at + u * StrideK;
+            if constexpr(Aligned)
+            {
+                __builtin_memcpy(&bv[u], __builtin_assume_aligned(bs, 8), sizeof(bv[u]));
+                __builtin_memcpy(&av[u], __builtin_assume_aligned(as, 16), sizeof(av[u]));
+            }
+            else
+            {
+                __builtin_memcpy(&bv[u], bs, sizeof(bv[u]));
+                __builtin_memcpy(&av[u], as, sizeof(av[u]));
+            }
+        }
+        #pragma unroll
+        for(int u = 0; u < UnrollFactor; ++u)
+        {
+            const auto w0 = unpack_packed_weight(bv[u][0]);
+            const auto w1 = unpack_packed_weight(bv[u][1]);
+            low = __builtin_amdgcn_sdot4(av[u][0], w0[0], low, false);
+            low = __builtin_amdgcn_sdot4(av[u][1], w0[1], low, false);
+            high = __builtin_amdgcn_sdot4(av[u][2], w1[0], high, false);
+            high = __builtin_amdgcn_sdot4(av[u][3], w1[1], high, false);
+        }
+    }
+    for(; at < k; at += StrideK)
+    {
+        BVector bv;
+        AVector av;
+        const auto* bs = bp + at / 2;
+        const auto* as = ap + at;
+        if constexpr(Aligned)
+        {
+            __builtin_memcpy(&bv, __builtin_assume_aligned(bs, 8), sizeof(bv));
+            __builtin_memcpy(&av, __builtin_assume_aligned(as, 16), sizeof(av));
+        }
+        else
+        {
+            __builtin_memcpy(&bv, bs, sizeof(bv));
+            __builtin_memcpy(&av, as, sizeof(av));
+        }
+        const auto w0 = unpack_packed_weight(bv[0]);
+        const auto w1 = unpack_packed_weight(bv[1]);
+        low = __builtin_amdgcn_sdot4(av[0], w0[0], low, false);
+        low = __builtin_amdgcn_sdot4(av[1], w0[1], low, false);
+        high = __builtin_amdgcn_sdot4(av[2], w1[0], high, false);
+        high = __builtin_amdgcn_sdot4(av[3], w1[1], high, false);
+    }
+    int32_t value = low + high;
+    value += __builtin_amdgcn_mov_dpp(value, 0x101, 0xf, 0xf, false);
+    value += __builtin_amdgcn_mov_dpp(value, 0x102, 0xf, 0xf, false);
+    value += __builtin_amdgcn_mov_dpp(value, 0x104, 0xf, 0xf, false);
+    if constexpr(KLanes >= 16)
+        value += __builtin_amdgcn_mov_dpp(value, 0x108, 0xf, 0xf, false);
+    if constexpr(KLanes == 32)
+        value += __shfl_down(value, 16, KLanes);
+    if(k_lane == 0)
+    {
+        const float sa = scale.a ? scale.a[0] : 1.0f;
+        const float sb = scale.b ? scale.b[int64_t(col) * scale.b_stride] : 1.0f;
+        static_cast<C*>(a.e_ptr)[col] = dequantize_w4a8<C>(value, sa, sb);
+    }
+}
+
+template <typename C, int KLanes, int Waves, int UnrollFactor>
+__global__ void w4a8_dot_one_row_step16(const Args* args, const Scales* scales, int n, int k)
+{
+    static_assert(KLanes == 8 || KLanes == 16 || KLanes == 32);
+    const auto& a = args[blockIdx.z].group_karg;
+    if(a.M != 1 || a.N != n || a.K != k)
+        return;
+    const int tid = threadIdx.x;
+    constexpr int Columns = WaveSize * Waves / KLanes;
+    const int col = blockIdx.x * Columns + tid / KLanes;
+    const int k_lane = tid % KLanes;
+    if(col >= n)
+        return;
+    const auto a_align = reinterpret_cast<uintptr_t>(a.as_ptr[0]);
+    const auto b_align = reinterpret_cast<uintptr_t>(a.bs_ptr[0]) | uint32_t(a.stride_Bs[0]);
+    if((a_align & 15u) == 0 && (b_align & 7u) == 0)
+        w4a8_one_row_step16_impl<C, KLanes, Waves, UnrollFactor, true>(a, scales[blockIdx.z], col, k_lane, k);
+    else
+        w4a8_one_row_step16_impl<C, KLanes, Waves, UnrollFactor, false>(a, scales[blockIdx.z], col, k_lane, k);
+}
+
+template <typename C, int KLanes, int Waves, int UnrollFactor>
+void launch_w4a8_one_row_step16(const Args* args, const Scales* scales, int groups, int n, int k,
+                                hipStream_t stream)
+{
+    constexpr int Columns = WaveSize * Waves / KLanes;
+    const dim3 grid((n - 1) / Columns + 1, 1, groups);
+    w4a8_dot_one_row_step16<C, KLanes, Waves, UnrollFactor><<<grid, WaveSize * Waves, 0, stream>>>(
+        args, scales, n, k);
+}
+
 template <typename C,
           typename Tile,
           int KTile = SharedK,
@@ -2110,6 +2226,19 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                     return launch_w4a8_wasp<C, W4WaspBatchedA<64, 4, 2, 2>, true>(
                         args, scales, groups, m, n, k, stream);
             }
+            if(m == 128 && n == 3584 && k == 3072 && groups >= 24)
+                return launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<128, 2, 14, false, 1, true>>, true>(
+                    args, scales, groups, m, n, k, stream);
+            if(m == 128 && n % 128 == 0 && groups >= 64)
+            {
+                if(k == 7168 && n >= 4096)
+                    return launch_w4a8_wasp<
+                        C, W4WaspFixedK<W4WaspPackedOutput<W4WaspProblem<128, 2, 12, false, 1, true>>, 7168>,
+                        true>(args, scales, groups, m, n, k, stream);
+                if((k == 2048 && n == 4096) || (k == 3072 && n == 3072) || (k == 6144 && n >= 4096))
+                    return launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<128, 2, 12, false, 1, true>>, true>(
+                        args, scales, groups, m, n, k, stream);
+            }
             if(m == 128 && n >= 3072 && n % 512 == 0)
             {
                 // Large grids keep the wider batched LDS tile busy.
@@ -2245,9 +2374,13 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         }
         // A small grid does not have enough CTAs to amortize producer latency
         // once K needs several stages. Keep the register route in that case.
-        if(m == 16 && (k <= 1536 || (k <= 3072 && tiles16 >= 80) || k > 4096))
+        if(m == 16 && (k <= 1536 || (k <= 3072 && tiles16 >= 80) || k > 4096 ||
+                       (k == 2304 && groups <= 12 && n % 128 == 0)))
         {
-            if(wide_short || k == 2048)
+            if(((k <= 768 || (k <= 1024 && tiles16 < 2048)) && n % 128 == 0) || (k == 2304 && groups <= 12 && n % 128 == 0))
+                launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<16, 1, 2, false, 1, true>>, true>(
+                    args, scales, groups, m, n, k, stream);
+            else if(wide_short || k == 2048)
                 launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, false, 1, true>, true>(
                     args, scales, groups, m, n, k, stream);
             else
@@ -2257,7 +2390,16 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         if(m == 32)
         {
             using Problem = W4WaspProblem<32, 2, 4>;
-            if(k <= 2048)
+            if(k <= 1024 && n % 128 == 0)
+            {
+                if(n >= 4096 && k == 1024 && columns >= 262144)
+                    launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<32, 2, 4, false, 1, true>>, true>(
+                        args, scales, groups, m, n, k, stream);
+                else
+                    launch_w4a8_wasp<C, W4WaspPackedKTail<32, 2, 4>, true, true>(
+                        args, scales, groups, m, n, k, stream);
+            }
+            else if(k <= 2048)
                 launch_w4a8_wasp<C, W4WaspPackedOutput<Problem>, true>(
                     args, scales, groups, m, n, k, stream);
             else
@@ -2268,7 +2410,11 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         if(m == 64 || m == 128 || m == 256)
         {
             using WideLoad = W4WaspProblem<64, 2, 4, false, 1, true>;
-            if(k <= 2048)
+            if(m == 64 && k <= 1024 && n % 128 == 0 &&
+               (groups <= 8 || columns >= 262144 || (k == 512 && groups >= 64)))
+                launch_w4a8_wasp<C, W4WaspBatchedA<64, 4, 1, 4>, true>(
+                    args, scales, groups, m, n, k, stream);
+            else if(k <= 2048)
                 launch_w4a8_wasp<C, W4WaspPackedOutput<WideLoad>, true>(
                     args, scales, groups, m, n, k, stream);
             else if(m == 128 && k == 4096)
@@ -2407,7 +2553,10 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
        k % 16 == 0 && k % SharedK != 0 && groups >= 128)
     {
         if(m == 16 && n >= 2048 && n % 128 == 0)
-            return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 256, 128, false, true, false, 2>(
+            return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 256, 128, false, true, false, 1>(
+                args, scales, groups, m, n, k, stream);
+        if(m == 32 && n % 128 == 0)
+            return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 256, 128, false, true, false, 1>(
                 args, scales, groups, m, n, k, stream);
         if(m == 32)
             return launch_w4a8_wasp<C, W4WaspPackedKTail<32, 2, 2>, true, true>(
@@ -2474,6 +2623,8 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
             else
                 launch_w4a8_one_row<C, 32, 2>(args, scales, groups, n, k, stream);
         }
+        else if(k >= 1024 && k <= 2048)
+            launch_w4a8_one_row_step16<C, 16, 2, 4>(args, scales, groups, n, k, stream);
         else if(k <= 2048)
             launch_w4a8_dot<C, 16>(args, scales, groups, n, k, stream);
         else
