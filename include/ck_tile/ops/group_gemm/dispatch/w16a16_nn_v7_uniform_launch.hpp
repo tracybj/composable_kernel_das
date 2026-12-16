@@ -71,8 +71,9 @@ struct GemmConfigV7Uniform
 {
     static constexpr bool TransposeC = false;
     static constexpr auto Scheduler = ck_tile::GemmPipelineScheduler::Intrawave;
-    static_assert(std::is_same_v<PrecType, ck_tile::bf16_t>,
-                  "the v7/v8 uniform pipelines are bf16 kernels");
+    static_assert(std::is_same_v<PrecType, ck_tile::bf16_t> ||
+                  (PipelineId == CK_TILE_PIPELINE_COMPUTE_V7 &&
+                   std::is_same_v<PrecType, ck_tile::half_t>));
 
     static constexpr ck_tile::index_t M_Tile = 256;
     static constexpr ck_tile::index_t N_Tile = 256;

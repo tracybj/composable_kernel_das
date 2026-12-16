@@ -356,6 +356,51 @@ int launch_registry_candidate(ck_tile::GroupedGemmInstanceId instance_id,
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_swizzle_noslc:
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wasp_k64:
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wasp_k64_slc:
+    case ck_tile::GroupedGemmInstanceId::v7_fp16_nn_uniform:
+    case ck_tile::GroupedGemmInstanceId::v7_fp16_nn_packed_tail:
+    case ck_tile::GroupedGemmInstanceId::v7_fp16_nn_small_m_k32:
+    case ck_tile::GroupedGemmInstanceId::v7_fp16_nn_swizzle_noslc:
+    case ck_tile::GroupedGemmInstanceId::v7_fp16_nn_tail256:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_coop_k32:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_rect_k16_w8:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m64_k32_pgr4:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m128_k32_pgr4:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m64_k32_steady:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m128_k32_steady:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_small_m_k32_exact:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_small_m_packed_epi:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_coop_k32_packed:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m128_packed_tail:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_splitk_n64_mmac:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_steady_wait:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_steady_w8:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_chunk8:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_chunk16:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_resident_noslc:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_resident_rotate:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_single_k7168:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_coop_fixed_w8:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_coop_fixed_rows_slc:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_coop_fixed_rows:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_coop4_ref:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_coop4_packed:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_nwaves:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_fixed_group:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_compact_a:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_scan_fixed_b_stride:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_nwaves_k16:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_compact_k16:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_prime_b:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_triple_a:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_rotate_a:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_group_a:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m16_resident_a:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m32_panels:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m64_columns:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m64_early_a:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_m128_k32_blocks:
+    case ck_tile::GroupedGemmInstanceId::fp16_nn_coop_direct:
+    case ck_tile::GroupedGemmInstanceId::v7_fp16_nn_long_k64:
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_packed_tail:
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_wave_aligned:
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn_small_m_128x64_k32:

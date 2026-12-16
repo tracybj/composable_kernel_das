@@ -101,7 +101,7 @@ struct GroupedGemmV7SwizzleKernel
     }
 };
 
-template <bool NoSlc>
+template <bool NoSlc, typename DataType = ck_tile::bf16_t>
 inline int launch(const void* kargs_dev,
                   int group_count,
                   std::uint64_t tile_slots,
@@ -109,7 +109,7 @@ inline int launch(const void* kargs_dev,
                   std::uint32_t packed_spec,
                   hipStream_t stream)
 {
-    using Config = GemmConfigV7NnBf16;
+    using Config = GemmConfigV7Uniform<DataType, CK_TILE_PIPELINE_COMPUTE_V7>;
     using Row    = ck_tile::tensor_layout::gemm::RowMajor;
     using Shape  = ck_tile::TileGemmShape<
          ck_tile::sequence<Config::M_Tile, Config::N_Tile, Config::K_Tile>,
@@ -132,8 +132,8 @@ inline int launch(const void* kargs_dev,
                                                     Config::SupportsFastRowMajorB,
                                                     Config::SupportsFastColumnMajorA>;
 
-    using Problem = ck_tile::UniversalGemmPipelineProblem<ck_tile::bf16_t,
-                                                          ck_tile::bf16_t,
+    using Problem = ck_tile::UniversalGemmPipelineProblem<DataType,
+                                                          DataType,
                                                           float,
                                                           Shape,
                                                           Traits,
@@ -151,7 +151,7 @@ inline int launch(const void* kargs_dev,
         ck_tile::GemmPipelineV7CacheNoSlc<Problem, ck_tile::V7UniformKind::NN>,
         ck_tile::GemmPipelineV7Uniform<Problem, Config::Pipeline == CK_TILE_PIPELINE_COMPUTE_V8 ? ck_tile::V7UniformKind::TN : ck_tile::V7UniformKind::NN>>;
     using Epilogue =
-        ck_tile::GroupedGemmV7UniformStoreEpilogue<ck_tile::bf16_t, typename Pipeline::AccTile>;
+        ck_tile::GroupedGemmV7UniformStoreEpilogue<DataType, typename Pipeline::AccTile>;
     using Partitioner = ck_tile::GemmSpatiallyLocalTilePartitioner<Shape, 1, 1>;
     using Kernel =
         GroupedGemmV7SwizzleKernel<ck_tile::GroupedGemmKernel<Partitioner, Pipeline, Epilogue>>;
@@ -190,7 +190,7 @@ struct GroupedGemmV7WaspNnKernel
 {
     using Pipeline = ck_tile::GemmPipelineV7WaspNn<Problem, ASlc, SetPrio>;
     using Epilogue =
-        ck_tile::GroupedGemmV7WaspNnStoreEpilogue<ck_tile::bf16_t, typename Pipeline::AccTile>;
+        ck_tile::GroupedGemmV7WaspNnStoreEpilogue<typename Problem::ADataType, typename Pipeline::AccTile>;
     using TransKernelArg = ck_tile::GemmTransKernelArg;
 
     static constexpr ck_tile::index_t kMPerBlock = ck_tile::V7WaspNnGeometry::kTileM;
@@ -298,7 +298,7 @@ struct GroupedGemmV7WaspNnKernel
     }
 };
 
-template <bool ASlc, int SetPrio = 1>
+template <bool ASlc, int SetPrio = 1, typename DataType = ck_tile::bf16_t>
 inline int launch(const void* kargs_dev,
                   int group_count,
                   std::uint64_t tile_slots,
@@ -326,8 +326,8 @@ inline int launch(const void* kargs_dev,
                                                     true,
                                                     true>;
     using Problem =
-        ck_tile::UniversalGemmPipelineProblem<ck_tile::bf16_t,
-                                              ck_tile::bf16_t,
+        ck_tile::UniversalGemmPipelineProblem<DataType,
+                                              DataType,
                                               float,
                                               Shape,
                                               Traits,

@@ -1598,6 +1598,8 @@ struct V7RectK16W8Geometry
     static constexpr index_t kOpRing           = 3;
     static constexpr index_t kPhaseCycle       = 12;
     static constexpr index_t kPrefetchDist     = 4;
+    static constexpr bool kUsesZeroRow          = true;
+    static constexpr bool kTrimResidentM        = false;
     static constexpr index_t kResidentK        = 7168;
     static constexpr index_t kResidentRowBytes = kResidentK * 2;
     static constexpr index_t kLdsBytesA        = ResidentRows == 0 ? BM * kStageK * 2 : 0;
@@ -1617,18 +1619,35 @@ using V7RectK16Geometry = std::conditional_t<M256_N128,
                                              V7M256N128K16W8Geometry,
                                              V7RectK16W8Geometry<128, 256, ResidentRows>>;
 
-template <typename Problem, bool M256_N128 = false, bool kSlcB = false, int FixedStages = 0,
-          bool kMLe32 = false, int ResidentRows = 0>
-struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<
-    Problem, V7RectK16Geometry<M256_N128, ResidentRows>,
-    V7SmallMAccTile<V7RectK16Geometry<M256_N128, ResidentRows>>>
+// The original schedules keep their type and geometry. Only explicitly
+// specialized problems opt into the small-row resident/trimmed layout.
+template <typename Problem, bool Transposed, int Rows, typename = void>
+struct V7RectGeometryFor
 {
-    using G = V7RectK16Geometry<M256_N128, ResidentRows>;
+    using type = V7RectK16Geometry<Transposed, Rows>;
+};
+
+template <typename Problem, bool Transposed, int Rows>
+struct V7RectGeometryFor<Problem, Transposed, Rows, std::void_t<typename Problem::RectGeometry>>
+{
+    using type = typename Problem::RectGeometry;
+};
+
+template <typename Problem, bool Transposed, int Rows>
+using V7RectProblemGeometry = typename V7RectGeometryFor<Problem, Transposed, Rows>::type;
+
+template <typename Problem, bool M256_N128 = false, bool kSlcB = false, int FixedStages = 0,
+          bool kMLe32 = false, int ResidentRows = 0,
+          typename Geometry = V7RectProblemGeometry<Problem, M256_N128, ResidentRows>>
+struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<
+    Problem, Geometry, V7SmallMAccTile<Geometry>>
+{
+    using G = Geometry;
     using AccTile = V7SmallMAccTile<G>;
     static constexpr index_t kOperandReads =
         ResidentRows > 0 ? 1 + G::kNTilesPerWave / 2 : G::kReadsPerStage;
-    static_assert(ResidentRows == 0 || (!M256_N128 && ResidentRows <= 2 &&
-                  FixedStages * G::kStageK == G::kResidentK));
+    static_assert(ResidentRows == 0 || (!M256_N128 && ResidentRows > 0 && ResidentRows <= 16 &&
+                  G::kLdsBytes <= 65536 && FixedStages * G::kStageK == G::kResidentK));
     static constexpr V7UniformKind kKind      = V7UniformKind::NN;
 
     static constexpr V7UniformKind kind       = kKind;
@@ -1665,10 +1684,10 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<
         const uint32_t lane_bytes = (static_cast<uint32_t>(tid) % G::kWaveSize) * kLaneBytes;
         const uint32_t row_pitch = static_cast<uint32_t>(p.a_stride) * 2;
         const auto rsrc = v7u::make_buffer_rsrc(
-            p.a_ptr, row_pitch, (static_cast<uint32_t>(p.m) - 1) * row_pitch + G::kResidentRowBytes,
+            p.a_ptr, row_pitch, (static_cast<uint32_t>(p.m) - 1) * row_pitch + G::kResidentK * 2,
             false);
 
-        if(tid < G::kStageK / 4)
+        if(G::kUsesZeroRow && tid < G::kStageK / 4)
         {
             const uint32_t addr = G::kZeroBase + static_cast<uint32_t>(tid) * 8;
             const v7u::vec4_bf16 zeros{0, 0, 0, 0};
@@ -1678,6 +1697,9 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<
         {
             const uint32_t row = static_cast<uint32_t>(p.m_start) + stripe / kStripesPerRow;
             const uint32_t offset = row * row_pitch + (stripe % kStripesPerRow) * kWaveBytes;
+            if constexpr(G::kResidentK * 2 < G::kResidentRowBytes)
+                if((stripe % kStripesPerRow) * kWaveBytes + lane_bytes >= G::kResidentK * 2)
+                    continue;
             v7u::buffer_load_dwordx4_offen_lds(
                 rsrc, lane_bytes, __builtin_amdgcn_readfirstlane(offset),
                 __builtin_amdgcn_readfirstlane(G::kResidentBase + stripe * kWaveBytes));
@@ -1729,14 +1751,14 @@ struct Bf16NNScheduleV7RectK16W8 : Bf16NNMatrixPipelineTraits<
                                          const BOpBank& b_bank,
                                          int bank)
     {
-        acc.v[0] = v7u::mmac_bf16(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
+        acc.v[0] = v7u::mmac_w16<ADataType>(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
         v7u::set_prio<3>();
 #pragma unroll
-        for(index_t i = 1; i < G::kMmacPerStage; ++i)
+        for(index_t i = 1; i < (G::kTrimResidentM ? G::kNTilesPerWave : G::kMmacPerStage); ++i)
         {
             const index_t m = i / G::kNTilesPerWave;
             const index_t n = i % G::kNTilesPerWave;
-            acc.v[i]       = v7u::mmac_bf16(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
+            acc.v[i]       = v7u::mmac_w16<ADataType>(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
         }
         v7u::set_prio<1>();
     }
@@ -2208,9 +2230,9 @@ struct Bf16NNTailSchedule
     {
         const auto multiply = [](const auto& a, const auto& b, const auto& c) {
             if constexpr(TransposeWideWave)
-                return v7u::mmac_bf16(b, a, c);
+                return v7u::mmac_w16<ADataType>(b, a, c);
             else
-                return v7u::mmac_bf16(a, b, c);
+                return v7u::mmac_w16<ADataType>(a, b, c);
         };
         // The pragma-unrolled loop body is written out for bank 0 so the MMAC
         // burst starts with a `s_setprio 3` as in the reference kernel.

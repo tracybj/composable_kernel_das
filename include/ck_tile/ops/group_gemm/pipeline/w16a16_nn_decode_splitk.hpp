@@ -60,6 +60,34 @@ CK_TILE_DEVICE uint16_t to_bf16(float value)
     return (uint16_t)(bits >> 16);
 }
 
+template <typename DataType = bf16_t>
+CK_TILE_DEVICE uint16_t pack_splitk_scalar(float value)
+{
+    if constexpr(std::is_same_v<DataType, half_t>)
+        return bit_cast<uint16_t>(__float2half(value));
+    else
+    {
+        static_assert(std::is_same_v<DataType, bf16_t>);
+        return to_bf16(value);
+    }
+}
+
+template <typename DataType = bf16_t>
+CK_TILE_DEVICE F32x4 mmac_splitk(Bf16x4 a, Bf16x4 b, F32x4 c)
+{
+    if constexpr(std::is_same_v<DataType, half_t>)
+    {
+        asm volatile("v_mmac_f32_16x16x16_f16 %0, %1, %2, %0\n"
+                     : "+v"(c) : "v"(a), "v"(b) : "memory");
+        return c;
+    }
+    else
+    {
+        static_assert(std::is_same_v<DataType, bf16_t>);
+        return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
+    }
+}
+
 
 template <bool SlcB>
 CK_TILE_DEVICE void load_b_opt(Srd srd, uint32_t offset, uint32_t stage_offset, uint32_t lds_base)
@@ -111,7 +139,9 @@ template <int Rows,
           int LSU        = 4 / WN,
           bool SlcC      = false,
           int FixedIters = 0,
-          bool FullTile  = false>
+          bool FullTile  = false,
+          typename DataType = bf16_t,
+          bool GuardedReduction = false>
 CK_TILE_DEVICE void run(const Params& p)
 {
     static_assert(Rows == 1 || Rows == 2 || Rows == 4);
@@ -235,16 +265,16 @@ CK_TILE_DEVICE void run(const Params& p)
         asm volatile("s_waitcnt lgkmcnt(1)\n" : "+v"(b0) :: "memory");
         __builtin_amdgcn_sched_barrier(0);
         static_for<0, Rows, 1>{}([&](auto r) {
-            accum[r][0] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+            accum[r][0] = mmac_splitk<DataType>(
                 av[r], __builtin_shufflevector(b0, b0, 0, 1, 2, 3), accum[r][0]);
-            accum[r][1] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+            accum[r][1] = mmac_splitk<DataType>(
                 av[r], __builtin_shufflevector(b0, b0, 4, 5, 6, 7), accum[r][1]);
         });
         asm volatile("s_waitcnt lgkmcnt(0)\n" : "+v"(b1) :: "memory");
         static_for<0, Rows, 1>{}([&](auto r) {
-            accum[r][2] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+            accum[r][2] = mmac_splitk<DataType>(
                 av[r], __builtin_shufflevector(b1, b1, 0, 1, 2, 3), accum[r][2]);
-            accum[r][3] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+            accum[r][3] = mmac_splitk<DataType>(
                 av[r], __builtin_shufflevector(b1, b1, 4, 5, 6, 7), accum[r][3]);
         });
         __builtin_amdgcn_sched_barrier(0);
@@ -347,7 +377,24 @@ CK_TILE_DEVICE void run(const Params& p)
                         asm volatile("ds_read_b128 %0, %1 offset:%2\n"
                                      : "=&v"(terms[7]) : "v"(address), "n"(7 * ChunkBytes) : "memory");
                     }
-                    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                    if constexpr(GuardedReduction || std::is_same_v<DataType, half_t>)
+                    {
+                        // Keep the partial sums live across the LDS wait.
+                        __builtin_amdgcn_sched_barrier(0);
+                        if constexpr(LSU == 2)
+                            asm volatile("s_waitcnt lgkmcnt(0)\n"
+                                         : "+v"(terms[0]), "+v"(terms[1]) :: "memory");
+                        else if constexpr(LSU == 4)
+                            asm volatile("s_waitcnt lgkmcnt(0)\n"
+                                         : "+v"(terms[0]), "+v"(terms[1]), "+v"(terms[2]), "+v"(terms[3]) :: "memory");
+                        else
+                            asm volatile("s_waitcnt lgkmcnt(0)\n"
+                                         : "+v"(terms[0]), "+v"(terms[1]), "+v"(terms[2]), "+v"(terms[3]),
+                                           "+v"(terms[4]), "+v"(terms[5]), "+v"(terms[6]), "+v"(terms[7]) :: "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                    else
+                        asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
                     uint64_t packed = 0;
 #pragma unroll
                     for(int j = 0; j < 4; ++j)
@@ -356,9 +403,17 @@ CK_TILE_DEVICE void run(const Params& p)
 #pragma unroll
                         for(int l = 0; l < LSU; ++l)
                             value += terms[l][j];
-                        packed |= static_cast<uint64_t>(to_bf16(value)) << (16 * j);
+                        packed |= static_cast<uint64_t>(pack_splitk_scalar<DataType>(value)) << (16 * j);
                     }
                     auto* destination = p.c + static_cast<int64_t>(global_row) * p.ldc + p.n0 + col;
+                    if constexpr(GuardedReduction)
+                    {
+                        if(reinterpret_cast<uintptr_t>(destination) & 7u)
+                        {
+                            __builtin_memcpy(destination, &packed, sizeof(packed));
+                            continue;
+                        }
+                    }
                     store_c64<SlcC>(destination, packed);
                 }
             }

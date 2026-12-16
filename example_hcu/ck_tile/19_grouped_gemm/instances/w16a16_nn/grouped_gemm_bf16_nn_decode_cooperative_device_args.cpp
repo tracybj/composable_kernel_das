@@ -28,7 +28,7 @@ CK_TILE_DEVICE decode_nn_mainline::Params make_decode_params(const GroupKernelAr
                                       tile * TileN};
 }
 
-template <int Rows, int BlockK, int Depth, bool SlcA = true, bool SlcB = false, int Waves = 4, bool DirectStore = false, int FixedLda = 0, int FixedLdb = 0>
+template <int Rows, int BlockK, int Depth, bool SlcA = true, bool SlcB = false, int Waves = 4, bool DirectStore = false, int FixedLda = 0, int FixedLdb = 0, typename DataType = bf16_t>
 struct DecodeCoopSchedule
 {
     using G = decode_nn_cooperative::Geometry<Rows, BlockK, Depth, Waves>;
@@ -38,13 +38,13 @@ struct DecodeCoopSchedule
 
     CK_TILE_DEVICE static void run_tile(const GroupKernelArg& d, int tile, int)
     {
-        decode_nn_cooperative::run<Rows, BlockK, Depth, SlcA, SlcB, Waves, DirectStore, 0, FixedLda, FixedLdb>(
+        decode_nn_cooperative::run<Rows, BlockK, Depth, SlcA, SlcB, Waves, DirectStore, 0, FixedLda, FixedLdb, DataType>(
             make_decode_params<128>(d, tile));
     }
 };
 
-template <int Rows, int BlockK, int Depth, bool SlcA = true, bool SlcB = false, int Waves = 4, bool DirectStore = false, int FixedLda = 0, int FixedLdb = 0>
-using DecodeCoopPipeline = Bf16NNCooperativePipeline<DecodeCoopSchedule<Rows, BlockK, Depth, SlcA, SlcB, Waves, DirectStore, FixedLda, FixedLdb>>;
+template <int Rows, int BlockK, int Depth, bool SlcA = true, bool SlcB = false, int Waves = 4, bool DirectStore = false, int FixedLda = 0, int FixedLdb = 0, typename DataType = bf16_t>
+using DecodeCoopPipeline = Bf16NNCooperativePipeline<DecodeCoopSchedule<Rows, BlockK, Depth, SlcA, SlcB, Waves, DirectStore, FixedLda, FixedLdb, DataType>>;
 
 template <int Rows, bool Phase = false>
 struct DecodeCoopCompactPipeline
@@ -178,32 +178,33 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_cooperative_device_args(
     return ck_tile::dispatch_decode_cooperative<4>(args, groups, stream, tiles, tiles_per_group, variant);
 }
 
-template <int FixedTilesPerGroup = 0, int FixedLda = 0, int FixedLdb = 0, int PipelineDepth = 4>
+template <typename DataType, int FixedTilesPerGroup = 0, int FixedLda = 0, int FixedLdb = 0, int PipelineDepth = 4>
 static int launch_coop_k32_d4_slcb_impl(
     void* args, int groups, hipStream_t stream, uint64_t tiles, int tiles_per_group, int m)
 {
     if(m <= 4)
         return ck_tile::launch_bf16_nn_decode_grid<
-            ck_tile::DecodeCoopPipeline<1, 32, PipelineDepth, false, true, 4, true, FixedLda, FixedLdb>,
+            ck_tile::DecodeCoopPipeline<1, 32, PipelineDepth, false, true, 4, true, FixedLda, FixedLdb, DataType>,
             FixedTilesPerGroup>(
             args, groups, stream, tiles, tiles_per_group);
     if(m <= 16)
         return ck_tile::launch_bf16_nn_decode_grid<
-            ck_tile::DecodeCoopPipeline<1, 32, PipelineDepth, false, true, 4, false, FixedLda, FixedLdb>,
+            ck_tile::DecodeCoopPipeline<1, 32, PipelineDepth, false, true, 4, false, FixedLda, FixedLdb, DataType>,
             FixedTilesPerGroup>(
             args, groups, stream, tiles, tiles_per_group);
     if(m <= 32)
         return ck_tile::launch_bf16_nn_decode_grid<
-            ck_tile::DecodeCoopPipeline<2, 32, PipelineDepth, false, true, 4, false, FixedLda, FixedLdb>,
+            ck_tile::DecodeCoopPipeline<2, 32, PipelineDepth, false, true, 4, false, FixedLda, FixedLdb, DataType>,
             FixedTilesPerGroup>(
             args, groups, stream, tiles, tiles_per_group);
     return ck_tile::launch_bf16_nn_decode_grid<
-        ck_tile::DecodeCoopPipeline<4, 32, (PipelineDepth > 5 ? 5 : PipelineDepth), false, true, 4, false, FixedLda, FixedLdb>,
+        ck_tile::DecodeCoopPipeline<4, 32, (PipelineDepth > 5 ? 5 : PipelineDepth), false, true, 4, false, FixedLda, FixedLdb, DataType>,
         FixedTilesPerGroup>(
         args, groups, stream, tiles, tiles_per_group);
 }
 
-extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_k32_d4_slcb_device_args(
+template <typename DataType>
+static int launch_coop_k32_d4_slcb(
     void* args, int groups, hipStream_t stream, uint64_t tiles, int tiles_per_group,
     int m, int n, int k)
 {
@@ -212,14 +213,28 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_k32_d4_slcb_device_a
        tiles_per_group != n / 128 || tiles != static_cast<uint64_t>(groups) * tiles_per_group)
         return -1;
     if(k == 2048 && groups == 4 && tiles_per_group == 12 && m <= 8)
-        return launch_coop_k32_d4_slcb_impl<12, 2048, 1536, 6>(
+        return launch_coop_k32_d4_slcb_impl<DataType, 12, 2048, 1536, 6>(
             args, groups, stream, tiles, tiles_per_group, m);
     if(k == 2048 && tiles_per_group == 8)
-        return launch_coop_k32_d4_slcb_impl<8, 2048, 1024>(
+        return launch_coop_k32_d4_slcb_impl<DataType, 8, 2048, 1024>(
             args, groups, stream, tiles, tiles_per_group, m);
     if(k == 768 && tiles_per_group == 16)
-        return launch_coop_k32_d4_slcb_impl<16, 768, 2048>(
+        return launch_coop_k32_d4_slcb_impl<DataType, 16, 768, 2048>(
             args, groups, stream, tiles, tiles_per_group, m);
-    return launch_coop_k32_d4_slcb_impl<>(
+    return launch_coop_k32_d4_slcb_impl<DataType>(
         args, groups, stream, tiles, tiles_per_group, m);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_k32_d4_slcb_device_args(
+    void* args, int groups, hipStream_t stream, uint64_t tiles, int tiles_per_group,
+    int m, int n, int k)
+{
+    return launch_coop_k32_d4_slcb<ck_tile::bf16_t>(args, groups, stream, tiles, tiles_per_group, m, n, k);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_fp16_nn_decode_coop_k32_device_args(
+    void* args, int groups, hipStream_t stream, uint64_t tiles, int tiles_per_group,
+    int m, int n, int k)
+{
+    return launch_coop_k32_d4_slcb<ck_tile::half_t>(args, groups, stream, tiles, tiles_per_group, m, n, k);
 }

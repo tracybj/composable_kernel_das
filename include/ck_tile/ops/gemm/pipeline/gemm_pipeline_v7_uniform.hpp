@@ -218,6 +218,23 @@ CK_TILE_DEVICE vec4_fp32 mmac_bf16(const vec4_bf16& a, const vec4_bf16& b, const
     return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
 }
 
+// DS reads transport four raw 16-bit lanes. The MMAC instruction determines
+// how those lanes are interpreted; both encodings accumulate in FP32.
+template <typename DataType>
+CK_TILE_DEVICE vec4_fp32 mmac_w16(const vec4_bf16& a, const vec4_bf16& b, const vec4_fp32& c)
+{
+    if constexpr(std::is_same_v<DataType, half_t>)
+    {
+        using Half4 = ext_vector_t<fp16_t, 4>;
+        return __builtin_hcu_mmac_f32_16x16x16_f16(bit_cast<Half4>(a), bit_cast<Half4>(b), c);
+    }
+    else
+    {
+        static_assert(std::is_same_v<DataType, bf16_t>);
+        return mmac_bf16(a, b, c);
+    }
+}
+
 using buffer_rsrc_t = int32_t __attribute__((ext_vector_type(4)));
 
 // Buffer resource descriptor. STRIDE is the CACHE_SWIZZLE rotation period (bit
@@ -421,14 +438,14 @@ struct GemmPipelineV7Uniform
     {
         // The pragma-unrolled loop body is written out for bank 0 so the MMAC
         // burst starts with a `s_setprio 3` as in the reference kernel.
-        acc.v[0] = v7u::mmac_bf16(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
+        acc.v[0] = v7u::mmac_w16<ADataType>(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
         v7u::set_prio<3>();
 #pragma unroll
         for(index_t i = 1; i < G::kMmacPerStage; ++i)
         {
             const index_t m = i / G::kNTilesPerWave;
             const index_t n = i % G::kNTilesPerWave;
-            acc.v[i]       = v7u::mmac_bf16(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
+            acc.v[i]       = v7u::mmac_w16<ADataType>(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
         }
         v7u::set_prio<1>();
     }

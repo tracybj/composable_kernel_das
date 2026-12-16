@@ -121,7 +121,7 @@ int main()
     constexpr std::uint32_t all_layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
-    constexpr std::array<CandidateExpected, 22> expected{{
+    constexpr std::array<CandidateExpected, 26> expected{{
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_GFX936_V3_V1,
          all_arch,
@@ -239,6 +239,26 @@ int main()
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1},
+        {6143,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {6191,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {6196,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_UNIFORM_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
     }};
     std::set<std::string> names;
     bool passed = true;
@@ -548,6 +568,137 @@ int main()
 
     if(target == ck_tile::hcu_target_enum::gfx936)
     {
+        const auto check_nn_v7 = [&](const ck_tile_hcu_grouped_gemm_problem_v1& p,
+                                       std::uint32_t id, bool supported) {
+            ck_tile_hcu_grouped_gemm_candidate_probe_v1 probe{};
+            probe.struct_size = sizeof(probe);
+            probe.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+            return ck_tile_hcu_grouped_gemm_probe_instance_v1(&p, id, &probe) == 0 &&
+                   (probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1) == supported;
+        };
+        // Builds may omit the gfx936 provider. Use the existing V7 provider's
+        // availability to set expectations for the compiled FP16 V7 routes.
+        auto fp16 = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
+                                         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 4, 256, 256, 128);
+        auto bf16       = fp16;
+        bf16.data_type  = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1;
+        const bool v7_built = check_nn_v7(bf16, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_V1, true);
+        const auto check_bf16_shape = [&](std::uint32_t id, int groups, int m, int n, int k) {
+            auto p = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, groups, m, n, k);
+            tuning_passed &= check_nn_v7(p, id, v7_built);
+            p.m.extent = m + 1;
+            tuning_passed &= check_nn_v7(p, id, false);
+            p.m.extent = m;
+            p.data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1;
+            tuning_passed &= check_nn_v7(p, id, false);
+        };
+        check_bf16_shape(6191, 64, 64, 2048, 4096);
+        check_bf16_shape(6196, 32, 128, 1024, 2048);
+        for(const auto id : {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_UNIFORM_V1,
+                             CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_PACKED_TAIL_V1,
+                             CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_SMALL_M_K32_V1,
+                             CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_SWIZZLE_NOSLC_V1,
+                             CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_TAIL256_V1,
+                             CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_LONG_K64_V1})
+        {
+            tuning_passed &= check_nn_v7(fp16, id, v7_built);
+            tuning_passed &= check_nn_v7(bf16, id, false);
+            auto ragged = fp16;
+            ragged.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+            tuning_passed &= check_nn_v7(ragged, id, false);
+            ragged.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1;
+            tuning_passed &= check_nn_v7(ragged, id, false);
+            auto nt = fp16;
+            nt.layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1;
+            tuning_passed &= check_nn_v7(nt, id, false);
+        }
+        const auto check_decode_bounds = [&](std::uint32_t id, int m, int n, int k) {
+            auto p = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
+                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 4, m, n, k);
+            tuning_passed &= check_nn_v7(p, id, v7_built);
+            auto edge = p;
+            edge.m.extent = m + 1;
+            tuning_passed &= check_nn_v7(edge, id, false);
+            edge = p;
+            edge.n.extent = n + 8;
+            tuning_passed &= check_nn_v7(edge, id, false);
+            edge = p;
+            edge.k.extent = k + 8;
+            tuning_passed &= check_nn_v7(edge, id, false);
+            edge = p;
+            edge.data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1;
+            tuning_passed &= check_nn_v7(edge, id, false);
+            edge = p;
+            edge.layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1;
+            tuning_passed &= check_nn_v7(edge, id, false);
+            edge = p;
+            edge.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+            tuning_passed &= check_nn_v7(edge, id, false);
+            edge.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1;
+            tuning_passed &= check_nn_v7(edge, id, false);
+        };
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_RECT_K16_W8_V1, 128, 256, 128);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_M64_K32_PGR4_V1, 64, 128, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_M128_K32_PGR4_V1, 128, 128, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_M64_K32_STEADY_V1, 64, 128, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_M128_K32_STEADY_V1, 128, 128, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_SMALL_M_K32_EXACT_V1, 64, 128, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_SMALL_M_PACKED_EPI_V1, 64, 128, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_COOP_K32_PACKED_V1, 64, 128, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_M128_PACKED_TAIL_V1, 128, 128, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_SPLITK_N64_MMAC_V1, 64, 64, 256);
+        check_decode_bounds(CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_COOP_DIRECT_V1, 4, 128, 256);
+        const auto long_k = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_LONG_K64_V1;
+        auto long_edge = fp16;
+        long_edge.m.extent = 255;
+        tuning_passed &= check_nn_v7(long_edge, long_k, false);
+        long_edge = fp16;
+        long_edge.k.extent = 144;
+        tuning_passed &= check_nn_v7(long_edge, long_k, false);
+
+        const auto coop_id = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_NN_COOP_K32_V1;
+        auto coop = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
+                                         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 4, 32, 1024, 2048);
+        auto bf_coop = coop;
+        bf_coop.data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1;
+        const bool coop_built = check_nn_v7(bf_coop, 6113, true);
+        tuning_passed &= check_nn_v7(coop, coop_id, coop_built);
+        tuning_passed &= check_nn_v7(bf_coop, coop_id, false);
+        auto coop_edge = coop;
+        coop_edge.m.extent = 65;
+        tuning_passed &= check_nn_v7(coop_edge, coop_id, false);
+        coop_edge = coop;
+        coop_edge.n.extent = 1032;
+        tuning_passed &= check_nn_v7(coop_edge, coop_id, false);
+        coop_edge = coop;
+        coop_edge.k.extent = 272;
+        tuning_passed &= check_nn_v7(coop_edge, coop_id, false);
+        coop_edge = coop;
+        coop_edge.layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1;
+        tuning_passed &= check_nn_v7(coop_edge, coop_id, false);
+        coop_edge = coop;
+        coop_edge.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+        tuning_passed &= check_nn_v7(coop_edge, coop_id, false);
+        coop_edge.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1;
+        tuning_passed &= check_nn_v7(coop_edge, coop_id, false);
+        fp16.m.extent = 63;
+        tuning_passed &= check_nn_v7(fp16, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_SMALL_M_K32_V1, v7_built);
+        tuning_passed &= check_nn_v7(fp16, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_PACKED_TAIL_V1, false);
+        const auto tail256 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_TAIL256_V1;
+        auto tail = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
+                                         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1, 8, 1, 1232, 1536);
+        tuning_passed &= check_nn_v7(tail, tail256, v7_built);
+        tail.n.extent = 1233;
+        tuning_passed &= check_nn_v7(tail, tail256, false);
+        tail.n.extent = 3072;
+        tail.k.extent = 1232;
+        tuning_passed &= check_nn_v7(tail, tail256, v7_built);
+        tail.k.extent = 1240;
+        tuning_passed &= check_nn_v7(tail, tail256, false);
+        fp16.n.extent = 1232;
+        tuning_passed &= check_nn_v7(fp16, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_FP16_NN_SMALL_M_K32_V1, false);
+
         std::size_t v2_count = 0;
         tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v2(nullptr, 0, &v2_count) == 0 && v2_count > 0;
         std::vector<std::uint32_t> v2_ids(v2_count);

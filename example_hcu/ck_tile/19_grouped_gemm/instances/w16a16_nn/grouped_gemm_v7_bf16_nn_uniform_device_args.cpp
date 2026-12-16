@@ -343,14 +343,14 @@ namespace {
 using ck_tile::address_space_enum;
 using ck_tile::safe_underlying_type_t;
 
-template <typename Geometry, typename AccTileType>
-struct PackedBf16Store
+template <typename Output, typename Geometry, typename AccTileType>
+struct PackedStore
 {
     using G           = Geometry;
     using AccTile     = AccTileType;
     using StoreVector = ck_tile::v7u_epi_detail::u32x4;
 
-    static constexpr unsigned RowBytes   = static_cast<unsigned>(G::kWaveTileN) * sizeof(ck_tile::bf16_t);
+    static constexpr unsigned RowBytes   = static_cast<unsigned>(G::kWaveTileN) * sizeof(Output);
     static constexpr unsigned RowPitch   = RowBytes + 16u;
     static constexpr unsigned SliceBytes = 16u * RowPitch;
     static_assert(G::kWaveTileN == 128 && G::kNTilesPerWave == 8);
@@ -365,7 +365,18 @@ struct PackedBf16Store
 
     CK_TILE_DEVICE static std::uint32_t pack(float first, float second)
     {
-        return __builtin_amdgcn_perm(rounded_bits(second), rounded_bits(first), 0x07060302);
+        if constexpr(std::is_same_v<Output, ck_tile::half_t>)
+        {
+            using Half2 = ck_tile::ext_vector_t<ck_tile::fp16_t, 2>;
+            return ck_tile::bit_cast<std::uint32_t>(
+                Half2{ck_tile::v7u_epi_detail::fp32_to<Output>(first),
+                      ck_tile::v7u_epi_detail::fp32_to<Output>(second)});
+        }
+        else
+        {
+            static_assert(std::is_same_v<Output, ck_tile::bf16_t>);
+            return __builtin_amdgcn_perm(rounded_bits(second), rounded_bits(first), 0x07060302);
+        }
     }
 
     CK_TILE_DEVICE static void store_tile(const ck_tile::V7UniformTileParams& p,
@@ -378,7 +389,7 @@ struct PackedBf16Store
         const unsigned write_base = slab + (lane & 15u) * RowPitch + (lane >> 4) * 4u;
         const index_t wave_row    = p.m_start + static_cast<index_t>(wave >> 1) * G::kWaveTileM;
         const index_t wave_col    = p.n_start + static_cast<index_t>(wave & 1u) * G::kWaveTileN;
-        auto* const out           = static_cast<ck_tile::bf16_t*>(p.d_ptr);
+        auto* const out           = static_cast<Output*>(p.d_ptr);
 
         // The CTA-wide wait releases the input ring before any wave reuses it.
         ck_tile::v7u::wait_all_buffer_data_arrived<true>(0);
@@ -431,11 +442,11 @@ struct PackedBf16Store
     }
 };
 
+template <typename DataType>
 struct GroupedGemmV7PackedTailKernel
 {
     using Row   = ck_tile::tensor_layout::gemm::RowMajor;
-    using Bf16  = ck_tile::bf16_t;
-    using Config = GemmConfigV7NnBf16;
+    using Config = GemmConfigV7Uniform<DataType, CK_TILE_PIPELINE_COMPUTE_V7>;
 
     using Shape256 = ck_tile::TileGemmShape<
         ck_tile::sequence<Config::M_Tile, Config::N_Tile, Config::K_Tile>,
@@ -458,8 +469,8 @@ struct GroupedGemmV7PackedTailKernel
                                                     Config::SupportsFastRowMajorB,
                                                     Config::SupportsFastColumnMajorA>;
 
-    using Problem256 = ck_tile::UniversalGemmPipelineProblem<Bf16,
-                                                             Bf16,
+    using Problem256 = ck_tile::UniversalGemmPipelineProblem<DataType,
+                                                             DataType,
                                                              float,
                                                              Shape256,
                                                              Traits,
@@ -477,8 +488,8 @@ struct GroupedGemmV7PackedTailKernel
         ck_tile::sequence<4, 2, 1>,
         ck_tile::sequence<16, 16, 16>>;
 
-    using Problem128 = ck_tile::UniversalGemmPipelineProblem<Bf16,
-                                                             Bf16,
+    using Problem128 = ck_tile::UniversalGemmPipelineProblem<DataType,
+                                                             DataType,
                                                              float,
                                                              Shape128,
                                                              Traits,
@@ -494,7 +505,7 @@ struct GroupedGemmV7PackedTailKernel
     using Pipeline256 = ck_tile::GemmPipelineV7Uniform<Problem256, ck_tile::V7UniformKind::NN>;
     using Pipeline128 = ck_tile::GemmPipelineV7PrefillTile<Problem128, 128, 256, false>;
     using Epilogue256 =
-        ck_tile::GroupedGemmV7UniformStoreEpilogue<Bf16, typename Pipeline256::AccTile>;
+        ck_tile::GroupedGemmV7UniformStoreEpilogue<DataType, typename Pipeline256::AccTile>;
     using Partitioner256 = ck_tile::GemmSpatiallyLocalTilePartitioner<Shape256, 1, 1>;
     using TransKernelArg =
         typename ck_tile::GroupedGemmKernel<Partitioner256, Pipeline256, Epilogue256>::TransKernelArg;
@@ -564,14 +575,14 @@ struct GroupedGemmV7PackedTailKernel
         {
             typename Pipeline256::AccTile acc;
             Pipeline256{}.run_tile(p, acc, nullptr);
-            PackedBf16Store<typename Pipeline256::G, typename Pipeline256::AccTile>::store_tile(p,
+            PackedStore<DataType, typename Pipeline256::G, typename Pipeline256::AccTile>::store_tile(p,
                                                                                               acc);
         }
         else
         {
             typename Pipeline128::AccTile acc;
             Pipeline128{}.run_tile(p, acc, nullptr);
-            PackedBf16Store<typename Pipeline128::G, typename Pipeline128::AccTile>::store_tile(p,
+            PackedStore<DataType, typename Pipeline128::G, typename Pipeline128::AccTile>::store_tile(p,
                                                                                               acc);
         }
     }
@@ -579,10 +590,10 @@ struct GroupedGemmV7PackedTailKernel
 
 } // namespace
 
-extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_packed_tail_device_args(
+template <typename DataType>
+static int launch_packed_tail(
     void* args,
     int groups,
-    std::uint32_t,
     hipStream_t stream,
     ck_tile::index_t tiles_256_per_group,
     ck_tile::index_t head_256_blocks,
@@ -597,13 +608,14 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_packed_tail_device_args(
         return -1;
     }
 
+    using Kernel = GroupedGemmV7PackedTailKernel<DataType>;
     const dim3 grid(static_cast<unsigned>(launch_slots));
-    const dim3 block(GroupedGemmV7PackedTailKernel::BlockSize());
+    const dim3 block(Kernel::BlockSize());
     const auto kernel = ck_tile::make_kernel<512, 1>(
-        GroupedGemmV7PackedTailKernel{},
+        Kernel{},
         grid,
         block,
-        GroupedGemmV7PackedTailKernel::GetSmemSize(),
+        Kernel::GetSmemSize(),
         ck_tile::cast_pointer_to_constant_address_space(args),
         groups,
         tiles_256_per_group,
@@ -611,5 +623,23 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_packed_tail_device_args(
         total_256_blocks);
     ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
     return 0;
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_packed_tail_device_args(
+    void* args, int groups, std::uint32_t, hipStream_t stream,
+    ck_tile::index_t tiles_per_group, ck_tile::index_t head, ck_tile::index_t total,
+    std::uint64_t launch_slots)
+{
+    return launch_packed_tail<ck_tile::bf16_t>(args, groups, stream, tiles_per_group,
+                                            head, total, launch_slots);
+}
+
+extern "C" int ck_tile_hcu_grouped_gemm_v7_fp16_nn_packed_tail_device_args(
+    void* args, int groups, std::uint32_t, hipStream_t stream,
+    ck_tile::index_t tiles_per_group, ck_tile::index_t head, ck_tile::index_t total,
+    std::uint64_t launch_slots)
+{
+    return launch_packed_tail<ck_tile::half_t>(args, groups, stream, tiles_per_group,
+                                            head, total, launch_slots);
 }
 } // namespace v7_tu_6

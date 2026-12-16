@@ -38,6 +38,10 @@ namespace ck_tile {
 
 namespace v7u_epi_detail {
 
+// A pipeline can put its per-wave output slabs in a retired LDS ring slot.
+template <typename Geometry>
+inline constexpr uint32_t kStoreOffset = 0;
+
 CK_TILE_DEVICE void ds_write_ele(uint32_t addr, uint16_t v)
 {
     asm volatile("ds_write_b16 %0, %1" ::"v"(addr), "v"((uint32_t)v) : "memory");
@@ -255,7 +259,7 @@ struct GroupedGemmV7SmallMStoreEpilogue
         if(!FullTile && p.m_start + wave_m_start >= p.m)
             return;
 
-        const uint32_t epi_base = (uint32_t)(wid * kSliceB);
+        const uint32_t epi_base = kStoreOffset<G> + (uint32_t)(wid * kSliceB);
         const uint32_t row_q    = (uint32_t)(lane & 15);
         const uint32_t row_xor  = (uint32_t)(lane & kRowXorMask);
         const uint32_t col_q    = (uint32_t)(lane >> 4);

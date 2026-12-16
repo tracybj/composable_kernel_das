@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
-"""Batch runner for all 1191 grouped GEMM shapes across bf16/int8 x NN/NT."""
+"""Batch runner for 1191 grouped GEMM shapes in BF16, FP16 and INT8 modes."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 MODE_SPECS: Dict[str, Dict[str, str]] = {
     "bf16_nn": {"dtype": "bf16", "layout": "NN", "output_dtype": "bf16", "scale": "none"},
+    "fp16_nn": {"dtype": "fp16", "layout": "NN", "output_dtype": "fp16", "scale": "none"},
     "bf16_nt": {"dtype": "bf16", "layout": "NT", "output_dtype": "bf16", "scale": "none"},
     "int8_nn": {"dtype": "int8", "layout": "NN", "output_dtype": "bf16", "scale": "rowcol"},
     "int8_nt": {"dtype": "int8", "layout": "NT", "output_dtype": "bf16", "scale": "rowcol"},

@@ -32,7 +32,7 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
     static constexpr unsigned kRowsPerRead = G::kWaveSize / kUnitsPerRow;
     static constexpr unsigned kReadsPerLane = 16 / kRowsPerRead;
     static constexpr unsigned kWaveColumns = G::kBlockN / G::kWaveTileN;
-    static constexpr unsigned kSlicesPerBatch = 2;
+    static constexpr unsigned kSlicesPerBatch = G::kMTilesPerWave % 2 == 0 ? 2 : 1;
     static_assert(16 % kRowsPerRead == 0 && G::kWaveSize % kUnitsPerRow == 0);
     static_assert(G::kMTilesPerWave % kSlicesPerBatch == 0);
     static_assert(kSlicesPerBatch * kSliceBytes * G::kWaves <=
@@ -46,13 +46,15 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
                                      v7u_epi_detail::rounded_bf16_bits(first), 0x07060302);
     }
 
+    // Cooperative 32-row tiles may have a partial last block and offset output.
+    template <bool Guarded = false>
     CK_TILE_DEVICE static void store_tile(const V7UniformTileParams& p,
                                           const AccTile& acc,
                                           void*)
     {
         const unsigned wave = threadIdx.x / G::kWaveSize;
         const unsigned lane = threadIdx.x % G::kWaveSize;
-        const unsigned slab = wave * kSlicesPerBatch * kSliceBytes;
+        const unsigned slab = v7u_epi_detail::kStoreOffset<G> + wave * kSlicesPerBatch * kSliceBytes;
         const unsigned write_base = slab + (lane % 16) * kRowPitch + (lane / 16) * 4;
         const index_t wave_row = p.m_start + static_cast<index_t>(wave / kWaveColumns) * G::kWaveTileM;
         const index_t wave_col = p.n_start + static_cast<index_t>(wave % kWaveColumns) * G::kWaveTileN;
@@ -109,9 +111,23 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
                         wave_row + (m + static_cast<index_t>(slice)) * 16 +
                         static_cast<index_t>(lane / kUnitsPerRow + kRowsPerRead * j);
                     const index_t column = wave_col + static_cast<index_t>(lane % kUnitsPerRow) * 8;
-                    auto* const dst = &out[row * p.d_stride + column];
-                    __builtin_memcpy(__builtin_assume_aligned(dst, kVectorBytes),
-                                     &contiguous, sizeof(contiguous));
+                    if constexpr(Guarded)
+                    {
+                        if(row >= p.m)
+                            continue;
+                        auto* const dst = &out[static_cast<long_index_t>(row) * p.d_stride + column];
+                        if((reinterpret_cast<uintptr_t>(dst) & (kVectorBytes - 1)) == 0)
+                            __builtin_memcpy(__builtin_assume_aligned(dst, kVectorBytes),
+                                             &contiguous, sizeof(contiguous));
+                        else
+                            __builtin_memcpy(dst, &contiguous, sizeof(contiguous));
+                    }
+                    else
+                    {
+                        auto* const dst = &out[row * p.d_stride + column];
+                        __builtin_memcpy(__builtin_assume_aligned(dst, kVectorBytes),
+                                         &contiguous, sizeof(contiguous));
+                    }
                 }
             }
         }
@@ -155,6 +171,131 @@ struct GroupedGemmV7TransposedBf16Epilogue
             asm volatile("global_store_short_d16_hi %0, %1, off offset:%2"
                          :: "v"(dst), "v"(bits), "n"(16 * sizeof(bf16_t) * n) : "memory");
         });
+    }
+};
+
+// Generalized packed FP16 RNE writeback supporting partial M tiles and optional ring barrier drain.
+template <typename G, typename AccTile, bool FullTile = false, bool DrainRing = true>
+struct GroupedGemmV7DecodePackedFp16Epilogue
+{
+    using ODataType = half_t;
+    using DsDataType = tuple<>;
+    using DsLayout = tuple<>;
+    using StoreVector = v7u_epi_detail::u32x4;
+    static constexpr index_t NumDTensor = 0;
+    static constexpr auto MemoryOperation = memory_operation_enum::set;
+
+    static constexpr unsigned kVectorBytes = 16;
+    static constexpr unsigned kRowBytes = static_cast<unsigned>(G::kWaveTileN) * sizeof(half_t);
+    static constexpr unsigned kRowPitch = kRowBytes + kVectorBytes;
+    static constexpr unsigned kSliceBytes = 16 * kRowPitch;
+    static constexpr unsigned kUnitsPerRow = kRowBytes / kVectorBytes;
+    static constexpr unsigned kRowsPerRead = static_cast<unsigned>(G::kWaveSize) / kUnitsPerRow;
+    static constexpr unsigned kReadsPerLane = 16 / kRowsPerRead;
+    static constexpr unsigned kWaveColumns = static_cast<unsigned>(G::kBlockN / G::kWaveTileN);
+    static constexpr unsigned kSlicesPerBatch =
+        (G::kMTilesPerWave % 2 == 0 &&
+         2u * kSliceBytes * static_cast<unsigned>(G::kWaves) <= static_cast<unsigned>(G::kLdsBytes))
+            ? 2u
+            : 1u;
+    static_assert(16 % kRowsPerRead == 0 && G::kWaveSize % kUnitsPerRow == 0);
+    static_assert(G::kMTilesPerWave % kSlicesPerBatch == 0);
+    static_assert(kSlicesPerBatch * kSliceBytes * static_cast<unsigned>(G::kWaves) <=
+                  static_cast<unsigned>(G::kLdsBytes));
+
+    CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return 0; }
+
+    CK_TILE_DEVICE static uint32_t pack(float first, float second)
+    {
+        const uint16_t lo = bit_cast<uint16_t>(__float2half(first));
+        const uint16_t hi = bit_cast<uint16_t>(__float2half(second));
+        return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    }
+
+    CK_TILE_DEVICE static void store_tile(const V7UniformTileParams& p,
+                                          const AccTile& acc,
+                                          void*)
+    {
+        if constexpr(DrainRing)
+        {
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n\ts_barrier\n" ::: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        const unsigned wave = threadIdx.x / G::kWaveSize;
+        const unsigned lane = threadIdx.x % G::kWaveSize;
+        const index_t wave_row = p.m_start + static_cast<index_t>(wave / kWaveColumns) * G::kWaveTileM;
+        if(!FullTile && wave_row >= p.m)
+            return;
+
+        const unsigned slab = v7u_epi_detail::kStoreOffset<G> + wave * kSlicesPerBatch * kSliceBytes;
+        const unsigned write_base = slab + (lane % 16) * kRowPitch + (lane / 16) * 4;
+        const index_t wave_col = p.n_start + static_cast<index_t>(wave % kWaveColumns) * G::kWaveTileN;
+        auto* const out = static_cast<half_t*>(p.d_ptr);
+
+#pragma unroll
+        for(index_t m = 0; m < G::kMTilesPerWave; m += kSlicesPerBatch)
+        {
+            if(!FullTile && wave_row + m * 16 >= p.m)
+                break;
+
+#pragma unroll
+            for(unsigned slice = 0; slice < kSlicesPerBatch; ++slice)
+            {
+#pragma unroll
+                for(index_t n = 0; n < G::kNTilesPerWave; ++n)
+                {
+                    const auto values = acc.v[(m + slice) * G::kNTilesPerWave + n];
+                    const uint32_t first = pack(values[0], values[1]);
+                    const uint32_t second = pack(values[2], values[3]);
+                    const unsigned addr =
+                        write_base + slice * kSliceBytes + static_cast<unsigned>(n) * 32;
+                    asm volatile("ds_write2_b32 %0, %1, %2 offset1:4"
+                                 ::"v"(addr), "v"(first), "v"(second) : "memory");
+                }
+            }
+            v7u::wait_lds_data_arrived<false>(0);
+
+            StoreVector segments[kSlicesPerBatch][kReadsPerLane];
+#pragma unroll
+            for(unsigned slice = 0; slice < kSlicesPerBatch; ++slice)
+            {
+#pragma unroll
+                for(unsigned j = 0; j < kReadsPerLane; ++j)
+                {
+                    const unsigned row = lane / kUnitsPerRow + kRowsPerRead * j;
+                    const unsigned column = lane % kUnitsPerRow;
+                    segments[slice][j] = v7u_epi_detail::ds_read_b128(
+                        slab + slice * kSliceBytes + row * kRowPitch + column * kVectorBytes);
+                }
+            }
+            v7u::wait_lds_data_arrived<false>(0);
+#pragma unroll
+            for(unsigned slice = 0; slice < kSlicesPerBatch; ++slice)
+            {
+#pragma unroll
+                for(unsigned j = 0; j < kReadsPerLane; ++j)
+                {
+                    const auto v = segments[slice][j];
+                    const StoreVector contiguous{
+                        static_cast<int32_t>(__builtin_amdgcn_perm(v[1], v[0], 0x05040100)),
+                        static_cast<int32_t>(__builtin_amdgcn_perm(v[3], v[2], 0x05040100)),
+                        static_cast<int32_t>(__builtin_amdgcn_perm(v[1], v[0], 0x07060302)),
+                        static_cast<int32_t>(__builtin_amdgcn_perm(v[3], v[2], 0x07060302))};
+                    const index_t row =
+                        wave_row + (m + static_cast<index_t>(slice)) * 16 +
+                        static_cast<index_t>(lane / kUnitsPerRow + kRowsPerRead * j);
+                    const index_t column = wave_col + static_cast<index_t>(lane % kUnitsPerRow) * 8;
+                    if(FullTile || row < p.m)
+                    {
+                        auto* const dst = &out[row * p.d_stride + column];
+                        __builtin_memcpy(__builtin_assume_aligned(dst, kVectorBytes),
+                                         &contiguous, sizeof(contiguous));
+                    }
+                }
+            }
+        }
     }
 };
 

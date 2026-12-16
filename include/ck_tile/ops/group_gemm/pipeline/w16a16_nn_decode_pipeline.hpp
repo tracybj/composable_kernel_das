@@ -82,10 +82,20 @@ CK_TILE_DEVICE void wait_operand(Bf16x8& value)
 
 // Volatile MMAC and tied outputs keep the intended issue/read/wait/compute
 // order visible to LLVM, including the ordering between adjacent iterations.
+template <typename DataType = bf16_t>
 CK_TILE_DEVICE void mmac(F32x4& c, const Bf16x4& a, const Bf16x4& b)
 {
-    asm volatile("v_mmac_f32_16x16x16_bf16 %0, %1, %2, %0\n"
-                 : "+v"(c) : "v"(a), "v"(b) : "memory");
+    if constexpr(std::is_same_v<DataType, half_t>)
+    {
+        asm volatile("v_mmac_f32_16x16x16_f16 %0, %1, %2, %0\n"
+                     : "+v"(c) : "v"(a), "v"(b) : "memory");
+    }
+    else
+    {
+        static_assert(std::is_same_v<DataType, bf16_t>);
+        asm volatile("v_mmac_f32_16x16x16_bf16 %0, %1, %2, %0\n"
+                     : "+v"(c) : "v"(a), "v"(b) : "memory");
+    }
 }
 
 template<int Rows>
@@ -620,7 +630,7 @@ CK_TILE_DEVICE void read_half(HalfOperands<Rows, BlockK, Depth, Waves>& operand,
     });
 }
 
-template<int Rows, int BlockK, int Depth, int Waves = 4>
+template<int Rows, int BlockK, int Depth, int Waves = 4, typename DataType = bf16_t>
 CK_TILE_DEVICE void calculate_half(const HalfOperands<Rows, BlockK, Depth, Waves>& operand,
     F32x4 (&c)[Geometry<Rows, BlockK, Depth, Waves>::MFragments]
                [Geometry<Rows, BlockK, Depth, Waves>::NFragments])
@@ -633,13 +643,13 @@ CK_TILE_DEVICE void calculate_half(const HalfOperands<Rows, BlockK, Depth, Waves
             const auto b = operand.b[r];
             const Bf16x4 b0{b[0], b[1], b[2], b[3]};
             const Bf16x4 b1{b[4], b[5], b[6], b[7]};
-            mmac(c[m][2 * r], operand.a[m], b0);
-            mmac(c[m][2 * r + 1], operand.a[m], b1);
+            mmac<DataType>(c[m][2 * r], operand.a[m], b0);
+            mmac<DataType>(c[m][2 * r + 1], operand.a[m], b1);
         });
     });
 }
 
-template<int Rows, int BlockK, int Depth, int Waves = 4>
+template<int Rows, int BlockK, int Depth, int Waves = 4, typename DataType = bf16_t>
 CK_TILE_DEVICE void calculate(const Operands<Rows, BlockK, Depth, Waves>& operand,
     F32x4 (&c)[Geometry<Rows, BlockK, Depth, Waves>::MFragments]
                [Geometry<Rows, BlockK, Depth, Waves>::NFragments])
@@ -654,14 +664,26 @@ CK_TILE_DEVICE void calculate(const Operands<Rows, BlockK, Depth, Waves>& operan
                 const auto b = operand.b[h][r];
                 const Bf16x4 b0{b[0], b[1], b[2], b[3]};
                 const Bf16x4 b1{b[4], b[5], b[6], b[7]};
-                mmac(c[m][2 * r], operand.a[h][m], b0);
-                mmac(c[m][2 * r + 1], operand.a[h][m], b1);
+                mmac<DataType>(c[m][2 * r], operand.a[h][m], b0);
+                mmac<DataType>(c[m][2 * r + 1], operand.a[h][m], b1);
             });
         });
     });
 }
 
-template<int Rows, int BlockK, int Depth, int Waves = 4>
+template <typename DataType>
+CK_TILE_DEVICE uint16_t pack_output(float value)
+{
+    if constexpr(std::is_same_v<DataType, half_t>)
+        return bit_cast<uint16_t>(__float2half(value));
+    else
+    {
+        static_assert(std::is_same_v<DataType, bf16_t>);
+        return to_bf16(value);
+    }
+}
+
+template<int Rows, int BlockK, int Depth, int Waves = 4, typename DataType = bf16_t>
 CK_TILE_DEVICE void store(const Params& p,
     F32x4 (&c)[Geometry<Rows, BlockK, Depth, Waves>::MFragments]
                [Geometry<Rows, BlockK, Depth, Waves>::NFragments], uint32_t lane, int wave)
@@ -681,7 +703,7 @@ CK_TILE_DEVICE void store(const Params& p,
                 const uint32_t byte = (q + (uint32_t)((e / 4) * 16 + (e % 4) * 4)) * 2u;
                 const uint32_t address = base + row_lane * 64u +
                     (((byte >> 4) ^ (row_lane & 3u)) << 4) + (byte & 15u);
-                const uint32_t value = to_bf16(c[m][2 * r + e / 4][e % 4]);
+                const uint32_t value = pack_output<DataType>(c[m][2 * r + e / 4][e % 4]);
                 asm volatile("ds_write_b16 %0, %1\n" :: "v"(address), "v"(value) : "memory");
             });
             asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
@@ -699,7 +721,7 @@ CK_TILE_DEVICE void store(const Params& p,
     });
 }
 
-template<int Rows, int BlockK, int Depth, int Waves = 4>
+template<int Rows, int BlockK, int Depth, int Waves = 4, typename DataType = bf16_t>
 CK_TILE_DEVICE void store_batched(const Params& p,
     F32x4 (&c)[Geometry<Rows, BlockK, Depth, Waves>::MFragments]
                [Geometry<Rows, BlockK, Depth, Waves>::NFragments], uint32_t lane, int wave)
@@ -719,7 +741,7 @@ CK_TILE_DEVICE void store_batched(const Params& p,
                 const uint32_t byte = (q + (uint32_t)((e / 4) * 16 + (e % 4) * 4)) * 2u;
                 const uint32_t address = base + r * 1024u + row_lane * 64u +
                     (((byte >> 4) ^ (row_lane & 3u)) << 4) + (byte & 15u);
-                const uint32_t value = to_bf16(c[m][2 * r + e / 4][e % 4]);
+                const uint32_t value = pack_output<DataType>(c[m][2 * r + e / 4][e % 4]);
                 asm volatile("ds_write_b16 %0, %1\n" :: "v"(address), "v"(value) : "memory");
             });
         });
@@ -747,7 +769,7 @@ CK_TILE_DEVICE void store_batched(const Params& p,
     });
 }
 
-template<int Rows, int BlockK, int Depth, int Waves = 4>
+template<int Rows, int BlockK, int Depth, int Waves = 4, typename DataType = bf16_t>
 CK_TILE_DEVICE void store_direct(const Params& p,
     F32x4 (&c)[Geometry<Rows, BlockK, Depth, Waves>::MFragments]
                [Geometry<Rows, BlockK, Depth, Waves>::NFragments], uint32_t lane, int wave)
@@ -768,11 +790,98 @@ CK_TILE_DEVICE void store_direct(const Params& p,
                 static_for<0, 8, 1>{}([&](auto ei) {
                     constexpr int e = decltype(ei)::value;
                     const uint32_t col = r * 32u + q + (uint32_t)((e / 4) * 16 + (e % 4) * 4);
-                    dst_row[col] = to_bf16(c[m][2 * r + e / 4][e % 4]);
+                    dst_row[col] = pack_output<DataType>(c[m][2 * r + e / 4][e % 4]);
                 });
             });
         }
     });
+}
+
+template <typename DataType>
+CK_TILE_DEVICE uint32_t pack_output2(float first, float second)
+{
+    return static_cast<uint32_t>(pack_output<DataType>(first)) |
+           (static_cast<uint32_t>(pack_output<DataType>(second)) << 16);
+}
+
+template<int Rows, int BlockK, int Depth, int Waves = 4, typename DataType = bf16_t>
+CK_TILE_DEVICE void store_packed(const Params& p,
+    F32x4 (&c)[Geometry<Rows, BlockK, Depth, Waves>::MFragments]
+               [Geometry<Rows, BlockK, Depth, Waves>::NFragments], uint32_t lane, int wave)
+{
+    using G = Geometry<Rows, BlockK, Depth, Waves>;
+    constexpr unsigned kRowBytes = static_cast<unsigned>(G::WaveN) * 2u;
+    constexpr unsigned kRowPitch = kRowBytes + 16u;
+    constexpr unsigned kSliceBytes = 16u * kRowPitch;
+    constexpr unsigned kUnitsPerRow = kRowBytes / 16u;
+    constexpr unsigned kRowsPerRead = 64u / kUnitsPerRow;
+    constexpr unsigned kReadsPerLane = 16u / kRowsPerRead;
+    static_assert(G::MFragments * kSliceBytes * Waves <= static_cast<unsigned>(G::LdsBytes));
+
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n\ts_barrier\n" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+
+    const uint32_t wave_m = (uint32_t)wave / G::NGroups;
+    const uint32_t wave_n = (uint32_t)wave % G::NGroups;
+    const uint32_t slab = (uint32_t)wave * G::MFragments * kSliceBytes;
+    const uint32_t write_base = slab + (lane & 15u) * kRowPitch + (lane >> 4) * 4u;
+
+#pragma unroll
+    for(int m = 0; m < G::MFragments; ++m)
+    {
+#pragma unroll
+        for(int n = 0; n < G::NFragments; ++n)
+        {
+            const auto values = c[m][n];
+            const uint32_t first = pack_output2<DataType>(values[0], values[1]);
+            const uint32_t second = pack_output2<DataType>(values[2], values[3]);
+            const uint32_t addr =
+                write_base + static_cast<uint32_t>(m) * kSliceBytes + static_cast<uint32_t>(n) * 32u;
+            asm volatile("ds_write2_b32 %0, %1, %2 offset1:4\n"
+                         :: "v"(addr), "v"(first), "v"(second) : "memory");
+        }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+
+    U32x4 segments[G::MFragments][kReadsPerLane];
+#pragma unroll
+    for(int m = 0; m < G::MFragments; ++m)
+    {
+#pragma unroll
+        for(unsigned j = 0; j < kReadsPerLane; ++j)
+        {
+            const uint32_t row = lane / kUnitsPerRow + kRowsPerRead * j;
+            const uint32_t col = lane % kUnitsPerRow;
+            const uint32_t addr =
+                slab + static_cast<uint32_t>(m) * kSliceBytes + row * kRowPitch + col * 16u;
+            asm volatile("ds_read_b128 %0, %1\n" : "=v"(segments[m][j]) : "v"(addr) : "memory");
+        }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+
+#pragma unroll
+    for(int m = 0; m < G::MFragments; ++m)
+    {
+#pragma unroll
+        for(unsigned j = 0; j < kReadsPerLane; ++j)
+        {
+            const U32x4 v = segments[m][j];
+            const U32x4 contiguous{
+                __builtin_amdgcn_perm(v[1], v[0], 0x05040100),
+                __builtin_amdgcn_perm(v[3], v[2], 0x05040100),
+                __builtin_amdgcn_perm(v[1], v[0], 0x07060302),
+                __builtin_amdgcn_perm(v[3], v[2], 0x07060302)};
+            const uint32_t output_m =
+                wave_m * G::WaveM + static_cast<uint32_t>(m) * 16u + (lane / kUnitsPerRow + kRowsPerRead * j);
+            if(output_m < (uint32_t)p.m)
+            {
+                auto* const dst = p.c + (int64_t)output_m * p.ldc + p.n0 +
+                                  wave_n * G::WaveN + (lane % kUnitsPerRow) * 8u;
+                __builtin_memcpy(__builtin_assume_aligned(dst, 16), &contiguous, sizeof(contiguous));
+            }
+        }
+    }
 }
 
 template<int Rows, int BlockK, int Depth, int Pending, int Waves = 4>
@@ -799,7 +908,10 @@ CK_TILE_DEVICE uint32_t fast_a_srd_stride(uint32_t pitch_bytes)
     return p2 > 8192u ? 8192u : p2;
 }
 
-template<int Rows, int BlockK, int Depth, bool SlcA = true, bool SlcB = false, int Waves = 4, bool DirectStore = false, int FixedStages = 0, int FixedLda = 0, int FixedLdb = 0>
+template<int Rows, int BlockK, int Depth, bool SlcA = true, bool SlcB = false,
+         int Waves = 4, bool DirectStore = false, int FixedStages = 0, int FixedLda = 0,
+         int FixedLdb = 0, typename DataType = bf16_t, bool PackedStore = false,
+         typename StorePolicy = void>
 CK_TILE_DEVICE void run(const Params& p)
 {
     using G = Geometry<Rows, BlockK, Depth, Waves>;
@@ -873,9 +985,9 @@ CK_TILE_DEVICE void run(const Params& p)
                 constexpr int op1 = (2 * j + 1) % 3;
                 constexpr int op2 = (2 * j + 2) % 3;
                 read_half<Rows, BlockK, Depth, (j + 1) % Depth, 0, Waves>(half_op[op2], lane, wave);
-                calculate_half<Rows, BlockK, Depth, Waves>(half_op[op0], c);
+                calculate_half<Rows, BlockK, Depth, Waves, DataType>(half_op[op0], c);
                 read_half<Rows, BlockK, Depth, (j + 1) % Depth, 1, Waves>(half_op[op0], lane, wave);
-                calculate_half<Rows, BlockK, Depth, Waves>(half_op[op1], c);
+                calculate_half<Rows, BlockK, Depth, Waves, DataType>(half_op[op1], c);
                 ready<Rows, BlockK, Depth, Depth - 2, Waves>(wave);
                 asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier\n" ::: "memory");
                 prefetch<Rows, BlockK, Depth, (j + 1) % Depth, SlcA, SlcB, Waves>(a_srd, a_pair, b_srd,
@@ -889,9 +1001,9 @@ CK_TILE_DEVICE void run(const Params& p)
             constexpr int op1 = (2 * j + 1) % 3;
             constexpr int op2 = (2 * j + 2) % 3;
             read_half<Rows, BlockK, Depth, (j + 1) % Depth, 0, Waves>(half_op[op2], lane, wave);
-            calculate_half<Rows, BlockK, Depth, Waves>(half_op[op0], c);
+            calculate_half<Rows, BlockK, Depth, Waves, DataType>(half_op[op0], c);
             read_half<Rows, BlockK, Depth, (j + 1) % Depth, 1, Waves>(half_op[op0], lane, wave);
-            calculate_half<Rows, BlockK, Depth, Waves>(half_op[op1], c);
+            calculate_half<Rows, BlockK, Depth, Waves, DataType>(half_op[op1], c);
             if constexpr(t + 2 < FixedStages)
             {
                 constexpr int remaining = FixedStages - t - 3;
@@ -906,14 +1018,18 @@ CK_TILE_DEVICE void run(const Params& p)
                     b_offset, wave, ldb, (t + Depth + 1) * BlockK);
         });
         constexpr int last_j = FixedStages - kTailBase - 1;
-        calculate_half<Rows, BlockK, Depth, Waves>(half_op[(2 * last_j) % 3], c);
-        calculate_half<Rows, BlockK, Depth, Waves>(half_op[(2 * last_j + 1) % 3], c);
-        if constexpr(DirectStore)
-            store_direct<Rows, BlockK, Depth, Waves>(p, c, lane, wave);
+        calculate_half<Rows, BlockK, Depth, Waves, DataType>(half_op[(2 * last_j) % 3], c);
+        calculate_half<Rows, BlockK, Depth, Waves, DataType>(half_op[(2 * last_j + 1) % 3], c);
+        if constexpr(!std::is_void_v<StorePolicy>)
+            StorePolicy::write(p, c, lane, wave);
+        else if constexpr(PackedStore)
+            store_packed<Rows, BlockK, Depth, Waves, DataType>(p, c, lane, wave);
+        else if constexpr(DirectStore)
+            store_direct<Rows, BlockK, Depth, Waves, DataType>(p, c, lane, wave);
         else if constexpr(FixedStages == 24 && (Depth == 4 || Depth == 5 || Depth == 6) && Waves == 4)
-            store_batched<Rows, BlockK, Depth, Waves>(p, c, lane, wave);
+            store_batched<Rows, BlockK, Depth, Waves, DataType>(p, c, lane, wave);
         else
-            store<Rows, BlockK, Depth, Waves>(p, c, lane, wave);
+            store<Rows, BlockK, Depth, Waves, DataType>(p, c, lane, wave);
         return;
     }
     Operands<Rows, BlockK, Depth, Waves> operand[3];
@@ -938,7 +1054,7 @@ CK_TILE_DEVICE void run(const Params& p)
                 read<Rows, BlockK, Depth, (j + 2) % Depth, Waves>(operand[(j + 2) % 3], lane, wave);
                 prefetch<Rows, BlockK, Depth, (j + 1) % Depth, SlcA, SlcB, Waves>(a_srd, a_pair, b_srd,
                     b_offset, wave, ldb, (base + j + Depth + 1) * BlockK);
-                calculate<Rows, BlockK, Depth, Waves>(operand[j % 3], c);
+                calculate<Rows, BlockK, Depth, Waves, DataType>(operand[j % 3], c);
             });
         }
         static_for<0, FixedStages - kTailBase, 1>{}([&](auto si) {
@@ -960,7 +1076,7 @@ CK_TILE_DEVICE void run(const Params& p)
             if constexpr(t + Depth + 1 < FixedStages)
                 prefetch<Rows, BlockK, Depth, (j + 1) % Depth, SlcA, SlcB, Waves>(a_srd, a_pair, b_srd,
                     b_offset, wave, ldb, (t + Depth + 1) * BlockK);
-            calculate<Rows, BlockK, Depth, Waves>(operand[j % 3], c);
+            calculate<Rows, BlockK, Depth, Waves, DataType>(operand[j % 3], c);
         });
     }
     else
@@ -976,7 +1092,7 @@ CK_TILE_DEVICE void run(const Params& p)
                 read<Rows, BlockK, Depth, (j + 2) % Depth, Waves>(operand[(j + 2) % 3], lane, wave);
                 prefetch<Rows, BlockK, Depth, (j + 1) % Depth, SlcA, SlcB, Waves>(a_srd, a_pair, b_srd,
                     b_offset, wave, ldb, (base + j + Depth + 1) * BlockK);
-                calculate<Rows, BlockK, Depth, Waves>(operand[j % 3], c);
+                calculate<Rows, BlockK, Depth, Waves, DataType>(operand[j % 3], c);
             });
         }
         // Tail is bounded by Cycle+Depth. Publish only real stages, never an OOB
@@ -1002,16 +1118,20 @@ CK_TILE_DEVICE void run(const Params& p)
                 if(t + Depth + 1 < stages)
                     prefetch<Rows, BlockK, Depth, (j + 1) % Depth, SlcA, SlcB, Waves>(a_srd, a_pair, b_srd,
                         b_offset, wave, ldb, (t + Depth + 1) * BlockK);
-                calculate<Rows, BlockK, Depth, Waves>(operand[j % 3], c);
+                calculate<Rows, BlockK, Depth, Waves, DataType>(operand[j % 3], c);
             }
         });
     }
-    if constexpr(DirectStore)
-        store_direct<Rows, BlockK, Depth, Waves>(p, c, lane, wave);
+    if constexpr(!std::is_void_v<StorePolicy>)
+        StorePolicy::write(p, c, lane, wave);
+    else if constexpr(PackedStore)
+        store_packed<Rows, BlockK, Depth, Waves, DataType>(p, c, lane, wave);
+    else if constexpr(DirectStore)
+        store_direct<Rows, BlockK, Depth, Waves, DataType>(p, c, lane, wave);
     else if constexpr(Rows == 4 && FixedStages == 24 && Depth == 4 && Waves == 4)
-        store_batched<Rows, BlockK, Depth, Waves>(p, c, lane, wave);
+        store_batched<Rows, BlockK, Depth, Waves, DataType>(p, c, lane, wave);
     else
-        store<Rows, BlockK, Depth, Waves>(p, c, lane, wave);
+        store<Rows, BlockK, Depth, Waves, DataType>(p, c, lane, wave);
 }
 } // namespace decode_nn_cooperative
 } // namespace ck_tile

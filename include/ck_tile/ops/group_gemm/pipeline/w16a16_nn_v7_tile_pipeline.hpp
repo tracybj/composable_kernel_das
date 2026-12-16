@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_uniform.hpp"
+#include "ck_tile/ops/group_gemm/epilogue/w16a16_nn_v7_epilogue.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_pipeline_common.hpp"
 
 #include <cstdint>
@@ -53,14 +54,14 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
     {
         // The pragma-unrolled loop body is written out for bank 0 so the MMAC
         // burst starts with a `s_setprio 3` as in the reference kernel.
-        acc.v[0] = v7u::mmac_bf16(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
+        acc.v[0] = v7u::mmac_w16<ADataType>(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
         v7u::set_prio<3>();
 #pragma unroll
         for(index_t i = 1; i < G::kMmacPerStage; ++i)
         {
             const index_t m = i / G::kNTilesPerWave;
             const index_t n = i % G::kNTilesPerWave;
-            acc.v[i]       = v7u::mmac_bf16(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
+            acc.v[i]       = v7u::mmac_w16<ADataType>(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
         }
         v7u::set_prio<1>();
     }
@@ -567,14 +568,14 @@ struct GemmPipelineV7PrefillTile
     {
         // The pragma-unrolled loop body is written out for bank 0 so the MMAC
         // burst starts with a `s_setprio 3` as in the reference kernel.
-        acc.v[0] = v7u::mmac_bf16(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
+        acc.v[0] = v7u::mmac_w16<ADataType>(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
         v7u::set_prio<3>();
 #pragma unroll
         for(index_t i = 1; i < G::kMmacPerStage; ++i)
         {
             const index_t m = i / G::kNTilesPerWave;
             const index_t n = i % G::kNTilesPerWave;
-            acc.v[i]       = v7u::mmac_bf16(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
+            acc.v[i]       = v7u::mmac_w16<ADataType>(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
         }
         v7u::set_prio<1>();
     }
@@ -984,10 +985,7 @@ union alignas(16) stage16_t
 };
 static_assert(sizeof(stage16_t) == 16, "16 B operand staging unit");
 
-CK_TILE_DEVICE vec4_fp32 mmac_bf16(vec4_bf16 a, vec4_bf16 b, vec4_fp32 c)
-{
-    return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
-}
+
 
 template <int Prio>
 CK_TILE_DEVICE void set_prio()
@@ -1165,19 +1163,6 @@ struct GroupedGemmV7WaspNnStoreEpilogue
 
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return 0; }
 
-    CK_TILE_DEVICE static bf16_t float_to_bf16_rne(float f)
-    {
-        union
-        {
-            float    fp32;
-            uint32_t u32;
-        } u = {f};
-        u.u32 += 0x7fffu + ((u.u32 >> 16) & 1u);
-        bf16_t r;
-        *reinterpret_cast<uint16_t*>(&r) = (uint16_t)(u.u32 >> 16);
-        return r;
-    }
-
     CK_TILE_DEVICE static void store_tile(const V7UniformTileParams& p,
                                           const AccTile& acc,
                                           void* smem)
@@ -1217,7 +1202,7 @@ struct GroupedGemmV7WaspNnStoreEpilogue
                     const uint32_t byte = (col_q + (uint32_t)(nF * 16 + 4 * c)) * (uint32_t)kE;
                     const uint32_t addr = epi_base + row_q * (uint32_t)kRowB +
                                           (((byte >> 4) ^ row_xor) << 4) + (byte & 15u);
-                    const Element_O val = float_to_bf16_rne(acc.v[idx][c]);
+                    const Element_O val = v7u_epi_detail::fp32_to<Element_O>(acc.v[idx][c]);
                     const uint16_t bits = *reinterpret_cast<const uint16_t*>(&val);
                     asm volatile("ds_write_b16 %0, %1" ::"v"(addr), "v"((uint32_t)bits) : "memory");
                 }
@@ -1286,7 +1271,7 @@ struct GemmPipelineV7WaspNn
             static_for<0, 8, 1>{}([&](auto r) {
                 static_for<0, 2, 1>{}([&](auto ns) {
                     constexpr index_t acc_idx = m.value * 16 + r.value * 2 + ns.value;
-                    acc.v[acc_idx] = v7_wasp_nn_detail::mmac_bf16(
+                    acc.v[acc_idx] = v7u::mmac_w16<ADataType>(
                         a_half[m.value].frag[Odd4], b_sub[r.value].frag[ns.value], acc.v[acc_idx]);
                 });
             });
@@ -1299,24 +1284,24 @@ struct GemmPipelineV7WaspNn
         AccTile& acc)
     {
         using namespace v7_wasp_nn_detail;
-        acc.v[0] = mmac_bf16(a_half[0].frag[0], b_pair[0][0].frag[0], acc.v[0]);
+        acc.v[0] = v7u::mmac_w16<ADataType>(a_half[0].frag[0], b_pair[0][0].frag[0], acc.v[0]);
         if constexpr(kSetPrio > 0)
         {
             set_prio<kSetPrio>();
         }
-        acc.v[1] = mmac_bf16(a_half[0].frag[0], b_pair[0][0].frag[1], acc.v[1]);
+        acc.v[1] = v7u::mmac_w16<ADataType>(a_half[0].frag[0], b_pair[0][0].frag[1], acc.v[1]);
         static_for<1, 8, 1>{}([&](auto r) {
             static_for<0, 2, 1>{}([&](auto ns) {
                 constexpr index_t acc_idx = r.value * 2 + ns.value;
                 acc.v[acc_idx] =
-                    mmac_bf16(a_half[0].frag[0], b_pair[0][r.value].frag[ns.value], acc.v[acc_idx]);
+                    v7u::mmac_w16<ADataType>(a_half[0].frag[0], b_pair[0][r.value].frag[ns.value], acc.v[acc_idx]);
             });
         });
         static_for<0, 8, 1>{}([&](auto r) {
             static_for<0, 2, 1>{}([&](auto ns) {
                 constexpr index_t acc_idx = 16 + r.value * 2 + ns.value;
                 acc.v[acc_idx] =
-                    mmac_bf16(a_half[1].frag[0], b_pair[0][r.value].frag[ns.value], acc.v[acc_idx]);
+                    v7u::mmac_w16<ADataType>(a_half[1].frag[0], b_pair[0][r.value].frag[ns.value], acc.v[acc_idx]);
             });
         });
         mmac32_half_sub<1>(a_half, b_pair[1], acc);
