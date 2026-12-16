@@ -142,7 +142,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--init",
-        default="rand",
+        default="fast",
         choices=["rand", "fast", "zero"],
         help="Input init method: rand (CPU mt19937 random, default), fast (GPU non-zero +/-0.25 or +/-1), zero (all zeros via hipMemsetAsync)",
     )
