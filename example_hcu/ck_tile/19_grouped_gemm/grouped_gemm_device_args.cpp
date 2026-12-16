@@ -913,7 +913,9 @@ ck_tile::GroupedGemmSelection select_bf16_nn_prefill(
 }
 #endif
 
-bool supports_fp16_nn_v7(const ck_tile::GroupedGemmProblem& p, InstanceId id)
+// Check the common contract before computing any grid sizes, for both default
+// selection and explicit candidate probes.
+bool supports_fp16_nn_v7_problem(const ck_tile::GroupedGemmProblem& p)
 {
     using Dim = ck_tile::GroupedGemmDimensionKind;
     constexpr auto limit = std::int64_t{2147483647};
@@ -927,6 +929,12 @@ bool supports_fp16_nn_v7(const ck_tile::GroupedGemmProblem& p, InstanceId id)
        k < 64 || k > limit / 2 || m > limit / (2 * k) || n > limit / (2 * k) ||
        m > limit / n)
         return false;
+    return true;
+}
+
+bool supports_fp16_nn_v7_instance(const ck_tile::GroupedGemmProblem& p, InstanceId id)
+{
+    const auto m = p.m.extent, n = p.n.extent, k = p.k.extent;
     if(id == InstanceId::fp16_nn_m16_nwaves_k16 || id == InstanceId::fp16_nn_m16_compact_k16)
         return m <= 16 && n == 2048 && k == 512;
     if(id == InstanceId::fp16_nn_m16_prime_b || id == InstanceId::fp16_nn_m16_triple_a ||
@@ -1071,9 +1079,262 @@ bool supports_fp16_nn_v7(const ck_tile::GroupedGemmProblem& p, InstanceId id)
            ck_tile::grouped_gemm_v7_tile_bound(p) <= ck_tile::kGroupedGemmV7MaxTiles;
 }
 
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
+InstanceId select_fp16_nn_prefill(const ck_tile::GroupedGemmProblem& p)
+{
+    const auto m = p.m.extent, n = p.n.extent, k = p.k.extent;
+    if(k % 64 == 0 && (k >= 8192 || n == 256))
+        return InstanceId::v7_fp16_nn_long_k64;
+
+    // Switch the tile walk for large B panels. The intermediate K range
+    // benefits from swizzling at smaller N than the K=4096 family.
+    if(ck_tile::grouped_gemm_v7_nn_swizzle_uses_noslc(m, n, k) ||
+       (k > 2048 && k < 4096 && n >= 3072))
+        return InstanceId::v7_fp16_nn_swizzle_noslc;
+    const auto tiles = ck_tile::grouped_gemm_v7_tile_bound(p);
+    if((tiles <= 512 && (n <= 1024 || k <= 512)) || (tiles <= 256 && n <= 1536))
+        return InstanceId::v7_fp16_nn_uniform;
+    return InstanceId::v7_fp16_nn_packed_tail;
+}
+
+// Decode thresholds count 128-column blocks across G groups, so 160 and
+// 320 blocks are two and four waves on gfx936. For a 256-column tile, round
+// up each group's N separately before estimating the last wave's occupancy.
+bool fp16_nn_light_n256_tail(const ck_tile::GroupedGemmProblem& p)
+{
+    const auto blocks = p.group_count * ((p.n.extent + 255) / 256);
+    const auto tail   = blocks % Gfx936DecodeWaveCUs;
+    return tail > 0 && tail <= Gfx936DecodeWaveCUs / 2;
+}
+
+InstanceId select_fp16_nn_m128(const ck_tile::GroupedGemmProblem& p, std::int64_t blocks)
+{
+    const auto n = p.n.extent, k = p.k.extent;
+    if(k <= 1024)
+    {
+        if((blocks <= Gfx936DecodeWaveCUs || blocks >= 512) &&
+           supports_fp16_nn_v7_instance(p, InstanceId::fp16_nn_m128_k32_blocks))
+            return InstanceId::fp16_nn_m128_k32_blocks;
+        return k == 768 ? InstanceId::fp16_nn_rect_k16_w8 : InstanceId::fp16_nn_m128_packed_tail;
+    }
+    if(k > 4096)
+        return InstanceId::fp16_nn_rect_k16_w8;
+
+    // Subdivide N when the wider tile would leave too few blocks in flight.
+    if(blocks <= 512 && (fp16_nn_light_n256_tail(p) || (n <= 1024 && blocks > 160)))
+    {
+        if(supports_fp16_nn_v7_instance(p, InstanceId::fp16_nn_m128_k32_blocks))
+            return InstanceId::fp16_nn_m128_k32_blocks;
+        if(blocks <= Gfx936DecodeWaveCUs && n <= 1024)
+            return InstanceId::fp16_nn_m128_k32_pgr4;
+        return InstanceId::fp16_nn_m128_k32_steady;
+    }
+    if((n <= 3072 && blocks > 96 && blocks <= 320) || (k == 1536 && blocks <= 256))
+        return InstanceId::fp16_nn_rect_k16_w8;
+    return InstanceId::v7_fp16_nn_tail256;
+}
+
+// M <= 16. Keep A resident for very few rows and use cooperative loads on
+// small grids. Larger grids can use the common K32 path below.
+InstanceId select_fp16_nn_small_rows(const ck_tile::GroupedGemmProblem& p, std::int64_t blocks)
+{
+    const auto m = p.m.extent, n = p.n.extent, k = p.k.extent;
+    if(m <= 2 && k >= 5120)
+    {
+        if(k == 5120 && n % 256 == 0)
+            return m == 1 ? InstanceId::fp16_nn_resident_rotate : InstanceId::fp16_nn_chunk8;
+        if(k == 7168 && n > 4096)
+        {
+            if(m == 2)
+                return InstanceId::fp16_nn_chunk16;
+            if(blocks <= 640)
+                return InstanceId::fp16_nn_single_k7168;
+        }
+        if(n <= 4096 && n % 256 == 0 && (k == 8192 || (m == 1 && k == 7168 && blocks > 256)))
+            return InstanceId::fp16_nn_resident_noslc;
+    }
+    if(k == 512 || k == 768)
+    {
+        if(m == 1 && k == 512 && blocks <= 320)
+            return InstanceId::fp16_nn_coop_direct;
+        if(n == 2048 && blocks > 160 && blocks <= 320)
+        {
+            if(k == 768 && m <= 4)
+                return InstanceId::fp16_nn_m16_resident_a;
+            if(k == 768 || m <= 2 || m == 16)
+                return InstanceId::fp16_nn_m16_group_a;
+            return InstanceId::fp16_nn_coop_k32_packed;
+        }
+        if(n == 2048 && k == 512 && m == 16 && blocks >= 1024)
+            return InstanceId::fp16_nn_m16_rotate_a;
+        if(n >= 1024 && blocks > Gfx936DecodeWaveCUs && blocks <= 160)
+            return InstanceId::fp16_nn_coop_k32_packed;
+        return InstanceId::fp16_nn_coop4_packed;
+    }
+    if(k == 1024 && blocks <= 1024 && (m <= 4 || blocks <= 512))
+    {
+        if(m == 16)
+            return InstanceId::fp16_nn_small_m_packed_epi;
+        return m == 1 ? InstanceId::fp16_nn_coop_direct : InstanceId::fp16_nn_coop_k32_packed;
+    }
+    if(k == 1536)
+    {
+        if(blocks <= 160 || (blocks <= 320 && !fp16_nn_light_n256_tail(p)))
+            return InstanceId::fp16_nn_coop_k32_packed;
+        if((blocks <= 512 || (m == 1 && blocks <= 1024)) &&
+           supports_fp16_nn_v7_instance(p, InstanceId::fp16_nn_coop_fixed_rows_slc))
+            return InstanceId::fp16_nn_coop_fixed_rows_slc;
+        if(m <= 4 && blocks <= 1024 && (n <= 3072 || m == 2))
+            return InstanceId::fp16_nn_coop4_packed;
+    }
+    if(m == 1 && n >= 6144 && (k == 2048 || k == 3072) && blocks <= 720)
+        return InstanceId::fp16_nn_coop4_ref;
+    if(k == 2048 && n <= 6144)
+    {
+        if(blocks <= Gfx936DecodeWaveCUs || (m == 1 && n <= 1536 && blocks > 160 && blocks < 512))
+            return supports_fp16_nn_v7_instance(p, InstanceId::fp16_nn_coop_k32)
+                       ? InstanceId::fp16_nn_coop_k32
+                       : InstanceId::fp16_nn_coop4_ref;
+        if(blocks <= 96 || (n >= 4096 && blocks <= 256))
+            return InstanceId::fp16_nn_coop_k32_packed;
+        if(blocks <= 160)
+            return InstanceId::v7_fp16_nn_small_m_k32;
+        if(n <= 1024 && blocks >= 512)
+            return InstanceId::fp16_nn_m64_k32_steady;
+        if(blocks <= 512)
+            return m == 16 && blocks >= 256 ? InstanceId::fp16_nn_coop_fixed_rows
+                                            : InstanceId::fp16_nn_coop4_ref;
+    }
+    if((k == 3072 || k == 4096) && n <= 3072)
+    {
+        if(blocks <= 96)
+            return InstanceId::fp16_nn_coop_k32_packed;
+        if(blocks <= 384 && fp16_nn_light_n256_tail(p))
+            return m >= 8 && blocks > 320 ? InstanceId::fp16_nn_m64_k32_steady
+                                          : InstanceId::fp16_nn_coop4_ref;
+        if(n <= 2048 && blocks >= 512 && (blocks <= 640 || (blocks <= 1024 && m <= 4)))
+            return InstanceId::fp16_nn_m64_k32_steady;
+    }
+    return InstanceId::none;
+}
+
+InstanceId select_fp16_nn_decode(const ck_tile::GroupedGemmProblem& p)
+{
+    const auto m = p.m.extent, n = p.n.extent, k = p.k.extent;
+    // Use K16 or a masked N tail when the K32 or N128 tile does not fit.
+    if(n % 128 != 0 || k % 32 != 0)
+        return m == 128 && n % 256 == 0 ? InstanceId::fp16_nn_rect_k16_w8
+                                        : InstanceId::v7_fp16_nn_tail256;
+
+    const auto blocks = p.group_count * (n / 128);
+    if((m == 128 || m == 256) && n % 256 != 0)
+        return InstanceId::fp16_nn_m128_packed_tail;
+    if(m == 256)
+    {
+        if(blocks <= Gfx936DecodeWaveCUs || n == 256)
+            return InstanceId::fp16_nn_m128_packed_tail;
+        if(n <= 1536 && blocks >= 384 && k <= 4096)
+            return InstanceId::v7_fp16_nn_tail256;
+        if(k == 512 && blocks >= 512)
+            return InstanceId::v7_fp16_nn_long_k64;
+        if(k <= 1536 && blocks >= 512 && (n >= 4096 || k <= 768))
+            return InstanceId::v7_fp16_nn_packed_tail;
+        return InstanceId::v7_fp16_nn_swizzle_noslc;
+    }
+    if(m == 128)
+        return select_fp16_nn_m128(p, blocks);
+    if(m > 64)
+        return k <= 4096 ? InstanceId::v7_fp16_nn_tail256 : InstanceId::v7_fp16_nn_small_m_k32;
+
+    if(m == 64)
+    {
+        // The column variant redistributes work in 160-column panels.
+        // Prefer it over early A loads when the two contracts overlap.
+        if(supports_fp16_nn_v7_instance(p, InstanceId::fp16_nn_m64_columns))
+            return InstanceId::fp16_nn_m64_columns;
+        if((k <= 1024 || (k == 1536 && blocks <= 256)) &&
+           supports_fp16_nn_v7_instance(p, InstanceId::fp16_nn_m64_early_a))
+            return InstanceId::fp16_nn_m64_early_a;
+        if(k <= 768 && blocks <= 160)
+            return InstanceId::fp16_nn_coop_k32_packed;
+        if(blocks <= Gfx936DecodeWaveCUs)
+            return n <= 1024 ? InstanceId::fp16_nn_m64_k32_pgr4
+                             : InstanceId::fp16_nn_small_m_packed_epi;
+        if(k == 2048 && n >= 4096 && blocks <= 512 && fp16_nn_light_n256_tail(p))
+            return InstanceId::fp16_nn_steady_wait;
+        if(k <= 4096 && ((n <= 1536 && blocks >= 160) ||
+                         (n == 2048 && blocks >= 512 && blocks < 2048) ||
+                         ((n == 3072 || k == 1536) && blocks > 320 && blocks <= 512)))
+            return InstanceId::fp16_nn_small_m_packed_epi;
+    }
+    else if(m == 32)
+    {
+        // The paired-panel pipeline needs more than two waves to amortize
+        // its setup. At K=1536 a light final wave also favors smaller panels.
+        if(blocks > 160 && (k != 1536 || blocks > 320 || fp16_nn_light_n256_tail(p)) &&
+           supports_fp16_nn_v7_instance(p, InstanceId::fp16_nn_m32_panels))
+            return InstanceId::fp16_nn_m32_panels;
+        if(k <= 1536)
+        {
+            if((blocks <= Gfx936DecodeWaveCUs || n == 256) &&
+               supports_fp16_nn_v7_instance(p, InstanceId::fp16_nn_coop4_packed))
+                return InstanceId::fp16_nn_coop4_packed;
+            if(blocks <= 160)
+                return InstanceId::fp16_nn_coop_k32_packed;
+            if(blocks <= 1024)
+                return InstanceId::fp16_nn_small_m_packed_epi;
+        }
+        if(k == 2048)
+        {
+            if(blocks <= Gfx936DecodeWaveCUs)
+                return InstanceId::fp16_nn_coop4_ref;
+            if(blocks <= 96)
+                return InstanceId::fp16_nn_coop_k32_packed;
+            if(blocks <= 160)
+                return InstanceId::v7_fp16_nn_small_m_k32;
+            if(blocks <= 512 && fp16_nn_light_n256_tail(p))
+                return InstanceId::fp16_nn_coop_fixed_w8;
+        }
+        if(k >= 3072 && n <= 3072 && blocks <= 384 && fp16_nn_light_n256_tail(p))
+            return InstanceId::fp16_nn_m64_k32_steady;
+        if(k >= 3072 && blocks <= 96)
+            return InstanceId::fp16_nn_coop_k32_packed;
+    }
+    else if(m <= 16)
+    {
+        const auto id = select_fp16_nn_small_rows(p, blocks);
+        if(id != InstanceId::none)
+            return id;
+    }
+
+    // Shared K32 paths also cover partial M tiles between the specialized sizes.
+    if(k == 4096 && blocks >= 2048 && (n <= 2048 || m == 32))
+        return InstanceId::v7_fp16_nn_tail256;
+    if(n <= 2048 || (k >= 4096 && n <= 4096) ||
+       (n == 4096 && (blocks <= 256 || (k == 2048 && m <= 8) || (k == 1536 && m <= 4))))
+        return InstanceId::v7_fp16_nn_small_m_k32;
+    return InstanceId::fp16_nn_small_m_k32_exact;
+}
+#endif
+
 ck_tile::GroupedGemmSelection select_default_device_args_candidate(
     const ck_tile::GroupedGemmProblem& problem, const ck_tile::GroupedGemmSelectorPolicy& policy)
 {
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
+    // Limit the default policy to the measured N/K range. Explicit requests
+    // retain the full provider contract, including shapes outside this range.
+    if(supports_fp16_nn_v7_problem(problem) && problem.n.extent >= 256 &&
+       problem.n.extent <= 8192 && problem.k.extent >= 512 && problem.k.extent <= 8192 &&
+       (problem.m.extent > 256 || policy.enable_gfx936_small_m))
+    {
+        const bool prefill = problem.m.extent > 256;
+        const auto id = prefill ? select_fp16_nn_prefill(problem) : select_fp16_nn_decode(problem);
+        if(supports_fp16_nn_v7_instance(problem, id))
+            return {id, prefill ? ck_tile::GroupedGemmSelectionReason::gfx936_fp16_nn_prefill
+                                : ck_tile::GroupedGemmSelectionReason::gfx936_fp16_nn_decode};
+    }
+#endif
+
     const bool uniform_gfx936_bf16_nn =
         problem.arch == ck_tile::GroupedGemmArch::gfx936 &&
         problem.data_type == ck_tile::GroupedGemmDataType::bf16 &&
@@ -3230,8 +3491,9 @@ std::int32_t probe_v1_support(const ck_tile::GroupedGemmProblem& problem,
     case InstanceId::fp16_nn_coop_direct:
     case InstanceId::v7_fp16_nn_long_k64:
     case InstanceId::fp16_nn_coop_k32:
-        return supports_fp16_nn_v7(problem, id) ? CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1
-                                                : CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+        return supports_fp16_nn_v7_problem(problem) && supports_fp16_nn_v7_instance(problem, id)
+                   ? CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1
+                   : CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
     case ck_tile::GroupedGemmInstanceId::v7_bf16_nn:
     {
         const bool ok = !has_var_k && !problem.may_have_empty_groups &&

@@ -696,6 +696,8 @@ enum class GroupedGemmSelectionReason
     gfx936_bf16_nt_small_m = 6002,
     gfx936_bf16_nt_prefill_wasp = 7000,
     gfx936_bf16_nt_prefill_uniform256 = 7001,
+    gfx936_fp16_nn_prefill = 7100,
+    gfx936_fp16_nn_decode = 7102,
 };
 
 struct GroupedGemmSelection
