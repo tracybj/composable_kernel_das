@@ -33,7 +33,8 @@ template <int Rows_,
           int BAddress_       = int8_nt_b_address::IndexedRecord,
           int ConsumerWaves_  = 8,
           bool MaskInactiveN_ = false,
-          typename InDataType_ = int8_t>
+          typename InDataType_ = int8_t,
+          bool SlcOriginalB_   = false>
 struct GroupedInt8NtWaspCoreProblem : GroupedInt8NtTileProblem<Rows_,
                                                                32 * ConsumerWaves_,
                                                                128,
@@ -94,7 +95,12 @@ struct GroupedInt8NtWaspCoreProblem : GroupedInt8NtTileProblem<Rows_,
                                                       RecordCap_,
                                                       EarlyB_,
                                                       BAddress_,
-                                                      MaskInactiveN_>;
+                                                      MaskInactiveN_,
+                                                      false,
+                                                      false,
+                                                      false,
+                                                      SlcOriginalB_ && Transpose_,
+                                                      SlcOriginalB_ && !Transpose_>;
     static_assert(Pipeline::BlockSize == Threads && Pipeline::kWaspLdsBytes == 2 * Rows_ * 128);
 };
 
@@ -155,7 +161,8 @@ template <bool Transpose_    = false,
           bool EarlyB_       = false,
           int BAddress_      = int8_nt_b_address::IndexedRecord,
           int ConsumerWaves_ = 8,
-          typename InDataType_ = int8_t>
+          typename InDataType_ = int8_t,
+          bool SlcOriginalB_   = false>
 using GroupedInt8NtWaspSplitMProblem = GroupedInt8NtWaspCoreProblem<128,
                                                                     Transpose_,
                                                                     Split_,
@@ -168,7 +175,8 @@ using GroupedInt8NtWaspSplitMProblem = GroupedInt8NtWaspCoreProblem<128,
                                                                     BAddress_,
                                                                     ConsumerWaves_,
                                                                     false,
-                                                                    InDataType_>;
+                                                                    InDataType_,
+                                                                    SlcOriginalB_>;
 
 // M64 Small-M Subtile WASP Problem
 template <bool Transpose_    = false,
@@ -338,5 +346,6 @@ struct GroupedInt8NtWaspTransWideProblem
                                                OverlapA1_>;
     static_assert(Pipeline::BlockSize == Base::Threads && Pipeline::kWaspLdsBytes == 65536);
 };
+
 
 } // namespace ck_tile

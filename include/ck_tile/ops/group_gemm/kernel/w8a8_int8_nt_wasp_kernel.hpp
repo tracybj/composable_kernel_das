@@ -45,13 +45,17 @@ struct Int8NtDisableSnake<P, std::void_t<decltype(P::DisableSnake)>>
 template <class P, bool BFloat = false, class Epilogue = GroupedInt8NtScaledWaspEpilogue<P, BFloat>>
 struct GroupedInt8NtWaspKernel
 {
+    static constexpr bool kAllowK16 =
+        P::Transpose && P::Pipeline::MasksInactiveN && (P::Pipeline::BAddressMode != 0);
+
     template <bool AllowTransposedMTail = false>
     CK_TILE_DEVICE static bool is_native(const UniversalGemmKernelArgs<>& a, index_t nb)
     {
         constexpr index_t m_align =
             (AllowTransposedMTail && P::Transpose && P::Pipeline::MasksInactiveN) ? 16 : P::BM;
         constexpr index_t n_align = (P::BN == 384 || P::Pipeline::MasksInactiveN) ? 32 : P::BN;
-        return a.M % m_align == 0 && a.N % n_align == 0 && a.K % 128 == 0 && a.stride_Bs[0] > 0 &&
+        return a.M % m_align == 0 && a.N % n_align == 0 &&
+               (kAllowK16 ? (a.K % 16 == 0) : (a.K % 128 == 0)) && a.stride_Bs[0] > 0 &&
                (P::Pipeline::BAddressMode != 0 || a.stride_Bs[0] < 16384) &&
                static_cast<long long>(min(index_t(P::BM), a.M)) * a.stride_As[0] <= 0x7fffffffLL &&
                static_cast<long long>(a.N - nb) * a.stride_Bs[0] <= 0x7fffffffLL;
@@ -147,8 +151,10 @@ struct GroupedInt8NtWaspKernel
                          static_cast<long long>(nb) * a.stride_Bs[0];
         constexpr bool has_m_tail = P::Transpose && P::Pipeline::MasksInactiveN;
         const index_t m_valid     = has_m_tail ? min(index_t(P::BM), a.M - mb) : P::BM;
+        const index_t num_k_loops = kAllowK16 ? (a.K + 127) / 128 : (a.K / 128);
+        const uint32_t k_rem      = kAllowK16 ? static_cast<uint32_t>(a.K & 127) : 0u;
         typename P::Pipeline{}.run_raw_into(
-            ap, a.stride_As[0], m_valid, bp, a.stride_Bs[0], a.N, nb, a.K / 128, acc, smem);
+            ap, a.stride_As[0], m_valid, bp, a.stride_Bs[0], a.N, nb, num_k_loops, acc, smem, k_rem);
         if constexpr(P::Pipeline::MasksInactiveN &&
                      !(Int8NtLdsEpiTrait<P>::value && Int8NtHasSmemEpi<Epilogue>::value))
         {

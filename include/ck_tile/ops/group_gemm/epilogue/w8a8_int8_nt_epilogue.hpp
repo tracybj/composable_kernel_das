@@ -135,6 +135,7 @@ CK_TILE_DEVICE void transpose_mmac_4x4(
 namespace int8_nt_paired_fast {
 using FloatPair = ext_vector_t<float, 2>;
 using Rsrc4     = ext_vector_t<int32_t, 4>;
+using Output2   = ext_vector_t<uint32_t, 2>;
 using Output4   = ext_vector_t<uint32_t, 4>;
 
 constexpr uint32_t PackRoundedBf16Halves = 0x07060302U;
@@ -240,6 +241,32 @@ CK_TILE_DEVICE void scale_quad(const Vec4& first,
     }
 }
 
+template <bool BFloat, class Vec4>
+CK_TILE_DEVICE void scale_single(const Vec4& tile,
+                                 const FloatPair (&factors)[2],
+                                 uint32_t& p0,
+                                 uint32_t& p1)
+{
+    const FloatPair m0 = pk_mul(FloatPair{static_cast<float>(tile[0]), static_cast<float>(tile[1])}, factors[0]);
+    const FloatPair m1 = pk_mul(FloatPair{static_cast<float>(tile[2]), static_cast<float>(tile[3])}, factors[1]);
+    if constexpr(BFloat)
+    {
+        const uint32_t b00 = bit_cast<uint32_t>(m0[0]), b01 = bit_cast<uint32_t>(m0[1]);
+        const uint32_t b10 = bit_cast<uint32_t>(m1[0]), b11 = bit_cast<uint32_t>(m1[1]);
+        const uint32_t r00 = bf16_add_rne(b00, bf16_lsb(b00));
+        const uint32_t r01 = bf16_add_rne(b01, bf16_lsb(b01));
+        const uint32_t r10 = bf16_add_rne(b10, bf16_lsb(b10));
+        const uint32_t r11 = bf16_add_rne(b11, bf16_lsb(b11));
+        p0 = bf16_pack_halves(r00, r01);
+        p1 = bf16_pack_halves(r10, r11);
+    }
+    else
+    {
+        p0 = fp16_pack_halves(m0[0], m0[1]);
+        p1 = fp16_pack_halves(m1[0], m1[1]);
+    }
+}
+
 CK_TILE_DEVICE void exchange_precomp(bool high_lane, int bperm_addr, uint32_t& lower, uint32_t& upper)
 {
     const uint32_t src   = high_lane ? lower : upper;
@@ -331,6 +358,30 @@ CK_TILE_DEVICE Rsrc4 make_e_rsrc(const void* ptr, uint32_t size_bytes)
     return r;
 }
 
+CK_TILE_DEVICE Output2 permute_single_to_row(bool high16,
+                                              int addr16,
+                                              bool high32,
+                                              int addr32,
+                                              uint32_t p0,
+                                              uint32_t p1)
+{
+    const uint32_t t0 = __builtin_amdgcn_ds_bpermute(addr16, high16 ? p0 : p1);
+    const uint32_t a  = high16 ? t0 : p0;
+    const uint32_t b  = high16 ? p1 : t0;
+    const uint32_t q0 = __builtin_amdgcn_perm(b, a, GatherLowHalves);
+    const uint32_t q1 = __builtin_amdgcn_perm(b, a, GatherHighHalves);
+    const uint32_t t1 = __builtin_amdgcn_ds_bpermute(addr32, high32 ? q0 : q1);
+    return Output2{high32 ? t1 : q0, high32 ? q1 : t1};
+}
+
+CK_TILE_DEVICE void buffer_store_b64(const Output2& out, uint32_t voff, Rsrc4 rsrc, uint32_t soff)
+{
+    asm volatile("buffer_store_dwordx2 %0, %1, %2, %3 offen"
+                 :
+                 : "v"(out), "v"(voff), "s"(rsrc), "s"(soff)
+                 : "memory");
+}
+
 CK_TILE_DEVICE void buffer_store_b128(const Output4& out, uint32_t voff, Rsrc4 rsrc, uint32_t soff)
 {
     asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen"
@@ -344,7 +395,8 @@ CK_TILE_DEVICE float buffer_load_f32(uint32_t voff, Rsrc4 rsrc, uint32_t soff)
     uint32_t bits;
     asm volatile("buffer_load_dword %0, %1, %2, %3 offen"
                  : "=v"(bits)
-                 : "v"(voff), "s"(rsrc), "s"(soff));
+                 : "v"(voff), "s"(rsrc), "s"(soff)
+                 : "memory");
     return bit_cast<float>(bits);
 }
 } // namespace int8_nt_paired_fast
@@ -363,70 +415,179 @@ struct GroupedInt8NtScaledTileEpilogue
     {
         const index_t tid = get_thread_id(), lane = tid % P::WaveSize, wave = tid / P::WaveSize,
                       wm = wave / P::WN, wn = wave % P::WN;
-        if constexpr(P::Aligned && (P::NR % 2 == 0))
+        if constexpr(P::Aligned || P::DirectLds || P::VPrefLds)
         {
+            constexpr index_t StoreAlign = (P::NR >= 2) ? 8 : 4;
+            constexpr uintptr_t PtrAlign = (P::NR >= 2) ? 16 : 8;
+            const index_t wave_mb        = mb + wm * (P::BM / P::WM);
+            const index_t wave_nb        = nb + wn * (P::BN / P::WN);
+            if(!P::Aligned && (wave_mb >= a.M || wave_nb >= a.N))
+                return;
+            const index_t rem_m_wave =
+                P::Aligned ? (P::BM / P::WM)
+                           : min(static_cast<index_t>(P::BM / P::WM), a.M - wave_mb);
+            const index_t rem_n_wave =
+                P::Aligned ? (P::BN / P::WN)
+                           : min(static_cast<index_t>(P::BN / P::WN), a.N - wave_nb);
             const long long stride_bytes_ll =
                 static_cast<long long>(a.stride_E) * static_cast<long long>(sizeof(uint16_t));
             const long long wave_span_bytes =
-                static_cast<long long>((P::BM / P::WM) - 1) * stride_bytes_ll +
-                static_cast<long long>(P::BN / P::WN) * static_cast<long long>(sizeof(uint16_t));
-            if(scale.a_stride == 0 && (!scale.b || scale.b_stride == 1) && a.stride_E > 0 &&
-               a.stride_E % 8 == 0 && reinterpret_cast<uintptr_t>(a.e_ptr) % 16 == 0 &&
-               wave_span_bytes <= 0x7fffffffLL)
+                static_cast<long long>(rem_m_wave - 1) * stride_bytes_ll +
+                static_cast<long long>(rem_n_wave) * static_cast<long long>(sizeof(uint16_t));
+            if((!scale.a || scale.a_stride == 0 || scale.a_stride == 1) &&
+               (!scale.b || scale.b_stride == 0 || scale.b_stride == 1) && a.stride_E > 0 &&
+               (a.stride_E % StoreAlign == 0) && (P::Aligned || (a.N % StoreAlign == 0)) &&
+               (reinterpret_cast<uintptr_t>(a.e_ptr) % PtrAlign == 0) &&
+               wave_span_bytes > 0 && wave_span_bytes <= 0x7fffffffLL)
             {
                 using namespace int8_nt_paired_fast;
                 const uint32_t stride_bytes = static_cast<uint32_t>(stride_bytes_ll);
-                const index_t wave_mb       = mb + wm * (P::BM / P::WM);
-                const index_t wave_nb       = nb + wn * (P::BN / P::WN);
                 auto* const wave_e_base     = static_cast<uint16_t*>(a.e_ptr) +
                                           static_cast<long long>(wave_mb) * a.stride_E + wave_nb;
                 const Rsrc4 e_rsrc =
                     make_e_rsrc(wave_e_base, static_cast<uint32_t>(wave_span_bytes));
-                const uint32_t e_voff = static_cast<uint32_t>(lane & 15) * stride_bytes +
-                                        static_cast<uint32_t>(lane >> 4) * 16u;
-                const bool high16        = (lane & 16) != 0;
-                const bool high32        = (lane & 32) != 0;
-                const int addr16         = (static_cast<int>(lane) ^ 16) * 4;
-                const int addr32         = (static_cast<int>(lane) ^ 32) * 4;
-                const float act_scale    = scale.a ? scale.a[0] : 1.0f;
-                const FloatPair act_pair = {act_scale, act_scale};
+                const uint32_t m_lane = static_cast<uint32_t>(lane & 15);
+                const uint32_t h      = static_cast<uint32_t>(lane >> 4);
+                const uint32_t e_voff = m_lane * stride_bytes + h * 16u;
+                const bool high16     = (lane & 16) != 0;
+                const bool high32     = (lane & 32) != 0;
+                const int addr16      = (static_cast<int>(lane) ^ 16) * 4;
+                const int addr32      = (static_cast<int>(lane) ^ 32) * 4;
+
+                FloatPair act_pairs[P::MR];
+                if(!scale.a || scale.a_stride == 0)
+                {
+                    const float sa0 = scale.a ? scale.a[0] : 1.0f;
+                    static_for<0, P::MR, 1>{}([&](auto mp) {
+                        act_pairs[decltype(mp)::value] = FloatPair{sa0, sa0};
+                    });
+                }
+                else
+                {
+                    static_for<0, P::MR, 1>{}([&](auto mp) {
+                        constexpr index_t mi = decltype(mp)::value;
+                        const index_t m_row  = wave_mb + mi * 16 + static_cast<index_t>(m_lane);
+                        const float sa =
+                            (P::Aligned || m_row < a.M) ? scale.a[m_row] : 1.0f;
+                        act_pairs[mi] = FloatPair{sa, sa};
+                    });
+                }
+
+                const float sb_scalar = (scale.b && scale.b_stride == 0) ? scale.b[0] : 1.0f;
 
                 static_for<0, P::NR / 2, 1>{}([&](auto sp) {
                     constexpr index_t s = decltype(sp)::value;
-                    FloatPair factors[4];
-                    float left[4]  = {1.0f, 1.0f, 1.0f, 1.0f};
-                    float right[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                    if(scale.b)
+                    float left[4]       = {sb_scalar, sb_scalar, sb_scalar, sb_scalar};
+                    float right[4]      = {sb_scalar, sb_scalar, sb_scalar, sb_scalar};
+                    if(scale.b && scale.b_stride == 1)
                     {
-                        const float* sb = scale.b + (wave_nb + s * 32 + (lane >> 4));
-                        static_for<0, 4, 1>{}([&](auto pair) {
-                            constexpr int p = decltype(pair)::value;
-                            left[p]         = sb[p * 8];
-                            right[p]        = sb[p * 8 + 4];
-                        });
-                    }
-                    static_for<0, 4, 1>{}([&](auto pair) {
-                        constexpr int p = decltype(pair)::value;
-                        factors[p]      = pk_mul(act_pair, FloatPair{left[p], right[p]});
-                        if constexpr(BFloat)
+                        const index_t col_base = wave_nb + s * 32;
+                        const bool full_n      = P::Aligned || (col_base + 32 <= a.N);
+                        if(__builtin_expect(full_n, 1))
                         {
-                            factors[p] = FloatPair{canon_factor(factors[p][0]),
-                                                   canon_factor(factors[p][1])};
+                            const float* const sb = scale.b + col_base + h;
+                            static_for<0, 4, 1>{}([&](auto pair) {
+                                constexpr int p = decltype(pair)::value;
+                                left[p]         = sb[p * 8];
+                                right[p]        = sb[p * 8 + 4];
+                            });
                         }
-                    });
+                        else
+                        {
+                            static_for<0, 4, 1>{}([&](auto pair) {
+                                constexpr int p     = decltype(pair)::value;
+                                const index_t cl    = col_base + p * 8 + static_cast<index_t>(h);
+                                const index_t cr    = cl + 4;
+                                left[p]             = (cl < a.N) ? scale.b[cl] : 1.0f;
+                                right[p]            = (cr < a.N) ? scale.b[cr] : 1.0f;
+                            });
+                        }
+                    }
+                    const bool n_ok = P::Aligned || (wave_nb + s * 32 + static_cast<index_t>(h) * 8 + 8 <= a.N);
                     static_for<0, P::MR, 1>{}([&](auto mp) {
                         constexpr index_t mi = decltype(mp)::value;
+                        FloatPair factors[4];
+                        static_for<0, 4, 1>{}([&](auto pair) {
+                            constexpr int p = decltype(pair)::value;
+                            factors[p]      = pk_mul(act_pairs[mi], FloatPair{left[p], right[p]});
+                            if constexpr(BFloat)
+                            {
+                                factors[p] = FloatPair{canon_factor(factors[p][0]),
+                                                       canon_factor(factors[p][1])};
+                            }
+                        });
                         uint32_t p0, p1, p2, p3;
                         scale_quad<BFloat>(
                             c[mi][s * 2], c[mi][s * 2 + 1], factors, p0, p1, p2, p3);
                         const Output4 out =
                             permute_quad_to_row(high16, addr16, high32, addr32, p0, p1, p2, p3);
+                        const bool m_ok =
+                            P::Aligned || (wave_mb + mi * 16 + static_cast<index_t>(m_lane) < a.M);
+                        const uint32_t voff = (m_ok && n_ok) ? e_voff : 0x80000000u;
                         const uint32_t soff = __builtin_amdgcn_readfirstlane(
                             static_cast<uint32_t>(mi * 16) * stride_bytes +
                             static_cast<uint32_t>(s * 64));
-                        buffer_store_b128(out, e_voff, e_rsrc, soff);
+                        buffer_store_b128(out, voff, e_rsrc, soff);
                     });
                 });
+
+                if constexpr((P::NR & 1) != 0)
+                {
+                    constexpr index_t ni = P::NR - 1;
+                    float left[2]        = {sb_scalar, sb_scalar};
+                    float right[2]       = {sb_scalar, sb_scalar};
+                    if(scale.b && scale.b_stride == 1)
+                    {
+                        const index_t col_base = wave_nb + ni * 16;
+                        const bool full_n      = P::Aligned || (col_base + 16 <= a.N);
+                        if(__builtin_expect(full_n, 1))
+                        {
+                            const float* const sb = scale.b + col_base + h;
+                            left[0]               = sb[0];
+                            right[0]              = sb[4];
+                            left[1]               = sb[8];
+                            right[1]              = sb[12];
+                        }
+                        else
+                        {
+                            static_for<0, 2, 1>{}([&](auto pair) {
+                                constexpr int p  = decltype(pair)::value;
+                                const index_t cl = col_base + p * 8 + static_cast<index_t>(h);
+                                const index_t cr = cl + 4;
+                                left[p]          = (cl < a.N) ? scale.b[cl] : 1.0f;
+                                right[p]         = (cr < a.N) ? scale.b[cr] : 1.0f;
+                            });
+                        }
+                    }
+                    const uint32_t col_in_16 = (((h >> 1) | ((h & 1u) << 1)) * 4u);
+                    const uint32_t single_voff =
+                        m_lane * stride_bytes + (static_cast<uint32_t>(ni * 16) + col_in_16) * 2u;
+                    const bool n_ok =
+                        P::Aligned || (wave_nb + ni * 16 + static_cast<index_t>(col_in_16) + 4 <= a.N);
+                    static_for<0, P::MR, 1>{}([&](auto mp) {
+                        constexpr index_t mi = decltype(mp)::value;
+                        FloatPair factors[2];
+                        static_for<0, 2, 1>{}([&](auto pair) {
+                            constexpr int p = decltype(pair)::value;
+                            factors[p]      = pk_mul(act_pairs[mi], FloatPair{left[p], right[p]});
+                            if constexpr(BFloat)
+                            {
+                                factors[p] = FloatPair{canon_factor(factors[p][0]),
+                                                       canon_factor(factors[p][1])};
+                            }
+                        });
+                        uint32_t p0, p1;
+                        scale_single<BFloat>(c[mi][ni], factors, p0, p1);
+                        const Output2 out =
+                            permute_single_to_row(high16, addr16, high32, addr32, p0, p1);
+                        const bool m_ok =
+                            P::Aligned || (wave_mb + mi * 16 + static_cast<index_t>(m_lane) < a.M);
+                        const uint32_t voff = (m_ok && n_ok) ? single_voff : 0x80000000u;
+                        const uint32_t soff =
+                            __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(mi * 16) * stride_bytes);
+                        buffer_store_b64(out, voff, e_rsrc, soff);
+                    });
+                }
                 return;
             }
         }

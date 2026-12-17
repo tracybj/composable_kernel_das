@@ -41,7 +41,10 @@ inline int probe_nt_cooperative(int g, int m, int n, int k, int uniform, int den
 template <class P>
 inline int probe_nt_wasp(int g, int m, int n, int k, int max_stride_a, int max_stride_b, int uniform)
 {
-    if(!uniform || g <= 0 || g > 65535 || m <= 0 || n <= 0 || k < 128 || k % 128 != 0 || k >= 16384)
+    constexpr bool allow_k16 =
+        P::Transpose && P::Pipeline::MasksInactiveN && (P::Pipeline::BAddressMode != 0);
+    if(!uniform || g <= 0 || g > 65535 || m <= 0 || n <= 0 || k < 128 ||
+       (allow_k16 ? (k % 16 != 0) : (k % 128 != 0)) || k >= 16384)
         return 0;
     const int mm           = P::Transpose ? n : m;
     const int nn           = P::Transpose ? m : n;

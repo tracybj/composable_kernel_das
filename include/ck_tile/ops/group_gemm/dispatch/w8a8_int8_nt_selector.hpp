@@ -388,13 +388,24 @@ constexpr Instance select_fp8_nt_instance(const GroupedGemmProblem& problem,
     if(m <= 8)
     {
         if(dense_or_contiguous && m == 1 && vector_aligned &&
-           (k >= 6144 || (k >= 4096 && groups <= 8)))
+           (k >= 8192 || (k >= 4096 && groups * ((n + 63) / 64) < 192)))
             return Instance::KParallelDecode_m1;
-        if(n % 64 == 0 && k % 128 == 0 &&
-           (k < 768 || (k < 2048 && groups * (n / 64) == 256)))
+        const int ctas_n64 = groups * ((n + 63) / 64);
+        if(k == 512 && m > 1 && n % 64 == 0 && ctas_n64 >= 2048)
             return Instance::int8_nt_small_m_n64_k128;
-        if(dense_or_contiguous && n % 4 == 0 && k >= 16)
-            return Instance::DirectLdsM16N64K256;
+        if(dense_or_contiguous && n % 4 == 0)
+        {
+            if(k < 1024 && k >= 128 && k % 128 == 0 && (ctas_n64 >= 256 || k == 512))
+                return Instance::VPrefLdsM16N64K128;
+            if(k < 1024 && k >= 16)
+                return Instance::VPrefLdsM16N32K256;
+            if(ctas_n64 == 256 && k <= 2048 && k % 128 == 0)
+                return Instance::VPrefLdsM16N64K128;
+            if(k == 1232 || ctas_n64 < 2 * cu)
+                return Instance::VPrefLdsM16N32K256;
+            if(k >= 16)
+                return Instance::DirectLdsM16N64K256;
+        }
         if(n % 64 == 0 && k % 128 == 0)
             return Instance::int8_nt_small_m_n64_k128;
         return Instance::int8_nt_direct_m16;
@@ -403,11 +414,21 @@ constexpr Instance select_fp8_nt_instance(const GroupedGemmProblem& problem,
     // 2. M == 16
     if(m <= 16)
     {
-        if(n % 64 == 0 && k % 128 == 0 &&
-           (k < 768 || (k < 2048 && groups * (n / 64) == 256)))
+        const int ctas_n64 = groups * ((n + 63) / 64);
+        if(k == 512 && n % 64 == 0 && ctas_n64 >= 2048)
             return Instance::int8_nt_small_m_n64_k128;
-        if(dense_or_contiguous && n % 4 == 0 && k >= 16)
-            return Instance::DirectLdsM16N64K256;
+        if(dense_or_contiguous && n % 4 == 0)
+        {
+            if(k == 512 || (k < 1024 && k >= 128 && k % 128 == 0 && ctas_n64 >= 256))
+                return Instance::VPrefLdsM16N64K128;
+            if(m == 16 && k >= 1536 && k <= 2048 && k % 256 == 0 && n % 32 == 0 &&
+               (ctas_n64 < 2 * cu || (groups * n == 16384 && n != 1536 && n != 3072)))
+                return Instance::RawM16N32K256W2;
+            if(k == 1232 || ctas_n64 < 2 * cu)
+                return Instance::VPrefLdsM16N32K256;
+            if(k >= 16)
+                return Instance::DirectLdsM16N64K256;
+        }
         if(dense_or_contiguous && k >= 2048 && k % 512 == 0 && n % 32 == 0)
             return Instance::RawAlignedM16N32K512;
         if(n % 64 == 0 && k % 128 == 0 && k < 2048)
@@ -418,8 +439,41 @@ constexpr Instance select_fp8_nt_instance(const GroupedGemmProblem& problem,
     // 3. M == 32
     if(m <= 32)
     {
-        if(m == 32 && dense_or_contiguous && n >= 1024 && n % 64 == 0 && k >= 1024 && k % 256 == 0)
-            return Instance::RawM32N64K256W4;
+        if(!vector_aligned)
+        {
+            if(m == 32 && k == 1232 && dense_or_contiguous && n % 64 == 0)
+                return Instance::VPrefLdsM32N64K128;
+            if(m == 32 && domain.contiguous_operands && !domain.fp16_output &&
+               domain.raw_transposed && n % 16 == 0 && k % 16 == 0 && k >= 512 && k < 16384)
+                return Instance::TransM32N128;
+        }
+        if(m == 32 && dense_or_contiguous)
+        {
+            const int ctas_n64 = groups * ((n + 63) / 64);
+            if(k < 1024)
+            {
+                if(n == 256 && k % 128 == 0)
+                    return Instance::RawM32N64K128W4;
+                if(k == 768 && ctas_n64 <= 128 && n % 64 == 0)
+                    return Instance::RawM32N64K256W4;
+                if(domain.native_wasp && vector_aligned)
+                    return Instance::NativeM32N64;
+            }
+            if(k == 1024)
+            {
+                if(groups >= 64 && n >= 4096 && n % 64 == 0)
+                    return Instance::RawM32N64K256W4;
+                if(domain.native_wasp && vector_aligned)
+                    return Instance::NativeM32N64;
+            }
+            if(n == 1536 && k >= 2048 && k % 128 == 0 && groups >= 8 && ctas_n64 < 256)
+                return Instance::RawM32N64K128W4;
+            if(n >= 1024 && n % 64 == 0 && k >= 1024 && k % 256 == 0)
+                return Instance::RawM32N64K256W4;
+        }
+        if(m == 32 && domain.contiguous_operands && !domain.fp16_output && domain.raw_transposed &&
+           n % 16 == 0 && k % 16 == 0 && k >= 512 && k < 16384)
+            return Instance::TransM32N128;
         if(m == 32 && dense_or_contiguous && domain.native_wasp && vector_aligned && k < 1024)
             return Instance::NativeM32N64;
         return Instance::int8_nt_m32_n64_k128;
@@ -428,17 +482,59 @@ constexpr Instance select_fp8_nt_instance(const GroupedGemmProblem& problem,
     // 4. M == 64
     if(m <= 64)
     {
-        if(m == 64 && domain.contiguous_operands && !domain.fp16_output &&
-           domain.raw_transposed && !vector_aligned && n % 16 == 0 && k % 128 == 0 &&
-           k >= 512 && k < 16384)
-            return Instance::TransM384N256;
-        if(m == 64 && dense_or_contiguous && domain.native_wasp && vector_aligned)
+        if(!vector_aligned && m == 64 && domain.contiguous_operands && !domain.fp16_output &&
+           domain.raw_transposed && n % 16 == 0 && k % 16 == 0 && k >= 512 && k < 16384)
+            return Instance::TransM64N128;
+        if(m == 64 && dense_or_contiguous && vector_aligned)
         {
-            if(!domain.fp16_output && domain.raw_transposed && n >= 2048 && k >= 2048)
-                return Instance::TransM384N256;
-            if(k < 2048)
+            if(!domain.fp16_output && k >= 3072 && n % 4 == 0)
+            {
+                const int ctas_192 = groups * ((n + 191) / 192);
+                if((ctas_192 < 2 * cu && (ctas_192 % cu) != 0) ||
+                   (k == 3072 && n >= 7168 && n % 192 != 0 && groups <= 16))
+                    return Instance::VPrefLdsM64N64K256;
+                return Instance::VPrefLdsM64N192K256;
+            }
+            if(k == 2048)
+            {
+                if(!domain.fp16_output && n % 192 == 0 && groups * (n / 192) >= 512)
+                    return Instance::VPrefLdsM64N192K256;
+                if(domain.native_wasp && n <= 1536 && groups <= 4)
+                    return Instance::NativeM32N64;
+                if(domain.native_wasp && n == 1536 && groups <= 16)
+                    return Instance::NativeM64N256;
+                if(domain.native_wasp && n >= 7168 && groups <= 8)
+                    return Instance::NativeM64N64;
+                if(!domain.fp16_output && domain.raw_transposed)
+                    return Instance::TransM64N128;
+            }
+            if(k == 1536 && domain.native_wasp)
+            {
+                if(groups >= 24 && n >= 3072)
+                    return Instance::NativeM64N64;
+                if(n >= 2048 && groups >= 12)
+                    return Instance::NativeM64N256;
+                if(n >= 4096 && groups >= 16)
+                    return Instance::NativeM64N64;
+            }
+            if(k == 1024 && domain.native_wasp)
+            {
+                if(groups >= 64 && n >= 4096)
+                    return Instance::NativeM64N64;
+                if(n >= 4096 && groups >= 16)
+                    return Instance::NativeM64N256;
+            }
+            if(k < 1024)
+            {
+                if(domain.native_wasp && groups * (n / 256) >= 256)
+                    return Instance::NativeM64N256;
+                if(!domain.fp16_output && k == 768 && groups * (n / 128) < 128)
+                    return Instance::VPrefLdsM64N128K256;
+            }
+            if(!domain.fp16_output && domain.raw_transposed)
+                return Instance::TransM64N128;
+            if(domain.native_wasp)
                 return (n >= 4096 && groups >= 16) ? Instance::NativeM64N256 : Instance::NativeM64N64;
-            return Instance::NativeM32N64;
         }
         if(dense_or_contiguous && m % 64 == 0 && n % 128 == 0 && k >= 2048 && k % 256 == 0)
             return Instance::int8_nt_m64_n128_k256;
@@ -449,16 +545,23 @@ constexpr Instance select_fp8_nt_instance(const GroupedGemmProblem& problem,
     if(m <= 128)
     {
         if(m == 128 && domain.contiguous_operands && !domain.fp16_output && domain.raw_transposed &&
-           !vector_aligned && n % 16 == 0 && k % 128 == 0 && k >= 512 && k < 16384)
-            return Instance::TransM384N256;
+           !vector_aligned && n % 16 == 0 && k % 16 == 0 && k >= 512 && k < 16384)
+            return Instance::TransM128N128;
         if(m == 128 && domain.native_wasp && vector_aligned)
         {
-            if(!domain.fp16_output && domain.raw_transposed &&
-               ((n >= 4096 && k >= 6144) || (n >= 6144 && k >= 3584)))
+            if(!domain.fp16_output && domain.raw_transposed && k >= 3072 && n >= 2048 &&
+               !(groups <= 8 && k < 6144))
                 return Instance::TransM384N256Snake;
+            if(!domain.fp16_output && domain.raw_transposed && domain.contiguous_operands &&
+               k < 16384 &&
+               ((groups >= 32 && k >= 4096) || (groups >= 64 && n >= 2048 && k >= 2048) ||
+                (groups <= 8 && n <= 1536 && k >= 2048)))
+                return Instance::TransM128N128;
             if(groups <= 8 && n <= 1536 && k >= 2048)
                 return Instance::NativeM128N128;
-            return dense_or_contiguous ? Instance::PairedM128N256 : Instance::NativeM128N128;
+            if(dense_or_contiguous && n >= 2048 && ((k == 2048) || (k == 512 && groups >= 64)))
+                return Instance::PairedM128N256;
+            return dense_or_contiguous ? Instance::PairedM128N256Decode : Instance::NativeM128N128;
         }
         return select_int8_nt_base_instance(problem, dense_or_contiguous);
     }
@@ -476,8 +579,12 @@ constexpr Instance select_fp8_nt_instance(const GroupedGemmProblem& problem,
             const int ctas_384 = groups * ((n + 383) / 384);
             if(n == 256 || (ctas_256 < cu && !(domain.raw_transposed && n >= 3072 && k >= 2048)))
                 return Instance::PairedM128N256;
+            if(k <= 1536 &&
+               ((n % 384 == 0 && ctas_384 >= cu) || (n == 4096 && (groups == 16 || groups >= 32))))
+                return k == 512 ? Instance::PairedM256N384 : Instance::PairedM256N384MaskedM4;
             if(n % 384 == 0 && k >= 1536 && (ctas_384 >= cu || (n >= 3072 && groups >= 6)))
-                return Instance::PairedM256N384;
+                return (k == 2048 && n == 3072 && groups == 16) ? Instance::PairedM256N384MaskedM4
+                                                                  : Instance::PairedM256N384;
             if(n >= 7168 && groups >= 12)
                 return Instance::PairedM256N384;
             if(domain.raw_transposed && (k >= 2048 || (n >= 4096 && groups >= 8)))
@@ -492,20 +599,36 @@ constexpr Instance select_fp8_nt_instance(const GroupedGemmProblem& problem,
     if(domain.contiguous_operands && !domain.fp16_output && domain.raw_transposed &&
        !vector_aligned && m >= 2048 && m % 32 == 0 && n % 16 == 0 && k % 128 == 0 &&
        k >= 512 && k < 16384)
-        return Instance::TransM384N256;
+        return Instance::TransM384N256Snake;
     if(domain.native_wasp && vector_aligned && dense_or_contiguous)
     {
         if(!domain.fp16_output && domain.raw_transposed && m >= 2048 && m % 32 == 0)
         {
-            if(m == 2048 && n == 1024 && k <= 2048)
-                return Instance::PairedM256N256;
-            if(m == 2048 && n % 384 == 0 && k >= 1536)
-                return Instance::PairedM256N384;
-            if(m == 4096 && n % 384 == 0 && n <= 3072 && groups <= 32 && k >= 2048)
-                return Instance::PairedM256N384;
+            if(m == 2048)
+            {
+                if(n == 1024 && k <= 2048)
+                    return Instance::PairedM256N256;
+                if(n == 1536 && k == 2048 && groups <= 8)
+                    return Instance::PairedM256N384MaskedM4;
+                if((n >= 3072 && n % 384 == 0 && k >= 1536) ||
+                   (n == 1536 && k >= 1536 && k <= 2048) ||
+                   (n >= 4096 && k >= 4096 && groups <= 32))
+                    return Instance::PairedM256N384;
+                return Instance::TransM384N256;
+            }
+            if(m == 4096)
+            {
+                if(n % 384 == 0 && ((n <= 3072 && groups <= 32 && k >= 2048) || k >= 4096))
+                    return Instance::PairedM256N384;
+                if(n == 1536 && k <= 2048 && groups <= 8)
+                    return Instance::PairedM256N384;
+                if(k >= 4096)
+                    return Instance::TransM384N256Snake;
+                return Instance::TransM384N256;
+            }
             if(n == 1536 && k <= 2048 && groups <= 8)
                 return Instance::PairedM256N384;
-            if(m >= 16384 && k <= 4096)
+            if(k >= 4096 && !(m == 8192 && n == 6144 && k == 4096))
                 return Instance::TransM384N256Snake;
             return Instance::TransM384N256;
         }

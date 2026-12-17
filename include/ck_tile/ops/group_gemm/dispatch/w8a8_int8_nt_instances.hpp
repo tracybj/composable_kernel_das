@@ -20,7 +20,9 @@ struct W8a8NtInstances
               index_t MinBlocks_ = 1,
               bool CopyArg_      = false,
               index_t MGroup_    = 0,
-              bool DirectLds_    = false>
+              bool DirectLds_    = false,
+              bool VPrefLds_     = false,
+              bool SlcB_         = false>
     using TileProblem = GroupedInt8NtTileProblem<BM_,
                                                  BN_,
                                                  BK_,
@@ -34,7 +36,9 @@ struct W8a8NtInstances
                                                  CopyArg_,
                                                  MGroup_,
                                                  InDataType_,
-                                                 DirectLds_>;
+                                                 DirectLds_,
+                                                 VPrefLds_,
+                                                 SlcB_>;
 
     template <int Rows_,
               bool Transpose_     = false,
@@ -47,7 +51,8 @@ struct W8a8NtInstances
               bool EarlyB_        = false,
               int BAddress_       = int8_nt_b_address::IndexedRecord,
               int ConsumerWaves_  = 8,
-              bool MaskInactiveN_ = false>
+              bool MaskInactiveN_ = false,
+              bool SlcOriginalB_  = false>
     using WaspCoreProblem = GroupedInt8NtWaspCoreProblem<Rows_,
                                                          Transpose_,
                                                          Split_,
@@ -60,7 +65,8 @@ struct W8a8NtInstances
                                                          BAddress_,
                                                          ConsumerWaves_,
                                                          MaskInactiveN_,
-                                                         InDataType_>;
+                                                         InDataType_,
+                                                         SlcOriginalB_>;
 
     template <index_t BM_,
               index_t BN_,
@@ -74,7 +80,9 @@ struct W8a8NtInstances
               index_t MinBlocks_ = 1,
               bool CopyArg_      = false,
               index_t MGroup_    = 0,
-              bool DirectLds_    = false>
+              bool DirectLds_    = false,
+              bool VPrefLds_     = false,
+              bool SlcB_         = false>
     using GroupedInt8NtTileProblem = TileProblem<BM_,
                                                  BN_,
                                                  BK_,
@@ -87,7 +95,9 @@ struct W8a8NtInstances
                                                  MinBlocks_,
                                                  CopyArg_,
                                                  MGroup_,
-                                                 DirectLds_>;
+                                                 DirectLds_,
+                                                 VPrefLds_,
+                                                 SlcB_>;
 
     template <int Rows_,
               bool Transpose_     = false,
@@ -100,7 +110,8 @@ struct W8a8NtInstances
               bool EarlyB_        = false,
               int BAddress_       = int8_nt_b_address::IndexedRecord,
               int ConsumerWaves_  = 8,
-              bool MaskInactiveN_ = false>
+              bool MaskInactiveN_ = false,
+              bool SlcOriginalB_  = false>
     using GroupedInt8NtWaspCoreProblem = WaspCoreProblem<Rows_,
                                                          Transpose_,
                                                          Split_,
@@ -112,12 +123,13 @@ struct W8a8NtInstances
                                                          EarlyB_,
                                                          BAddress_,
                                                          ConsumerWaves_,
-                                                         MaskInactiveN_>;
+                                                         MaskInactiveN_,
+                                                         SlcOriginalB_>;
 
     using RawAlignedM16N32K512 =
-        TileProblem<16, 32, 512, 1, 2, false, true, true, true, 2, true>;
+        TileProblem<16, 32, 512, 1, 2, false, true, true, true, 2, true, 0, false, false, true>;
     using RawM32N64K256W4 =
-        TileProblem<32, 64, 256, 2, 2, false, true, true, true, 2, true>;
+        TileProblem<32, 64, 256, 2, 2, false, true, true, true, 2, true, 0, false, false, true>;
     using RawTransposeM256N256 = GroupedInt8NtWaspCachedProblem<
         true, 8, 4, 4, true, true, 0, false, int8_nt_b_address::ByteOffset, InDataType_>;
     using RawTransposeM256N256Record1024 = GroupedInt8NtWaspCachedProblem<
@@ -126,6 +138,8 @@ struct W8a8NtInstances
         false, 8, 4, 4, true, true, 0, false, int8_nt_b_address::ByteOffset, InDataType_>;
     using RawM128N256 = GroupedInt8NtWaspSplitMProblem<
         false, 8, 4, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 8, InDataType_>;
+    using RawM128N256Decode = GroupedInt8NtWaspSplitMProblem<
+        false, 8, 4, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 8, InDataType_, true>;
     using RawM128N128 = GroupedInt8NtWaspSplitMProblem<
         false, 4, 1, 4, true, true, 0, false, int8_nt_b_address::ByteOffset, 4, InDataType_>;
     using RawM64N256 = GroupedInt8NtWaspSmallMProblem<
@@ -165,7 +179,30 @@ struct W8a8NtInstances
     using DirectSmallMTileProblem =
         TileProblem<16, 32, 512, 1, 2, false, false, true, true, 2, true>;
     using DirectLdsM16N64K256 =
-        TileProblem<16, 64, 256, 1, 4, false, false, false, false, 3, true, 0, true>;
+        TileProblem<16, 64, 256, 1, 4, false, false, false, false, 3, true, 0, true, false, true>;
+    using VPrefLdsM64N192K256 =
+        TileProblem<64, 192, 256, 2, 4, false, false, false, false, 1, true, 0, false, true, true>;
+    using RawTransM32N128 = GroupedInt8NtWaspCoreProblem<
+        128, true, 1, 1, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 1, true, true>;
+    using RawTransM64N128 = GroupedInt8NtWaspCoreProblem<
+        128, true, 2, 1, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 2, true, true>;
+    using RawTransM128N128 = GroupedInt8NtWaspCoreProblem<
+        128, true, 4, 4, 2, true, true, 0, false, int8_nt_b_address::ByteOffset, 4, true, true>;
+
+    using VPrefLdsM64N128K256 =
+        TileProblem<64, 128, 256, 2, 4, false, false, false, false, 1, true, 0, false, true, true>;
+    using VPrefLdsM64N64K256 =
+        TileProblem<64, 64, 256, 2, 2, false, false, false, false, 2, true, 0, false, true, true>;
+    using VPrefLdsM16N64K128 =
+        TileProblem<16, 64, 128, 1, 2, false, false, false, false, 4, true, 0, false, true, true>;
+    using VPrefLdsM16N32K256 =
+        TileProblem<16, 32, 256, 1, 2, false, false, false, false, 4, true, 0, false, true, true>;
+    using VPrefLdsM32N64K128 =
+        TileProblem<32, 64, 128, 2, 2, false, false, false, false, 3, true, 0, false, true, true>;
+    using RawM16N32K256W2 =
+        TileProblem<16, 32, 256, 1, 2, false, true, true, true, 4, true, 0, false, false, true>;
+    using RawM32N64K128W4 =
+        TileProblem<32, 64, 128, 2, 2, false, true, true, true, 3, true, 0, false, false, true>;
 };
 
 namespace int8_nt_instances {
@@ -176,6 +213,7 @@ using RawTransposeM256N256           = DefaultInt8::RawTransposeM256N256;
 using RawTransposeM256N256Record1024 = DefaultInt8::RawTransposeM256N256Record1024;
 using RawM256N256                    = DefaultInt8::RawM256N256;
 using RawM128N256                    = DefaultInt8::RawM128N256;
+using RawM128N256Decode              = DefaultInt8::RawM128N256Decode;
 using RawM128N128                    = DefaultInt8::RawM128N128;
 using RawM64N256                     = DefaultInt8::RawM64N256;
 using RawM64N64                      = DefaultInt8::RawM64N64;
@@ -194,6 +232,10 @@ using RawTransM384N256Snake          = DefaultInt8::RawTransM384N256Snake;
 using DefaultFallbackTileProblem     = DefaultInt8::DefaultFallbackTileProblem;
 using DirectSmallMTileProblem        = DefaultInt8::DirectSmallMTileProblem;
 using DirectLdsM16N64K256           = DefaultInt8::DirectLdsM16N64K256;
+using VPrefLdsM64N192K256          = DefaultInt8::VPrefLdsM64N192K256;
+using RawTransM32N128                = DefaultInt8::RawTransM32N128;
+using RawTransM64N128                = DefaultInt8::RawTransM64N128;
+using RawTransM128N128               = DefaultInt8::RawTransM128N128;
 } // namespace int8_nt_instances
 
 } // namespace ck_tile
