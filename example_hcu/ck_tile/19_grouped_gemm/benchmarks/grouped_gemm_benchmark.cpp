@@ -71,6 +71,7 @@ void fill_random_fp(std::vector<T>& dst, std::mt19937& rng, float lo = -0.75f, f
         v = ck_tile::type_convert<T>(dist(rng));
 }
 
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
 inline void fill_random_i8(std::vector<signed char>& dst, std::mt19937& rng)
 {
     std::uniform_int_distribution<int> dist(-3, 3);
@@ -84,6 +85,7 @@ inline void fill_random_scale(std::vector<float>& dst, std::mt19937& rng)
     for(auto& v : dst)
         v = dist(rng);
 }
+#endif
 
 template <typename T>
 __global__ void gpu_fill_fp_fast_kernel(T* dst, size_t n)
@@ -93,6 +95,7 @@ __global__ void gpu_fill_fp_fast_kernel(T* dst, size_t n)
         dst[i] = ck_tile::type_convert<T>((i & 1u) ? -0.25f : 0.25f);
 }
 
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
 __global__ void gpu_fill_i8_fast_kernel(signed char* dst, size_t n)
 {
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
@@ -106,6 +109,7 @@ __global__ void gpu_fill_scale_one_kernel(float* dst, size_t n)
     for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
         dst[i] = 1.0f;
 }
+#endif
 
 __global__ void gpu_fill_sentinel_kernel(uint16_t* dst, size_t n, uint16_t sentinel)
 {
