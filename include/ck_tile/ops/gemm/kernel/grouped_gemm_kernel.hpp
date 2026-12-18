@@ -96,7 +96,7 @@ CK_TILE_DEVICE void run_grouped_gemm_wasp_tile(const A* a, const B* b, C* dst, c
     else
     {
         if constexpr(PairedStages)
-            compute(null_type{}, std::true_type{});
+            compute(null_type{}, std::true_type{}, std::bool_constant<FullTile>{});
         else
             compute();
         Epilogue::store_raw(dst, args.stride_E, rows, cols, row, col, acc, smem);

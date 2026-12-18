@@ -1132,7 +1132,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
     // Paired stages leave the final A fragment in slot 1. After the last
     // stage-end barrier both personas own their VGPR operands; slot 0 can
     // be reused by the epilogue as each M16 result stripe becomes final.
-    template <bool Rotated, typename FinalStore>
+    template <bool Rotated, bool FullTile, typename FinalStore>
     CK_TILE_DEVICE void consumer_run_even(index_t consumer_id, index_t num_loop,
         const AReadBases& a_rb, wasp_detail::buffer_rsrc_t b_rsrc, const BPairs& b_pairs,
         wasp_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
@@ -1156,6 +1156,24 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             wasp_detail::wasp_barrier_maybe();
         };
         stage(number<0>{}, number<1>{}, 0);
+#if defined(__gfx936__)
+        if constexpr(std::is_same_v<ADataType, half_t> && BlockGemmShape::kM == 256 &&
+                     EarlyBLoads < 2 && (FullTile || !std::is_same_v<FinalStore, null_type>))
+        {
+            // On gfx936 the compiler emits 32 B (C') or 16 B (C) between this
+            // label and the paired loop. Target loop PCs of 0 and 12 mod 32.
+            // Branch over the padding once per tile, outside the steady loop.
+            constexpr int setup_bytes = Rotated ? 32 : 16;
+            constexpr int target      = Rotated ? 0 : 12;
+            constexpr int pad_words   = (32 + target - setup_bytes) / 4;
+            asm volatile("s_branch 1f\n\t"
+                         ".p2align 5\n\t"
+                         ".rept %0\n\t"
+                         "s_nop 0\n\t"
+                         ".endr\n"
+                         "1:" : : "n"(pad_words));
+        }
+#endif
         for(index_t k = 1; k < num_loop - 1; k += 2)
         {
             stage(number<1>{}, number<0>{}, k);
@@ -1468,7 +1486,9 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         return acc;
     }
 
-    template <typename FinalStore = null_type, bool PairedStages = !std::is_same_v<FinalStore, null_type>>
+    template <typename FinalStore = null_type,
+              bool PairedStages = !std::is_same_v<FinalStore, null_type>,
+              bool FullTile = false>
     CK_TILE_DEVICE void run_raw_into(const ADataType* a_base,
                                      index_t lda,
                                      index_t m_valid,
@@ -1480,7 +1500,8 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                                      AccTile& acc,
                                      void* p_smem,
                                      const FinalStore& store = {},
-                                     std::bool_constant<PairedStages> = {}) const
+                                     std::bool_constant<PairedStages> = {},
+                                     std::bool_constant<FullTile> = {}) const
     {
         char* const lds   = static_cast<char*>(p_smem);
         const index_t wid = get_warp_id();
@@ -1599,11 +1620,11 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             if constexpr(PairedStages)
             {
                 if(consumer_id < kConsumerSplitWave)
-                    consumer_run_even<false>(consumer_id, num_loop, a_rb, b_rsrc, b_pr,
-                                             b_regs, a_regs, vmem_diag, acc, store);
+                    consumer_run_even<false, FullTile>(consumer_id, num_loop, a_rb, b_rsrc, b_pr,
+                                                       b_regs, a_regs, vmem_diag, acc, store);
                 else
-                    consumer_run_even<true>(consumer_id, num_loop, a_rb, b_rsrc, b_pr,
-                                            b_regs, a_regs, vmem_diag, acc, store);
+                    consumer_run_even<true, FullTile>(consumer_id, num_loop, a_rb, b_rsrc, b_pr,
+                                                      b_regs, a_regs, vmem_diag, acc, store);
             }
             else if(consumer_id < kConsumerSplitWave)
             {

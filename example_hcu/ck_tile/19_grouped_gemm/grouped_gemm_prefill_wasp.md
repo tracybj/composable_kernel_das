@@ -1,4 +1,14 @@
-# gfx936 BF16 NT prefill 的 WASP 优化
+# gfx936 NT prefill 的 WASP 优化
+
+## FP16 实例 7010 的稳态循环布局
+
+在 gfx936 上，[consumer_run_even](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp) 为 FP16 的 256×256 双槽循环调整指令位置。启用范围是采用 `0+4` 或 `1+3` 预取的融合写回路径和完整 tile 专用路径。普通短 K 的循环后写回、`2+2`、128×128 尾块和 BF16 均保留原布局。
+
+目标是让 C′ 和 C 的循环入口地址对 32 取余分别为 **0 和 12 字节**。每个 consumer wave 在首轮完成后跳过一次填充，后续循环回跳直接进入循环体。预取时机、等待和写回顺序保持不变。
+
+当前 DTK 6.3.3 的 `-O3` 编译结果中，从填充结束到 C′、C 循环入口分别还有 32、16 字节。汇编先对齐到 32 字节，C 路径再填充 28 字节，因而 C 的入口余数为 `(28 + 16) % 32 = 12`。更换编译器或调整循环前的代码后，可以用 `llvm-objdump -d --mcpu=gfx936` 查看设备代码，定位每轮包含 256 条 MMAC 的循环，核对回跳目标地址和填充位置。这里的 32 字节是实验使用的布局周期。
+
+## BF16 实例 7000 的优化记录
 
 截至 2026-11-30，范围为本工作区的 grouped GEMM、`M ≥ 2048`。当前实例 `7000` 使用 producer-A、双缓冲、consumer B 的硬件 cache swizzle、分块 LDS 重排和 BF16 宽写。WASP 在启动时选择 CTA 遍历、consumer B 的预取节奏、尾批切分和写回调度。11 月 20 日全量表还使用了多版 consumer 预取节奏和 CTA 同步。表中各行的吞吐属于对应的实验二进制。[当前启动入口](instances/grouped_gemm_prefill_wasp_bf16_nt_device_args.cpp) · [310 行冻结路由](../../../../ggemm/prefill_all310_four_producers_gpu6_20261120/frozen_routes.csv)
 
