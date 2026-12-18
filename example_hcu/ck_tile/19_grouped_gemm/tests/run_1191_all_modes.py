@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 MODE_SPECS: Dict[str, Dict[str, str]] = {
     "bf16_nn": {"dtype": "bf16", "layout": "NN", "output_dtype": "bf16", "scale": "none"},
     "fp16_nn": {"dtype": "fp16", "layout": "NN", "output_dtype": "fp16", "scale": "none"},
+    "fp16_nt": {"dtype": "fp16", "layout": "NT", "output_dtype": "fp16", "scale": "none"},
     "bf16_nt": {"dtype": "bf16", "layout": "NT", "output_dtype": "bf16", "scale": "none"},
     "int8_nn": {"dtype": "int8", "layout": "NN", "output_dtype": "bf16", "scale": "rowcol"},
     "int8_nt": {"dtype": "int8", "layout": "NT", "output_dtype": "bf16", "scale": "rowcol"},
@@ -126,7 +127,7 @@ def parse_log(log_path: Path) -> Dict[str, Dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run 1191 grouped GEMM cases across bf16/int8 x NN/NT.")
+    parser = argparse.ArgumentParser(description="Run 1191 grouped GEMM cases across bf16/fp16/int8 x NN/NT.")
     default_csv = Path(__file__).resolve().parents[1] / "tuning" / "shapes_1191.csv"
     parser.add_argument("--shapes-csv", default=str(default_csv), help="Path to shapes_1191.csv")
     parser.add_argument("--bench-bin", default=None, help="Path to tile_example_grouped_gemm_benchmark")

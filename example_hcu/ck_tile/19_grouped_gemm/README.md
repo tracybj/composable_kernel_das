@@ -363,6 +363,20 @@ cmake --build . --target tile_example_grouped_gemm_device_args_query_test tile_e
 - `tile_example_grouped_gemm_device_args_query_test`：C ABI（`v1` / `v2`）路由选择与调优枚举单元测试。
 - `tile_example_grouped_gemm_benchmark`：同时包含 `bf16` / `fp16` / `int8` × `NN` / `NT` 的全量统一性能与正确性测试入口。
 
+#### gfx936 FP16 NT 的 device-args v1 路径
+
+统一 benchmark 的 `--dtype=fp16 --layout=NT` 与 BF16 NT 共用 `instances/w16a16_nt` 下的实现和编译选项。A、B、C 为 FP16，累加用 FP32。A 和 B 在 K 维连续，C 在 N 维连续。下表列出常规选择条件，完整的边界和整数范围检查见 [selector](../../../include/ck_tile/ops/gemm/grouped_gemm_selector.hpp)。
+
+| 路径 | FP16 ID | BF16 ID | 默认选择条件 |
+|---|---:|---:|---|
+| SmallM | 6100 | 6002 | M ≤ 256，K 为 8 的倍数 |
+| WASP | 7010 | 7000 | M ≥ 2048，N 为 256 的倍数，K 为 64 的倍数，优先检查下一行 |
+| Uniform256 | 7011 | 7001 | G=64，N=256，K=512，2048 ≤ M ≤ 16384 且 M 为 256 的倍数 |
+
+调用 v1 接口时，各组尺寸须相同且非空，使用 `num_cu=0`。仅在描述符满足紧密存储和对齐要求时，为 SmallM 设置 `CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1`，或为两个 prefill 实例设置 `CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1`。未声明时由 selector 选择通用路径。显式调优可用 `--instance-id`，候选仍需通过 probe。
+
+FP16 WASP 的 256×256 双槽主循环在融合写回或完整 tile 专用路径下，为 0+4 和 1+3 预取调整指令布局。C′、C 循环回跳目标地址对 32 取余分别为 0、12 字节。填充位于稳态循环外，更新编译器后应重新核对反汇编。
+
 ### 2. 单独测试
 
 测试时请显式指定单卡（例如 `HIP_VISIBLE_DEVICES=0`）：
@@ -377,6 +391,11 @@ cmake --build . --target tile_example_grouped_gemm_device_args_query_test tile_e
      ```bash
      HIP_VISIBLE_DEVICES=0 ./bin/tile_example_grouped_gemm_benchmark \
        --dtype=bf16 --layout=NN --groups=32 --m=32 --n=1024 --k=2048 --validate=1 --time=1
+     ```
+   - **FP16 NT**
+     ```bash
+     HIP_VISIBLE_DEVICES=0 ./bin/tile_example_grouped_gemm_benchmark \
+       --dtype=fp16 --layout=NT --groups=8 --m=2048 --n=4096 --k=7168 --validate=1 --time=1
      ```
    - **BF16 NT**：
      ```bash
@@ -394,13 +413,16 @@ cmake --build . --target tile_example_grouped_gemm_device_args_query_test tile_e
      - 添加 `--instance-id=<id>` 可绕过默认 selector 强制运行指定实现。
      - 性能精测时建议设 `--validate=0 --warmup=10 --repeat=20 --time=1`。
 
-### 3. 1191 Case 四类型批量脚本测试
+### 3. 1191 Case 批量脚本测试
 
 批量脚本的 `--v` / `--validate` 支持 `0`（关闭，默认）、`1`（GPU Ref）、`2`（CPU Ref）；默认使用 `--gpu=0`、输出至 `./grouped_gemm_1191_run`。
 
-在仓库根目录使用 [tests/run_1191_all_modes.py](tests/run_1191_all_modes.py) 基于 [tuning/shapes_1191.csv](tuning/shapes_1191.csv) 批量测试全部 1191 个 shape 的四种类型（`bf16_nn`、`bf16_nt`、`int8_nn`、`int8_nt`）：
+在仓库根目录使用 [tests/run_1191_all_modes.py](tests/run_1191_all_modes.py) 基于 [tuning/shapes_1191.csv](tuning/shapes_1191.csv) 默认批量测试全部 1191 个 shape 的四种类型（`bf16_nn`、`bf16_nt`、`int8_nn`、`int8_nt`）：
 
 ```bash
+# 单独验证 FP16 NT
+python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py --modes fp16_nt --gpu 0 --validate 1 --init fast
+
 # 全量 1191 × 4 性能测试（默认 GPU 0、关闭校验、输出到当前目录下 ./grouped_gemm_1191_run）
 python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py
 

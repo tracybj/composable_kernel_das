@@ -8,11 +8,11 @@
 
 namespace ck_tile {
 
-// gfx936 BF16 NT prefill pipeline. All waves load both operands and compute.
+// gfx936 FP16/BF16 NT prefill pipeline. All waves load both operands and compute.
 // By default, eight waves own 64x128 output tiles within a 256x256 CTA.
 // The MMAC operand order is B first, making neighboring output lanes cover N.
 // VectorEpilogue is an optional LDS transpose/store control; the default writes
-// converted BF16 values directly from accumulators using buffer_store_short
+// converted 16-bit values directly from accumulators using buffer_store_short
 // when the C descriptor fits below 2 GiB, retaining a global-store fallback.
 //
 // Run contract (checked by the caller, not by this device entry):
@@ -20,10 +20,10 @@ namespace ck_tile {
 // - M == BlockM. A/out already point at this CTA's M origin. n_base >= 0 is a
 //   multiple of BlockN, N >= n_base + BlockN, K >= 64, K divisible by 32.
 // - Logical A[M,K] and B[N,K] both have contiguous K. A/B are 16-byte aligned;
-//   lda/ldb count BF16 elements, are at least K, and are divisible by eight.
+//   lda/ldb count 16-bit elements, are at least K, and are divisible by eight.
 // - M*lda*2 and N*ldb*2, including each final row's stride padding, are both
 //   strictly below 2 GiB, as required by the raw input buffer descriptors.
-// - out is BF16-aligned, ldc >= N, and the complete BlockM x BlockN tile is
+// - out is 2-byte aligned, ldc >= N, and the complete BlockM x BlockN tile is
 //   valid. C = A*B^T with alpha=1, beta=0, no split-K and no input/output alias.
 //   A 16-byte-aligned out and ldc divisible by eight enable vector stores in
 //   VectorEpilogue; otherwise its existing scalar store fallback is retained.
@@ -50,7 +50,7 @@ namespace ck_tile {
 // TileSize=128 is an experimental occupancy control. Eight waves use 32x64
 // wave tiles; four waves use 64x64 wave tiles. Both retain the K32 ring and
 // use 32 KiB LDS. The default remains the measured 256x256 / eight-wave path.
-template <bool VectorEpilogue = false, int TileSize = 256, int NumWaves = 8>
+template <bool VectorEpilogue = false, int TileSize = 256, int NumWaves = 8, typename DataType = bf16_t>
 struct GemmPipelineAgBgCrPrefill
 {
     static_assert((TileSize == 256 && NumWaves == 8) ||
@@ -76,7 +76,7 @@ struct GemmPipelineAgBgCrPrefill
     using Operand  = uint16_t __attribute__((ext_vector_type(4)));
     using Fragment = uint16_t __attribute__((ext_vector_type(8)));
     using Acc      = float __attribute__((ext_vector_type(4)));
-    using Helpers  = GemmPipelineAgBgCrSmallM<64, 64, 32>;
+    using Helpers  = GemmPipelineAgBgCrSmallM<64, 64, 32, false, DataType>;
 
     struct Operands
     {
@@ -183,7 +183,7 @@ struct GemmPipelineAgBgCrPrefill
                     const auto initial = First && half.value == 0 ? zero : accumulators.c[m][n];
                     const Operand av = HalfOperand<half.value>(operands.a[Bank][m]);
                     const Operand bv = HalfOperand<half.value>(operands.b[Bank][n]);
-                    accumulators.c[m][n] = __builtin_hcu_mmac_f32_16x16x16_bf16(bv, av, initial);
+                    accumulators.c[m][n] = gemm_mmac_16x16x16<DataType>(bv, av, initial);
                 });
             });
         });
@@ -242,10 +242,7 @@ struct GemmPipelineAgBgCrPrefill
 
     CK_TILE_DEVICE static uint16_t Convert(float value)
     {
-        if constexpr(CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
-            return Helpers::FastBf16NanClass(value);
-        else
-            return bit_cast<uint16_t>(type_convert<bf16_t>(value));
+        return Helpers::template ConvertOutput<true>(value);
     }
     CK_TILE_DEVICE static int OutputOffset(int row, int col)
     {
@@ -260,7 +257,7 @@ struct GemmPipelineAgBgCrPrefill
                "n"(Offset) : "memory");
     }
     CK_TILE_DEVICE static void Store(const Accumulators& accumulators,
-                                     bf16_t* out,
+                                     DataType* out,
                                      int M,
                                      int N,
                                      int ldc,
@@ -364,9 +361,9 @@ struct GemmPipelineAgBgCrPrefill
         }
     }
 
-    CK_TILE_DEVICE static void Run(const bf16_t* a,
-                                   const bf16_t* b,
-                                   bf16_t* out,
+    CK_TILE_DEVICE static void Run(const DataType* a,
+                                   const DataType* b,
+                                   DataType* out,
                                    index_t M,
                                    index_t N,
                                    index_t K,

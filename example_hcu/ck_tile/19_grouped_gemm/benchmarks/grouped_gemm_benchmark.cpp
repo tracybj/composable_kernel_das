@@ -900,7 +900,7 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
     problem.n.extent    = n;
     problem.k.kind      = CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1;
     problem.k.extent    = k;
-    if(is_bf16 && layout_v1 == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1 && k % 8 == 0)
+    if(layout_v1 == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1 && opts.num_cu == 0 && k % 8 == 0)
     {
         if(m <= 256)
             problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1;

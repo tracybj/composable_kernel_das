@@ -178,7 +178,31 @@ int run_table_tests()
                                              2048);
     invalid_two_variable.k = GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(8192);
 
+    const auto fp16_nt = [](int g, int m, int n, int k) {
+        auto p = make_fixed_m_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
+                                      GroupedGemmLayout::nt, g, m, n, k);
+        p.group_lengths_are_ragged     = false;
+        p.small_m_inputs_are_compatible = true;
+        p.wasp_inputs_are_compatible    = true;
+        return p;
+    };
+    auto no_small_m = defaults;
+    no_small_m.enable_gfx936_small_m = false;
+    auto ragged_nt = fp16_nt(2, 256, 256, 512);
+    ragged_nt.group_lengths_are_ragged = true;
+
     const std::vector<TestCase> cases{
+        {"gfx936 FP16 NT decode", fp16_nt(2, 256, 256, 512), defaults,
+         GroupedGemmInstanceId::gfx936_fp16_nt_small_m},
+        {"gfx936 FP16 NT decode disabled", fp16_nt(2, 256, 256, 512), no_small_m,
+         GroupedGemmInstanceId::v4_64_nonpadding},
+        {"gfx936 FP16 NT ragged", ragged_nt, defaults, GroupedGemmInstanceId::v4_64_nonpadding},
+        {"gfx936 FP16 NT partial K64", fp16_nt(2, 512, 256, 520), defaults,
+         GroupedGemmInstanceId::v4_64_full_padding},
+        {"gfx936 FP16 NT WASP", fp16_nt(8, 16384, 4096, 7168), defaults,
+         GroupedGemmInstanceId::gfx936_fp16_nt_prefill_wasp},
+        {"gfx936 FP16 NT Uniform256", fp16_nt(64, 2048, 256, 512), defaults,
+         GroupedGemmInstanceId::gfx936_fp16_nt_prefill_uniform256},
         {"gfx946 FP16 NT small aligned N uses generic V4 nonpadding",
          make_problem(GroupedGemmArch::gfx946, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nt, 1, 64, 128, 128),
@@ -481,11 +505,11 @@ int run_table_tests()
                       GroupedGemmLayout::nt, 1, 512, 512, 513),
          defaults,
          GroupedGemmInstanceId::v4_128_full_padding},
-        {"FP16 N aligned fallback",
+        {"FP16 N aligned K tail fallback",
          make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nt, 1, 511, 512, 511),
          defaults,
-         GroupedGemmInstanceId::v4_64_nonpadding},
+         GroupedGemmInstanceId::v4_64_full_padding},
         {"full fallback",
          make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nt, 1, 511, 513, 511),
@@ -546,11 +570,11 @@ int run_table_tests()
                       GroupedGemmLayout::nn, 1, 255, 3072, 1232),
          defaults,
          GroupedGemmInstanceId::v4_64_nonpadding},
-        {"Family-B NT near miss",
+        {"gfx936 FP16 NT K tail without SmallM contract",
          make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nt, 1, 255, 3072, 1232),
          defaults,
-         GroupedGemmInstanceId::v4_64_nonpadding},
+         GroupedGemmInstanceId::v4_64_full_padding},
         {"Family-B N near miss",
          make_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::fp16,
                       GroupedGemmLayout::nn, 1, 255, 2944, 1232),

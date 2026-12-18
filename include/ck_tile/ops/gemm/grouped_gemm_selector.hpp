@@ -311,8 +311,11 @@ enum class GroupedGemmInstanceId
     bf16_tn_fp32_transposed_accumulate = 6000,
     fp16_tn_fp32_transposed_accumulate = 6001,
     gfx936_bf16_nt_small_m = 6002,
+    gfx936_fp16_nt_small_m = 6100,
     gfx936_bf16_nt_prefill_wasp = 7000,
-    gfx936_bf16_nt_prefill_uniform256 = 7001
+    gfx936_fp16_nt_prefill_wasp = 7010,
+    gfx936_bf16_nt_prefill_uniform256 = 7001,
+    gfx936_fp16_nt_prefill_uniform256 = 7011
 
 };
 
@@ -336,7 +339,7 @@ struct GroupedGemmCandidateIdentity
     GroupedGemmCandidateFamily family;
 };
 
-inline constexpr std::array<GroupedGemmCandidateIdentity, 129>
+inline constexpr std::array<GroupedGemmCandidateIdentity, 132>
     grouped_gemm_candidate_registry{{
         {GroupedGemmInstanceId::bw_family_selected,
          "bw_family.selected",
@@ -621,11 +624,20 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 129>
         {GroupedGemmInstanceId::gfx936_bf16_nt_small_m,
          "small_m.selected",
          GroupedGemmCandidateFamily::small_m},
+        {GroupedGemmInstanceId::gfx936_fp16_nt_small_m,
+         "small_m.selected.fp16",
+         GroupedGemmCandidateFamily::small_m},
         {GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp,
          "wasp.prefill.producer_a.256x256",
          GroupedGemmCandidateFamily::wasp},
+        {GroupedGemmInstanceId::gfx936_fp16_nt_prefill_wasp,
+         "wasp.prefill.producer_a.256x256.fp16",
+         GroupedGemmCandidateFamily::wasp},
         {GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256,
          "prefill.uniform.256x256x32",
+         GroupedGemmCandidateFamily::prefill_uniform},
+        {GroupedGemmInstanceId::gfx936_fp16_nt_prefill_uniform256,
+         "prefill.uniform.256x256x32.fp16",
          GroupedGemmCandidateFamily::prefill_uniform},
         {GroupedGemmInstanceId::fp16_nn_m64_columns,
          "decode.fp16.nn.m64_columns", GroupedGemmCandidateFamily::v7},
@@ -694,8 +706,11 @@ enum class GroupedGemmSelectionReason
     v7_bf16_nn_packed_tail = 7070,
     v7_bf16_nn_wave_aligned = 7072,
     gfx936_bf16_nt_small_m = 6002,
+    gfx936_fp16_nt_small_m = 6100,
     gfx936_bf16_nt_prefill_wasp = 7000,
+    gfx936_fp16_nt_prefill_wasp = 7010,
     gfx936_bf16_nt_prefill_uniform256 = 7001,
+    gfx936_fp16_nt_prefill_uniform256 = 7011,
     gfx936_fp16_nn_prefill = 7100,
     gfx936_fp16_nn_decode = 7102,
 };
@@ -740,7 +755,8 @@ constexpr bool is_grouped_gemm_small_m_compatible(const GroupedGemmProblem& prob
     constexpr std::int64_t max_input_elements = ((std::int64_t{1} << 31) - 1) / 2;
     return problem.small_m_inputs_are_compatible &&
            problem.arch == GroupedGemmArch::gfx936 &&
-           problem.data_type == GroupedGemmDataType::bf16 &&
+           (problem.data_type == GroupedGemmDataType::bf16 ||
+            problem.data_type == GroupedGemmDataType::fp16) &&
            problem.layout == GroupedGemmLayout::nt &&
            problem.m.kind == GroupedGemmDimensionKind::common &&
            problem.n.kind == GroupedGemmDimensionKind::common &&
@@ -827,12 +843,15 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
 
     if(policy.enable_gfx936_small_m && is_grouped_gemm_small_m_compatible(problem))
     {
+        if(problem.data_type == GroupedGemmDataType::fp16)
+            return {GroupedGemmInstanceId::gfx936_fp16_nt_small_m,
+                    GroupedGemmSelectionReason::gfx936_fp16_nt_small_m};
         return {GroupedGemmInstanceId::gfx936_bf16_nt_small_m,
                 GroupedGemmSelectionReason::gfx936_bf16_nt_small_m};
     }
 
     if(policy.enable_gfx936_prefill_wasp && problem.wasp_inputs_are_compatible &&
-       problem.arch == GroupedGemmArch::gfx936 && problem.data_type == GroupedGemmDataType::bf16 &&
+       problem.arch == GroupedGemmArch::gfx936 &&
        problem.layout == GroupedGemmLayout::nt && !problem.group_lengths_are_ragged &&
        !problem.may_have_empty_groups && problem.m.kind == GroupedGemmDimensionKind::common &&
        problem.k.kind == GroupedGemmDimensionKind::common)
@@ -845,9 +864,15 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
             if(problem.group_count == 64 && n == 256 && k == 512 &&
                m <= 16384 && m % 256 == 0)
             {
+                if(problem.data_type == GroupedGemmDataType::fp16)
+                    return {GroupedGemmInstanceId::gfx936_fp16_nt_prefill_uniform256,
+                            GroupedGemmSelectionReason::gfx936_fp16_nt_prefill_uniform256};
                 return {GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256,
                         GroupedGemmSelectionReason::gfx936_bf16_nt_prefill_uniform256};
             }
+            if(problem.data_type == GroupedGemmDataType::fp16)
+                return {GroupedGemmInstanceId::gfx936_fp16_nt_prefill_wasp,
+                        GroupedGemmSelectionReason::gfx936_fp16_nt_prefill_wasp};
             return {GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp,
                     GroupedGemmSelectionReason::gfx936_bf16_nt_prefill_wasp};
         }
@@ -1546,6 +1571,10 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
         return {GroupedGemmInstanceId::v6_m32_nonpadding_mle8_family_b_gfx936,
                 GroupedGemmSelectionReason::p1_family_b_v6_m32_mle8_gfx936};
     }
+    // An aligned N does not make a partial K64 safe for FP16 NT.
+    if(problem.arch == GroupedGemmArch::gfx936 && is_nt && !is_bf16 && k % 64 != 0)
+        return {GroupedGemmInstanceId::v4_64_full_padding,
+                GroupedGemmSelectionReason::v4_fallback};
     if(n % 128 == 0)
     {
         return {GroupedGemmInstanceId::v4_64_nonpadding,

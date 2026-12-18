@@ -97,6 +97,15 @@ bool expect_selection(ck_tile_hcu_grouped_gemm_problem_v1 problem,
     return true;
 }
 
+bool check_probe(const ck_tile_hcu_grouped_gemm_problem_v1& p, std::uint32_t id, bool supported)
+{
+    ck_tile_hcu_grouped_gemm_candidate_probe_v1 probe{};
+    probe.struct_size = sizeof(probe);
+    probe.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+    return ck_tile_hcu_grouped_gemm_probe_instance_v1(&p, id, &probe) == 0 &&
+           (probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1) == supported;
+}
+
 } // namespace
 
 int main()
@@ -121,7 +130,25 @@ int main()
     constexpr std::uint32_t all_layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
-    constexpr std::array<CandidateExpected, 26> expected{{
+    constexpr std::array<CandidateExpected, 29> expected{{
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_SMALL_M_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_SMALL_M_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_PREFILL_WASP_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_WASP_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_PREFILL_UNIFORM256_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_PREFILL_UNIFORM_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1},
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_GFX936_V3_V1,
          all_arch,
@@ -568,14 +595,26 @@ int main()
 
     if(target == ck_tile::hcu_target_enum::gfx936)
     {
-        const auto check_nn_v7 = [&](const ck_tile_hcu_grouped_gemm_problem_v1& p,
-                                       std::uint32_t id, bool supported) {
-            ck_tile_hcu_grouped_gemm_candidate_probe_v1 probe{};
-            probe.struct_size = sizeof(probe);
-            probe.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
-            return ck_tile_hcu_grouped_gemm_probe_instance_v1(&p, id, &probe) == 0 &&
-                   (probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1) == supported;
+#if defined(CK_TILE_TEST_W16A16_NT_PROVIDERS)
+        const auto check_fp16_nt = [&](int g, int m, int n, int k, std::uint32_t id) {
+            auto p = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
+                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1, g, m, n, k);
+            tuning_passed &= check_probe(p, id, false);
+            p.problem_flags = m <= 256
+                ? CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1
+                : CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1;
+            tuning_passed &= expect_selection(p, id, "gfx936_fp16_nt");
+            tuning_passed &= check_probe(p, id, true);
+            p.data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1;
+            tuning_passed &= check_probe(p, id, false);
         };
+        check_fp16_nt(2, 128, 256, 512, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_SMALL_M_V1);
+        check_fp16_nt(8, 2048, 2048, 512,
+                      CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_PREFILL_WASP_V1);
+        check_fp16_nt(64, 2048, 256, 512,
+                      CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_FP16_NT_PREFILL_UNIFORM256_V1);
+#endif
+        const auto check_nn_v7 = check_probe;
         // Builds may omit the gfx936 provider. Use the existing V7 provider's
         // availability to set expectations for the compiled FP16 V7 routes.
         auto fp16 = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,

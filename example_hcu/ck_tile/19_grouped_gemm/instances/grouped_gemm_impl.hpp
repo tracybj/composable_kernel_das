@@ -1526,7 +1526,7 @@ template <typename Config>
 int launch_grouped_gemm_prefill_wasp_config(void* args, int groups, int m, int n, int k,
                                             hipStream_t stream)
 {
-    using T   = ck_tile::bf16_t;
+    using T   = typename Config::DataType;
     using Row = ck_tile::tensor_layout::gemm::RowMajor;
     using Col = ck_tile::tensor_layout::gemm::ColumnMajor;
     const int tiles = groups * ck_tile::integer_divide_ceil(m, Config::M_Tile) *

@@ -670,6 +670,10 @@ ck_tile_hcu_grouped_gemm_apply_default_route_disables(
     tile_example_grouped_gemm_device_args_query_test)
 target_link_libraries(tile_example_grouped_gemm_device_args_query_test
     PRIVATE ck_tile_hcu_grouped_gemm)
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16 AND TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
+        PRIVATE CK_TILE_TEST_W16A16_NT_PROVIDERS)
+endif()
 if(TARGET ck_tile_hcu_grouped_gemm_decode_bf16)
     target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
         PRIVATE CK_TILE_TEST_BF16_NN_DECODE_PROVIDERS)
@@ -990,6 +994,18 @@ add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_bf16_nt_small_m_fast
 add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_bf16_nt_wasp_prefill_fast_smoke
     tile_example_grouped_gemm_bf16_fast
     --dtype=bf16 --layout=NT --groups=8 --m=2048 --n=2048 --k=512 --validate=1 --time=0)
+
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16 AND TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
+    add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_fp16_nt_small_m_fast_smoke
+        tile_example_grouped_gemm_benchmark
+        --dtype=fp16 --layout=NT --groups=4 --m=128 --n=256 --k=512 --validate=1 --time=0)
+    add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_fp16_nt_wasp_prefill_fast_smoke
+        tile_example_grouped_gemm_benchmark
+        --dtype=fp16 --layout=NT --groups=2 --m=2048 --n=512 --k=768 --validate=1 --time=0)
+    add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_fp16_nt_uniform256_fast_smoke
+        tile_example_grouped_gemm_benchmark
+        --dtype=fp16 --layout=NT --groups=64 --m=2048 --n=256 --k=512 --validate=1 --time=0)
+endif()
 
 add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_int8_nn_bf16_fast_smoke
     tile_example_grouped_gemm_int8_fast

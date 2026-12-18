@@ -10,32 +10,17 @@
 // device architecture and the caller's explicit SmallM descriptor promise.
 // Keep the descriptors unchanged: SmallM uses group_karg and computes its own
 // (tile, group) grid, independently of the generic kernel's block_start/end.
-extern "C" int ck_tile_hcu_grouped_gemm_small_m_bf16_nt_device_args(
-    void* device_args,
-    int groups,
-    std::int64_t m,
-    std::int64_t n,
-    std::int64_t k,
-    hipStream_t stream)
+int launch_grouped_gemm_small_m_device_args(const ck_tile::GroupedGemmProblem& problem,
+                                            void* device_args,
+                                            hipStream_t stream)
 {
-    ck_tile::GroupedGemmProblem problem;
-    problem.arch       = ck_tile::GroupedGemmArch::gfx936;
-    problem.data_type  = ck_tile::GroupedGemmDataType::bf16;
-    problem.layout     = ck_tile::GroupedGemmLayout::nt;
-    problem.group_count = groups;
-    problem.m = ck_tile::GroupedGemmDimensionSummary::Common(m);
-    problem.n = ck_tile::GroupedGemmDimensionSummary::Common(n);
-    problem.k = ck_tile::GroupedGemmDimensionSummary::Common(k);
-    problem.small_m_inputs_are_compatible = true;
     if(device_args == nullptr || !ck_tile::is_grouped_gemm_small_m_compatible(problem))
         return static_cast<int>(hipErrorInvalidValue);
 
-    // The packed-span bounds above also prove all dimensions fit index_t.
-    return static_cast<int>(ck_tile::launch_grouped_gemm_small_m(
-        static_cast<const ck_tile::GemmTransKernelArg*>(device_args),
-        groups,
-        static_cast<ck_tile::index_t>(m),
-        static_cast<ck_tile::index_t>(n),
-        static_cast<ck_tile::index_t>(k),
-        stream));
+    const auto launch = problem.data_type == ck_tile::GroupedGemmDataType::fp16
+        ? ck_tile::launch_grouped_gemm_small_m<ck_tile::half_t>
+        : ck_tile::launch_grouped_gemm_small_m<ck_tile::bf16_t>;
+    return static_cast<int>(launch(static_cast<const ck_tile::GemmTransKernelArg*>(device_args),
+                                   problem.group_count, problem.m.extent, problem.n.extent,
+                                   problem.k.extent, stream));
 }

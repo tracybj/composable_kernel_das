@@ -1463,6 +1463,17 @@ int run(const Options& options)
     problem.k             = plan.variable_k ? device_dimension(plan.capacity)
                                             : common_dimension(options.k);
 
+    // Common NT groups use packed, K-contiguous inputs in build_device_args.
+    // The fixed grid requires num_cu == 0. Keep CU-limited launches on the fallback.
+    if(problem.layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1 &&
+       !plan.variable_m && !plan.variable_k && options.num_cu == 0 && options.k % 8 == 0)
+    {
+        if(options.m <= 256)
+            problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1;
+        if(options.m >= 2048 && options.n % 256 == 0 && options.k % 64 == 0)
+            problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1;
+    }
+
     // 关键流程 2：pure selector 只返回已经预编译的 stable InstanceId；这里不会
     // 根据 M/N/K 在运行时实例化任何 C++ template。
     ck_tile_hcu_grouped_gemm_selection_v1 selection{};

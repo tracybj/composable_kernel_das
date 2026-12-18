@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "ck_tile/core.hpp"
+#include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 
 namespace ck_tile {
 
@@ -13,19 +13,19 @@ enum class SmallMPrivateLoadPolicy
     DirectToLds,
 };
 
-// BF16 NT small-M pipeline for gfx936. Each wave owns a 16/32/64-row tile.
+// FP16/BF16 NT small-M pipeline for gfx936. Each wave owns a 16/32/64-row tile.
 // Both load policies use one private XOR-swizzled LDS slab and the same K
 // loop/output path. Register loads prefetch into VGPRs before storing to LDS;
 // DirectToLds loads first retire this wave's current LDS reads, then prefetch
 // directly into the slab. Waves do not share the slab or use CTA barriers.
 // LLVM tracks register-load dependencies; direct LDS loads explicitly wait
-// in the VMEM domain. The drained slab also rearranges BF16 vector output.
+// in the VMEM domain. The drained slab also rearranges 16-bit vector output.
 //
 // Contract: positive dimensions, K and A/B row strides divisible by eight,
 // 16-byte aligned inputs, at most MPerWave valid rows per invocation. K tails
 // are masked in eight-element vectors; N and M tails are masked independently.
-// Accumulation is FP32; the output is BF16 with alpha=1, beta=0.
-template <index_t M_, index_t N_ = 16, index_t K_ = 128, bool PrefetchAfterStore_ = false>
+// FP32 accumulators convert to the input type with alpha=1, beta=0.
+template <index_t M_, index_t N_ = 16, index_t K_ = 128, bool PrefetchAfterStore_ = false, typename DataType = bf16_t>
 struct GemmPipelineAgBgCrSmallM
 {
     static constexpr index_t MPerWave  = M_;
@@ -124,7 +124,7 @@ struct GemmPipelineAgBgCrSmallM
                 static_for<0, MR, 1>{}([&](auto m) {
                     static_for<0, NR, 1>{}([&](auto n) {
 #if defined(__gfx936__)
-                        c[m][n] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                        c[m][n] = gemm_mmac_16x16x16<DataType>(
                             av[m].half[h], bv[n].half[h], c[m][n]);
 #else
                         (void)c;
@@ -176,7 +176,7 @@ struct GemmPipelineAgBgCrSmallM
                 static_for<0, MR, 1>{}([&](auto m) {
                     static_for<0, NR, 1>{}([&](auto n) {
 #if defined(__gfx936__)
-                        c[m][n] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                        c[m][n] = gemm_mmac_16x16x16<DataType>(
                             av[m].half[h], bv[n].half[h], c[m][n]);
 #else
                         (void)c;
@@ -267,9 +267,9 @@ struct GemmPipelineAgBgCrSmallM
 
     template <bool Aligned,
               SmallMPrivateLoadPolicy LoadPolicy = SmallMPrivateLoadPolicy::Register>
-    CK_TILE_DEVICE static void Run(const bf16_t* a,
-                                   const bf16_t* b,
-                                   bf16_t* out,
+    CK_TILE_DEVICE static void Run(const DataType* a,
+                                   const DataType* b,
+                                   DataType* out,
                                    index_t M,
                                    index_t N,
                                    index_t K,
@@ -339,13 +339,7 @@ struct GemmPipelineAgBgCrSmallM
             static_for<0, NR, 1>{}([&](auto n) {
                 static_for<0, 4, 1>{}([&](auto j) {
                     const int col = n * 16 + (lane >> 4) + j * 4;
-                    // Preserve non-default framework rounding policies.
-                    uint16_t value;
-                    if constexpr(CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT ==
-                                 CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
-                        value = FastBf16(c[m][n][j.value]);
-                    else
-                        value = bit_cast<uint16_t>(type_convert<bf16_t>(c[m][n][j.value]));
+                    const auto value = ConvertOutput(c[m][n][j.value]);
                     *reinterpret_cast<uint16_t*>(smem + OutputOffset(row, col)) = value;
                 });
             });
@@ -392,7 +386,7 @@ struct GemmPipelineAgBgCrSmallM
         Dword4 r = RawResource(p, stride, rows);
         if constexpr(CacheSwizzle)
         {
-            const uint32_t bytes = uint32_t(stride) * sizeof(bf16_t);
+            const uint32_t bytes = uint32_t(stride) * sizeof(DataType);
             const bool physical = bytes >= 64 && bytes <= 0x3fff &&
                                   (bytes & (bytes - 1)) == 0;
             if(physical)
@@ -418,7 +412,7 @@ struct GemmPipelineAgBgCrSmallM
             static_for<0, 2, 1>{}([&](auto h) {
                 static_for<0, MR, 1>{}([&](auto m) {
                     static_for<0, NR, 1>{}([&](auto n) {
-                        c[m][n] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                        c[m][n] = gemm_mmac_16x16x16<DataType>(
                             stage.a[m][q].half[h], stage.b[n][q].half[h], c[m][n]);
                     });
                 });
@@ -443,10 +437,10 @@ struct GemmPipelineAgBgCrSmallM
                 static_for<0, MR, 1>{}([&](auto m) {
                     static_for<0, NR, 1>{}([&](auto n) {
                         if constexpr(q.value == 0 && h.value == 0)
-                            c[m][n] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                            c[m][n] = gemm_mmac_16x16x16<DataType>(
                                 stage.a[m][q].half[h], stage.b[n][q].half[h], zero);
                         else
-                            c[m][n] = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                            c[m][n] = gemm_mmac_16x16x16<DataType>(
                                 stage.a[m][q].half[h], stage.b[n][q].half[h], c[m][n]);
                     });
                 });
@@ -487,6 +481,21 @@ struct GemmPipelineAgBgCrSmallM
             : "v"(value), "v"(rounded), "v"(special));
         return uint16_t(result >> 16);
     }
+    template <bool UseNanClass = false>
+    CK_TILE_DEVICE static uint16_t ConvertOutput(float value)
+    {
+        if constexpr(std::is_same_v<DataType, bf16_t> &&
+                     CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
+        {
+            if constexpr(UseNanClass)
+                return FastBf16NanClass(value);
+            else
+                return FastBf16(value);
+        }
+        else
+            return bit_cast<uint16_t>(type_convert<DataType>(value));
+    }
+
     CK_TILE_DEVICE static index_t OutputOffset(index_t row, index_t col)
     {
         return row * N_ * 2 + ((col / 8) ^ (row & (N_ / 8 - 1))) * 16 + (col % 8) * 2;
@@ -586,9 +595,9 @@ struct GemmPipelineAgBgCrSmallM
     template <int WM, int WN, int Slots, bool CacheSwizzle, bool Aligned,
               bool SingleBarrier = false, unsigned VirtualCacheMask = 0,
               bool BufferOutput = false>
-    CK_TILE_DEVICE static void RunCooperative(const bf16_t* a,
-                                              const bf16_t* b,
-                                              bf16_t* out,
+    CK_TILE_DEVICE static void RunCooperative(const DataType* a,
+                                              const DataType* b,
+                                              DataType* out,
                                               index_t M,
                                               index_t N,
                                               index_t K,
@@ -791,17 +800,7 @@ struct GemmPipelineAgBgCrSmallM
             static_for<0, NR, 1>{}([&](auto n) {
                 static_for<0, 4, 1>{}([&](auto j) {
                     const int row = lane & 15, col = n * 16 + (lane >> 4) + j * 4;
-                    uint16_t value;
-                    if constexpr(CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT ==
-                                 CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
-                    {
-                        if constexpr(FastFull)
-                            value = FastBf16NanClass(c[m][n][j.value]);
-                        else
-                            value = FastBf16(c[m][n][j.value]);
-                    }
-                    else
-                        value = bit_cast<uint16_t>(type_convert<bf16_t>(c[m][n][j.value]));
+                    const auto value = ConvertOutput<FastFull>(c[m][n][j.value]);
                     *reinterpret_cast<uint16_t*>(epi + OutputOffset(row, col)) = value;
                 });
             });
