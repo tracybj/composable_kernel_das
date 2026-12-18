@@ -1024,7 +1024,7 @@ void launch_w4a8_compact_decode(const Args* args, const Scales* scales, int grou
 
 template <int Rows, int Batch, int Waves, bool MaskRows_ = false, int KTeams = 1,
           bool WidePackedB = false, bool BatchKHalfReads = false, bool MaskPackedNTail = false,
-          bool PipelineKTail = false, int PackedAReadBatch = 0>
+          bool PipelineKTail = false, int PackedAReadBatch = 0, bool WideB512 = false>
 struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
                            Rows, false, Waves, 4, Batch, true, true, 0, false,
                            ck_tile::int8_nt_b_address::ByteOffset, Waves, true>
@@ -1039,7 +1039,7 @@ struct W4WaspProblem : ck_tile::GroupedInt8NtWaspCoreProblem<
                          ck_tile::GemmPipelineAgBgCrCompV4DefaultPolicy,
                          Waves, Batch, true, true, 0, false, ck_tile::int8_nt_b_address::ByteOffset,
                          true, false, false, false, true, KTeams, WidePackedB, BatchKHalfReads,
-                         MaskPackedNTail, PipelineKTail, PackedAReadBatch>;
+                         MaskPackedNTail, PipelineKTail, PackedAReadBatch, WideB512>;
     static constexpr bool MaskNTail = MaskPackedNTail;
 };
 
@@ -1070,6 +1070,14 @@ using W4WaspPackedKTail =
     W4WaspPackedOutput<W4WaspProblem<Rows, Batch, Waves, false, 1, true, false, true, true>>;
 
 using W4WaspShortPrefill = W4WaspPackedOutput<W4WaspProblem<128, 2, 8, false, 1, true>>;
+
+template <int Waves, bool ReverseOdd = false>
+using W4WaspWideB512 = std::conditional_t<
+    ReverseOdd,
+    W4WaspReverseOddG<W4WaspPackedOutput<
+        W4WaspProblem<128, 2, Waves, false, 1, true, false, false, false, 0, true>>>,
+    W4WaspPackedOutput<
+        W4WaspProblem<128, 2, Waves, false, 1, true, false, false, false, 0, true>>>;
 
 template <class Problem, int K>
 struct W4WaspFixedK : Problem
@@ -2299,11 +2307,36 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                             args, scales, groups, m, n, k, stream);
                     return launch_w4a8_wasp<C, P12, true>(args, scales, groups, m, n, k, stream);
                 }
+                // 4r x 256B WideB BK=512 inside W4Wasp resolves narrow-B burst saturation
+                // on deep K=4096..7168 M=128 tiles.
+                if(k == 4096 && n == 3072)
+                {
+                    if(groups == 8)
+                        return launch_w4a8_wasp<C, W4WaspWideB512<12, false>, true>(
+                            args, scales, groups, m, n, k, stream);
+                    if(groups == 16 || groups >= 48)
+                        return launch_w4a8_wasp<C, W4WaspWideB512<12, true>, true>(
+                            args, scales, groups, m, n, k, stream);
+                    if(groups == 6 || groups == 12)
+                        return launch_w4a8_wasp<C, W4WaspWideB512<8, false>, true>(
+                            args, scales, groups, m, n, k, stream);
+                    if(groups == 24 || groups == 32)
+                        return launch_w4a8_wasp<C, W4WaspWideB512<8, true>, true>(
+                            args, scales, groups, m, n, k, stream);
+                }
+                if(k == 4096 && n >= 4096 && groups >= 64)
+                    return launch_w4a8_wasp<C, W4WaspWideB512<12, true>, true>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 6144 && n == 4096 && groups == 32)
+                    return launch_w4a8_wasp<C, W4WaspWideB512<8, true>, true>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 7168 && n == 4096 && groups == 24)
+                    return launch_w4a8_wasp<C, W4WaspWideB512<8, true>, true>(
+                        args, scales, groups, m, n, k, stream);
                 if(groups >= 64)
                 {
                     if(k == 6144 && n >= 4096)
-                        return launch_w4a8_wasp<
-                            C, W4WaspReverseOddG<W4WaspPackedOutput<W4WaspProblem<128, 2, 12, false, 1, true>>>, true>(
+                        return launch_w4a8_wasp<C, W4WaspWideB512<12, true>, true>(
                             args, scales, groups, m, n, k, stream);
                     if((k == 2048 && n == 4096) || (k == 3072 && n == 3072))
                         return launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<128, 2, 12, false, 1, true>>, true>(

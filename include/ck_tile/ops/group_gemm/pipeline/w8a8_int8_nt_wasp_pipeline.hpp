@@ -340,9 +340,10 @@ template <typename Problem,
           index_t KTeams         = 1,
           bool WidePackedB        = false,
           bool BatchKHalfReads     = false,
-          bool MaskPackedNTail    = false,
-          bool PipelineKTail      = false,
-          index_t PackedAReadBatch = 0>
+          bool MaskPackedNTail     = false,
+          bool PipelineKTail       = false,
+          index_t PackedAReadBatch = 0,
+          bool WideB512            = false>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
@@ -384,7 +385,17 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     static constexpr index_t kWaveN         = BlockGemmShape::kN / kNumConsumerWaves;
     static constexpr index_t kProdSlabBytes = kProdSlabRows * kStageK * sizeof(ADataType);
     static constexpr index_t kAStageBytes   = kNumProducerWaves * kProdSlabBytes;
-    static constexpr index_t kTeamLdsBytes = kNumStages * kAStageBytes;
+    static constexpr bool kUseWideB512 =
+        WideB512 && PackedInt4Weight && WidePackedB && KTeams == 1 && BAddress != 0 &&
+        !PipelineKTail && !BatchKHalfReads && !MaskPackedNTail &&
+        BlockGemmShape::kM <= 128 && (kNumConsumerWaves <= 8 || kNumConsumerWaves == 12);
+    static constexpr bool kWideB512HalfXpose =
+        kUseWideB512 && (kNumConsumerWaves > 6 && (kNumConsumerWaves % 2) == 0);
+    static constexpr index_t kWideBBytesPerWarp = 4096;
+    static constexpr index_t kWideBSlots =
+        kWideB512HalfXpose ? (kNumConsumerWaves / 2) : kNumConsumerWaves;
+    static constexpr index_t kTeamLdsBytes =
+        kNumStages * kAStageBytes + (kUseWideB512 ? kWideBSlots * kWideBBytesPerWarp : 0);
     static constexpr index_t kConsumerThreads = kNumConsumerWaves * get_warp_size();
     static constexpr index_t kPartialBytes = (KTeams - 1) * kConsumerThreads *
                                              sizeof(Int8WaspAccTileCore<BlockGemmShape::kM>);
@@ -996,6 +1007,164 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         });
     }
     CK_TILE_DEVICE void
+    consumer_run_wideb512(index_t consumer_id,
+                          index_t num_loop,
+                          uint32_t lane,
+                          char* lds,
+                          const AReadBases& a_rb,
+                          grouped_int8_nt_wasp_core_detail::buffer_rsrc_t b_rsrc,
+                          uint32_t b_pitch_bytes,
+                          grouped_int8_nt_wasp_core_detail::WaspVmemDiag& vmem_diag,
+                          AccTile& acc) const
+    {
+        using namespace grouped_int8_nt_wasp_core_detail;
+        constexpr int KSteps          = 4;
+        constexpr uint32_t PackedBK   = 256;
+        constexpr uint32_t BCols      = 16;
+        const uint32_t lds_slot_id    = kWideB512HalfXpose
+                                            ? static_cast<uint32_t>(consumer_id % (kNumConsumerWaves / 2))
+                                            : static_cast<uint32_t>(consumer_id);
+        const uint32_t lds_xpose_warp = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds)) +
+                                        2u * kAStageBytes + lds_slot_id * kWideBBytesPerWarp;
+        const uint32_t b_r_local    = lane / BCols;
+        const uint32_t b_c_local    = lane % BCols;
+        const uint32_t b_row_base   = static_cast<uint32_t>(consumer_id) * 32u + b_r_local;
+        const uint32_t b_voff_nt0   = b_row_base * b_pitch_bytes + b_c_local * 16u;
+        const uint32_t b_voff_nt1   = (b_row_base + 16u) * b_pitch_bytes + b_c_local * 16u;
+        const uint32_t b_g_stride   = __builtin_amdgcn_readfirstlane(4u * b_pitch_bytes);
+        const uint32_t b_waddr_even = lds_xpose_warp + b_r_local * PackedBK + (b_c_local ^ b_r_local) * 16u;
+        const uint32_t b_waddr_odd  = lds_xpose_warp + b_r_local * PackedBK + (b_c_local ^ (b_r_local + 4u)) * 16u;
+        const uint32_t b_cons_row   = lane & 15u;
+        const uint32_t b_cons_sw    = b_cons_row & 7u;
+        const uint32_t b_cons_kg    = lane >> 4;
+        const uint32_t b_raddr_0    = lds_xpose_warp + b_cons_row * PackedBK + (b_cons_kg ^ b_cons_sw) * 16u;
+        const uint32_t b_raddr_1    = lds_xpose_warp + b_cons_row * PackedBK + ((4u + b_cons_kg) ^ b_cons_sw) * 16u;
+        const uint32_t b_raddr_2    = lds_xpose_warp + b_cons_row * PackedBK + ((8u + b_cons_kg) ^ b_cons_sw) * 16u;
+        const uint32_t b_raddr_3    = lds_xpose_warp + b_cons_row * PackedBK + ((12u + b_cons_kg) ^ b_cons_sw) * 16u;
+
+        dword4_t b_wide[2][4];
+        auto issue_b_chunk = [&](int wstage, int g) {
+            const uint32_t soff = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(wstage) * PackedBK);
+            const uint32_t add  = static_cast<uint32_t>(g) * b_g_stride;
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                         : "=&v"(b_wide[0][g])
+                         : "v"(b_voff_nt0 + add), "s"(b_rsrc), "s"(soff)
+                         : "memory");
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                         : "=&v"(b_wide[1][g])
+                         : "v"(b_voff_nt1 + add), "s"(b_rsrc), "s"(soff)
+                         : "memory");
+        };
+        auto xpose_one_warp = [&]() {
+            #pragma unroll
+            for(int nt = 0; nt < 2; ++nt)
+            {
+                asm volatile("ds_write_b128 %0, %1\n" :: "v"(b_waddr_even), "v"(b_wide[nt][0]) : "memory");
+                asm volatile("ds_write_b128 %0, %1 offset:1024\n" :: "v"(b_waddr_odd), "v"(b_wide[nt][1]) : "memory");
+                asm volatile("ds_write_b128 %0, %1 offset:2048\n" :: "v"(b_waddr_even), "v"(b_wide[nt][2]) : "memory");
+                asm volatile("ds_write_b128 %0, %1 offset:3072\n" :: "v"(b_waddr_odd), "v"(b_wide[nt][3]) : "memory");
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                asm volatile("ds_read_b128 %0, %1\n" : "=&v"(b_wide[nt][0]) : "v"(b_raddr_0) : "memory");
+                asm volatile("ds_read_b128 %0, %1\n" : "=&v"(b_wide[nt][1]) : "v"(b_raddr_1) : "memory");
+                asm volatile("ds_read_b128 %0, %1\n" : "=&v"(b_wide[nt][2]) : "v"(b_raddr_2) : "memory");
+                asm volatile("ds_read_b128 %0, %1\n" : "=&v"(b_wide[nt][3]) : "v"(b_raddr_3) : "memory");
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+            }
+        };
+
+        #pragma unroll
+        for(int g = 0; g < 4; ++g)
+            issue_b_chunk(0, g);
+        if constexpr(!OneBarrier)
+            wasp_barrier_maybe();
+        wasp_barrier_maybe();
+
+        const int num_wide = num_loop / KSteps;
+        for(int wt = 0; wt < num_wide; ++wt)
+        {
+            wasp_wait_vmcnt0(vmem_diag, wt * KSteps);
+            if constexpr(kWideB512HalfXpose)
+            {
+                constexpr index_t half_w = kNumConsumerWaves / 2;
+                if(consumer_id < half_w)
+                    xpose_one_warp();
+                wasp_barrier_maybe();
+                if(consumer_id >= half_w)
+                    xpose_one_warp();
+                wasp_barrier_maybe();
+            }
+            else
+            {
+                xpose_one_warp();
+            }
+            static_for<0, KSteps, 1>{}([&](auto kss) {
+                constexpr int ks          = decltype(kss)::value;
+                const int st              = wt * KSteps + ks;
+                const uint32_t a_off      = static_cast<uint32_t>(st & 1) * kAStageBytes;
+                constexpr index_t Rows    = AccTile::kMIters;
+                constexpr index_t Batch   = (Rows % 2 == 0) ? 2 : 1;
+                stage16_t a_b[2][Batch];
+
+                static_for<0, 2, 1>{}([&](auto hh) {
+                    constexpr int h         = decltype(hh)::value;
+                    const uint32_t addr_a   = (h == 0 ? a_rb.low_k_half : a_rb.high_k_half) + a_off;
+                    static_for<0, Batch, 1>{}([&](auto ii) {
+                        constexpr int i = decltype(ii)::value;
+                        read_prefetch<i * kAFragmentRowStrideBytes>(addr_a, a_b[0][i].d4);
+                    });
+                    stage16_t expanded[2];
+                    static_for<0, 2, 1>{}([&](auto cc) {
+                        constexpr int c = decltype(cc)::value;
+                        static_for<0, 2, 1>{}([&](auto kk) {
+                            constexpr int k     = decltype(kk)::value;
+                            const uint32_t raw  = static_cast<uint32_t>(b_wide[c][ks][h * 2 + k]);
+                            const uint32_t ev   = raw & 0xf0f0f0f0u;
+                            const uint32_t od   = (raw << 4) & 0xf0f0f0f0u;
+                            expanded[c].frag[k] = frag_a_t{
+                                static_cast<int32_t>(__builtin_amdgcn_perm(od, ev, 0x05010400u)),
+                                static_cast<int32_t>(__builtin_amdgcn_perm(od, ev, 0x07030602u))};
+                        });
+                    });
+                    if constexpr(h == 1)
+                    {
+                        if(wt + 1 < num_wide)
+                            issue_b_chunk(wt + 1, ks);
+                    }
+                    static_for<0, Rows / Batch, 1>{}([&](auto gg) {
+                        constexpr int g    = decltype(gg)::value;
+                        constexpr int slot = g & 1;
+                        if constexpr(g + 1 < Rows / Batch)
+                        {
+                            static_for<0, Batch, 1>{}([&](auto ii) {
+                                constexpr int i = decltype(ii)::value;
+                                read_prefetch<((g + 1) * Batch + i) * kAFragmentRowStrideBytes>(
+                                    addr_a, a_b[slot ^ 1][i].d4);
+                            });
+                            asm volatile("s_waitcnt lgkmcnt(%0)\n" : : "n"(Batch) : "memory");
+                        }
+                        else
+                        {
+                            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        static_for<0, 2, 1>{}([&](auto kk) {
+                            constexpr int k = decltype(kk)::value;
+                            static_for<0, Batch, 1>{}([&](auto rr) {
+                                constexpr int r = decltype(rr)::value;
+                                static_for<0, 2, 1>{}([&](auto cc) {
+                                    constexpr int c = decltype(cc)::value;
+                                    auto& out       = acc.v[(g * Batch + r) * 2 + c];
+                                    out             = mmac_i8(a_b[slot][r].frag[k], expanded[c].frag[k], out);
+                                });
+                            });
+                        });
+                    });
+                });
+                wasp_barrier_maybe();
+            });
+        }
+    }
+    CK_TILE_DEVICE void
     consumer_run_c(index_t consumer_id,
                    index_t num_loop,
                    const AReadBases& a_rb,
@@ -1167,6 +1336,14 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
             grouped_int8_nt_wasp_core_detail::wasp_wait_vmcnt0();
             grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+            if constexpr(kWideB512HalfXpose)
+            {
+                if(num_loop >= 8 && (num_loop % 4) == 0)
+                {
+                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                }
+            }
 
             for(index_t k = 0; k + 1 < num_loop; ++k)
             {
@@ -1204,6 +1381,14 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                     grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
                 grouped_int8_nt_wasp_core_detail::wasp_wait_vmcnt0_producer(vmem_diag, k + 1);
                 grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                if constexpr(kWideB512HalfXpose)
+                {
+                    if(num_loop >= 8 && (num_loop % 4) == 0 && (k & 3) == 3)
+                    {
+                        grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                        grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                    }
+                }
             }
 
             if(num_loop > 0)
@@ -1265,18 +1450,26 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                             b_pr.second_n_fragment = grouped_int8_nt_wasp_core_detail::kBufferOutOfBounds;
                     }
                 }
-                grouped_int8_nt_wasp_core_detail::stage16_t b_regs[2][2][AccTile::kNIters];
-
-                if(num_loop > 0)
+                if(kUseWideB512 && num_loop >= 8 && (num_loop % 4) == 0)
                 {
-                    load_B_stage(b_rsrc, b_pr, 0, b_regs[0], vmem_diag);
+                    consumer_run_wideb512(
+                        consumer_id, num_loop, lane, lds, a_rb, b_rsrc, b_pitch_bytes, vmem_diag, acc);
                 }
-                if constexpr(!OneBarrier)
-                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
-                grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                else
+                {
+                    grouped_int8_nt_wasp_core_detail::stage16_t b_regs[2][2][AccTile::kNIters];
 
-                consumer_run_c(
-                    consumer_id, num_loop, a_rb, b_rsrc, b_pr, b_regs, a_regs, vmem_diag, acc);
+                    if(num_loop > 0)
+                    {
+                        load_B_stage(b_rsrc, b_pr, 0, b_regs[0], vmem_diag);
+                    }
+                    if constexpr(!OneBarrier)
+                        grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+
+                    consumer_run_c(
+                        consumer_id, num_loop, a_rb, b_rsrc, b_pr, b_regs, a_regs, vmem_diag, acc);
+                }
             }
             else
             {
@@ -1285,7 +1478,17 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 // No accumulator is defined for this wave. Mask-aware kernels
                 // must discard it AFTER final sync and BEFORE any epilogue read.
                 for(index_t epoch = 0; epoch <= num_loop; ++epoch)
+                {
                     grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                    if constexpr(kWideB512HalfXpose)
+                    {
+                        if(num_loop >= 8 && (num_loop % 4) == 0 && (epoch & 3) == 0 && epoch < num_loop)
+                        {
+                            grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                            grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                        }
+                    }
+                }
             }
         }
 
