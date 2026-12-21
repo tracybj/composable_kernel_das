@@ -389,9 +389,15 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         WideB512 && PackedInt4Weight && WidePackedB && KTeams == 1 && BAddress != 0 &&
         !PipelineKTail && !BatchKHalfReads && !MaskPackedNTail &&
         BlockGemmShape::kM <= 128 && (kNumConsumerWaves <= 8 || kNumConsumerWaves == 12);
-    static constexpr bool kWideB512HalfXpose =
-        kUseWideB512 && (kNumConsumerWaves > 6 && (kNumConsumerWaves % 2) == 0);
     static constexpr index_t kWideBBytesPerWarp = 4096;
+    static constexpr index_t kWideBFullLdsBytes =
+        kNumStages * kAStageBytes + kNumConsumerWaves * kWideBBytesPerWarp;
+    static constexpr index_t kWideBHalfLdsBytes =
+        kNumStages * kAStageBytes + (kNumConsumerWaves / 2) * kWideBBytesPerWarp;
+    static constexpr bool kWideB512HalfXpose =
+        kUseWideB512 && ((kNumConsumerWaves % 2) == 0) &&
+        (kWideBFullLdsBytes > 65536 ||
+         (65536 / kWideBHalfLdsBytes) > (65536 / kWideBFullLdsBytes));
     static constexpr index_t kWideBSlots =
         kWideB512HalfXpose ? (kNumConsumerWaves / 2) : kNumConsumerWaves;
     static constexpr index_t kTeamLdsBytes =
@@ -1091,7 +1097,6 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 wasp_barrier_maybe();
                 if(consumer_id >= half_w)
                     xpose_one_warp();
-                wasp_barrier_maybe();
             }
             else
             {
@@ -1331,26 +1336,10 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         {
             const auto a_src = make_a_prod_src(a_base, lda, m_valid, wid);
 
-            producer_fill(a_src, 0, wid, lds_base);
-            if constexpr(!OneBarrier)
-                grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
-            grouped_int8_nt_wasp_core_detail::wasp_wait_vmcnt0();
-            grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
-            if constexpr(kWideB512HalfXpose)
-            {
-                if(num_loop >= 8 && (num_loop % 4) == 0)
-                {
-                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
-                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
-                }
-            }
-
-            for(index_t k = 0; k + 1 < num_loop; ++k)
-            {
-
+            auto issue_stage_a = [&](index_t st) {
                 if constexpr(PipelineKTail)
                 {
-                    if(k + 1 == tail_stage)
+                    if(st == tail_stage)
                     {
                         // Each producer publishes its valid K16
                         // fragment to LDS. Out-of-range fragments publish zeros.
@@ -1363,13 +1352,35 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                                 masked.v_off[i] = grouped_int8_nt_wasp_core_detail::kBufferOutOfBounds;
                             });
                         }
-                        producer_fill(masked, k + 1, wid, lds_base);
+                        producer_fill(masked, st, wid, lds_base);
                     }
                     else
-                        producer_fill(a_src, k + 1, wid, lds_base);
+                        producer_fill(a_src, st, wid, lds_base);
                 }
                 else
-                    producer_fill(a_src, k + 1, wid, lds_base);
+                    producer_fill(a_src, st, wid, lds_base);
+            };
+            producer_fill(a_src, 0, wid, lds_base);
+            if constexpr(!OneBarrier)
+                grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+            grouped_int8_nt_wasp_core_detail::wasp_wait_vmcnt0();
+            grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+            bool prefetched_next = false;
+            if constexpr(kWideB512HalfXpose)
+            {
+                if(num_loop >= 8 && (num_loop % 4) == 0)
+                {
+                    issue_stage_a(1);
+                    prefetched_next = true;
+                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                }
+            }
+
+            for(index_t k = 0; k + 1 < num_loop; ++k)
+            {
+                if(!prefetched_next)
+                    issue_stage_a(k + 1);
+                prefetched_next = false;
 #if defined(CK_TILE_GROUPED_GEMM_I8_WASP_VMEM_WAIT_COUNT)
                 if(k + 1 == grouped_int8_nt_wasp_core_detail::kVmemSampleStage)
                 {
@@ -1385,7 +1396,11 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                 {
                     if(num_loop >= 8 && (num_loop % 4) == 0 && (k & 3) == 3)
                     {
-                        grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                        if(k + 2 < num_loop)
+                        {
+                            issue_stage_a(k + 2);
+                            prefetched_next = true;
+                        }
                         grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
                     }
                 }
