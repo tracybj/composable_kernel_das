@@ -11,14 +11,7 @@
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_small_m_launch.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_swizzle_policy.hpp"
 
-#include "instances/w16a16_nn/grouped_gemm_bf16_nn_split_write.hpp"
-#include "instances/w16a16_nn/grouped_gemm_bf16_nn_half_m.hpp"
-#include "instances/w16a16_nn/grouped_gemm_bf16_nn_wait_grid.hpp"
-#include "instances/w16a16_nn/grouped_gemm_bf16_nn_resident.hpp"
-#include "instances/w16a16_nn/grouped_gemm_bf16_nn_grid.hpp"
-#include "instances/w16a16_nn/grouped_gemm_bf16_nn_tiles.hpp"
-#include "instances/w16a16_nn/grouped_gemm_bf16_nn_packed.hpp"
-#include "instances/w16a16_nn/grouped_gemm_bf16_nn_small_ids.hpp"
+#include "instances/w16a16_nn/grouped_gemm_bf16_nn_candidates.hpp"
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -146,20 +139,6 @@ int launch_fp16_nn_chunk(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGem
 int launch_fp16_nn_singlerow(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId, void*, hipStream_t);
 int launch_fp16_nn_coop4(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
 int launch_fp16_nn_coop_packed(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
-int launch_fp16_nn_m16_fixed_group(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId,
-                                   void*, hipStream_t);
-int launch_fp16_nn_m16_scan_panel(const ck_tile::GroupedGemmProblem&, void*, std::uint32_t, hipStream_t);
-int launch_fp16_nn_m16_short_k(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId,
-                               void*, std::uint32_t, hipStream_t);
-int launch_fp16_nn_m16_fill(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId,
-                            void*, std::uint32_t, hipStream_t);
-int launch_fp16_nn_m32_panels(const ck_tile::GroupedGemmProblem&, void*, std::uint32_t, hipStream_t);
-int launch_fp16_nn_m64_columns(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
-int launch_fp16_nn_m64_early_a(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
-int launch_fp16_nn_m128_k32_blocks(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
-int launch_fp16_nn_m16_steady(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId,
-                            void*, std::uint32_t, hipStream_t);
-int launch_fp16_nn_m16_nwaves(const ck_tile::GroupedGemmProblem&, void*, std::uint32_t, hipStream_t);
 int launch_fp16_nn_coopfixed(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId, void*, hipStream_t);
 int launch_fp16_nn_v7(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId,
                       void*, std::uint32_t, hipStream_t);
@@ -208,20 +187,10 @@ extern "C" int ck_tile_hcu_grouped_gemm_bf16_nn_decode_coop_m32_w8_device_args(
     void*, int, hipStream_t);
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-int launch_bf16_nn_m16_fill(const ck_tile::GroupedGemmProblem& p, ck_tile::GroupedGemmInstanceId id,
-                            void* args, std::uint32_t num_cu, hipStream_t stream);
-int launch_bf16_nn_m16_fixed_group(const ck_tile::GroupedGemmProblem& p, ck_tile::GroupedGemmInstanceId id,
-                                   void* args, hipStream_t stream);
-int launch_bf16_nn_m16_nwaves(const ck_tile::GroupedGemmProblem& p, void* args,
-                              std::uint32_t num_cu, hipStream_t stream);
-int launch_bf16_nn_m16_scan_panel(const ck_tile::GroupedGemmProblem& p, void* args,
-                                  std::uint32_t num_cu, hipStream_t stream);
-int launch_bf16_nn_m16_short_k(const ck_tile::GroupedGemmProblem& p, ck_tile::GroupedGemmInstanceId id,
-                               void* args, std::uint32_t num_cu, hipStream_t stream);
-int launch_bf16_nn_m16_steady(const ck_tile::GroupedGemmProblem& p, ck_tile::GroupedGemmInstanceId id,
-                              void* args, std::uint32_t num_cu, hipStream_t stream);
-int launch_bf16_nn_m64_early_a(const ck_tile::GroupedGemmProblem& p, void* args, hipStream_t stream);
-int launch_bf16_nn_m64_columns(const ck_tile::GroupedGemmProblem& p, void* args, hipStream_t stream);
+int launch_w16a16_nn_m16(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId,
+                          void*, std::uint32_t, hipStream_t);
+int launch_w16a16_nn_m64_early_a(const ck_tile::GroupedGemmProblem& p, void* args, hipStream_t stream);
+int launch_w16a16_nn_m64_columns(const ck_tile::GroupedGemmProblem& p, void* args, hipStream_t stream);
 int launch_bf16_split_write(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId, void*, hipStream_t);
 int launch_bf16_half_m(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId, void*, hipStream_t);
 int launch_bf16_wait_grid(const ck_tile::GroupedGemmProblem&, ck_tile::GroupedGemmInstanceId, void*, hipStream_t);
@@ -235,8 +204,8 @@ int launch_bf16_packed_tail(const ck_tile::GroupedGemmProblem&, void*, hipStream
 int launch_bf16_nn_fixed_k32(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
 int launch_bf16_nn_coop4(const ck_tile::GroupedGemmProblem&, void*, hipStream_t, bool);
 int launch_bf16_nn_m64_steady(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
-int launch_bf16_nn_m32_panels(const ck_tile::GroupedGemmProblem&, void*, std::uint32_t, hipStream_t);
-int launch_bf16_nn_m128_k32_blocks(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
+int launch_w16a16_nn_m32_panels(const ck_tile::GroupedGemmProblem&, void*, std::uint32_t, hipStream_t);
+int launch_w16a16_nn_m128_k32_blocks(const ck_tile::GroupedGemmProblem&, void*, hipStream_t);
 #endif
 
 namespace {
@@ -1987,23 +1956,11 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     if(ck_tile::bf16_aux_id(instance_id))
     {
         using namespace ck_tile;
-        if(instance_id == Bf16M16NWaveId)
-            return launch_bf16_nn_m16_nwaves(problem, device_args, launch.num_cu, stream);
-        if(instance_id == Bf16M16FixedGroupId || instance_id == Bf16M16CompactAId)
-            return launch_bf16_nn_m16_fixed_group(problem, instance_id, device_args, stream);
-        if(instance_id == Bf16M16FixedBId)
-            return launch_bf16_nn_m16_scan_panel(problem, device_args, launch.num_cu, stream);
-        if(instance_id == Bf16M16ShortKId || instance_id == Bf16M16ShortCompactId)
-            return launch_bf16_nn_m16_short_k(problem, instance_id, device_args, launch.num_cu, stream);
-        if(instance_id == Bf16M16PrimeBId || instance_id == Bf16M16TripleAId)
-            return launch_bf16_nn_m16_fill(problem, instance_id, device_args, launch.num_cu, stream);
-        if(instance_id == Bf16M16RotateAId || instance_id == Bf16M16GroupAId || instance_id == Bf16M16ResidentAId)
-            return launch_bf16_nn_m16_steady(problem, instance_id, device_args, launch.num_cu, stream);
         if(instance_id == Bf16M64EarlyAId)
-            return launch_bf16_nn_m64_early_a(problem, device_args, stream);
+            return launch_w16a16_nn_m64_early_a(problem, device_args, stream);
         if(instance_id == Bf16M64ColumnsId)
-            return launch_bf16_nn_m64_columns(problem, device_args, stream);
-        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
+            return launch_w16a16_nn_m64_columns(problem, device_args, stream);
+        return launch_w16a16_nn_m16(problem, instance_id, device_args, launch.num_cu, stream);
     }
     if(ck_tile::bf16_split_write::contains(instance_id))
         return launch_bf16_split_write(problem, instance_id, device_args, stream);
@@ -2041,9 +1998,9 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     if(instance_id == Bf16M64SteadyId)
         return launch_bf16_nn_m64_steady(problem, device_args, stream);
     if(instance_id == Bf16M32PanelsId)
-        return launch_bf16_nn_m32_panels(problem, device_args, launch.num_cu, stream);
+        return launch_w16a16_nn_m32_panels(problem, device_args, launch.num_cu, stream);
     if(instance_id == Bf16M128K32BlocksId)
-        return launch_bf16_nn_m128_k32_blocks(problem, device_args, stream);
+        return launch_w16a16_nn_m128_k32_blocks(problem, device_args, stream);
     if(instance_id == Bf16M128N256K16W8Id &&
        dtype == ck_tile::GroupedGemmDataType::bf16 && layout == ck_tile::GroupedGemmLayout::nn)
     {
@@ -2121,66 +2078,41 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
 #endif
     case InstanceId::fp16_nn_m16_fixed_group:
     case InstanceId::fp16_nn_m16_compact_a:
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m16_fixed_group(problem, instance_id, device_args, stream);
-#else
-        break;
-#endif
     case InstanceId::fp16_nn_m16_scan_fixed_b_stride:
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m16_scan_panel(problem, device_args, launch.num_cu, stream);
-#else
-        break;
-#endif
     case InstanceId::fp16_nn_m16_nwaves_k16:
     case InstanceId::fp16_nn_m16_compact_k16:
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m16_short_k(problem, instance_id, device_args, launch.num_cu, stream);
-#else
-        break;
-#endif
     case InstanceId::fp16_nn_m16_prime_b:
     case InstanceId::fp16_nn_m16_triple_a:
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m16_fill(problem, instance_id, device_args, launch.num_cu, stream);
-#else
-        break;
-#endif
     case InstanceId::fp16_nn_m16_rotate_a:
     case InstanceId::fp16_nn_m16_group_a:
     case InstanceId::fp16_nn_m16_resident_a:
-#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m16_steady(problem, instance_id, device_args, launch.num_cu, stream);
-#else
-        break;
-#endif
     case InstanceId::fp16_nn_m16_nwaves:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m16_nwaves(problem, device_args, launch.num_cu, stream);
+        return launch_w16a16_nn_m16(problem, instance_id, device_args, launch.num_cu, stream);
 #else
         break;
 #endif
     case InstanceId::fp16_nn_m128_k32_blocks:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m128_k32_blocks(problem, device_args, stream);
+        return launch_w16a16_nn_m128_k32_blocks(problem, device_args, stream);
 #else
         break;
 #endif
     case InstanceId::fp16_nn_m64_columns:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m64_columns(problem, device_args, stream);
+        return launch_w16a16_nn_m64_columns(problem, device_args, stream);
 #else
         break;
 #endif
     case InstanceId::fp16_nn_m64_early_a:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m64_early_a(problem, device_args, stream);
+        return launch_w16a16_nn_m64_early_a(problem, device_args, stream);
 #else
         break;
 #endif
     case InstanceId::fp16_nn_m32_panels:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-        return launch_fp16_nn_m32_panels(problem, device_args, launch.num_cu, stream);
+        return launch_w16a16_nn_m32_panels(problem, device_args, launch.num_cu, stream);
 #else
         break;
 #endif

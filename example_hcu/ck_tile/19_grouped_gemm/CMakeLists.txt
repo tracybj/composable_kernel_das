@@ -305,19 +305,9 @@ set_source_files_properties(
     PROPERTIES
         COMPILE_OPTIONS "-Wno-unused-template;-Wno-unneeded-internal-declaration")
 # ---------------------------------------------------------------------------
-# v7 BF16 NN / TN kernels as precompiled CK instances.
-#
-# These two translation units are the instance entries (see their headers): the
-# whole kernel body lives in ck_tile headers (gemm_pipeline_v7_uniform.hpp +
-# grouped_gemm_v7_uniform_epilogue.hpp, instantiated through GroupedGemmKernel by
-# grouped_gemm_v7_uniform_launch.hpp). They are NOT part of
-# manifests/grouped_gemm_device_args_provider_sources.txt on purpose: the v7 pipelines
-# were tuned under an explicit codegen contract -- the flags below (in
-# particular the VGPR budget that a wrapping tile loop or a generic-pointer
-# kargs read would break) -- and a consumer that compiles the manifest itself
-# would silently drop that contract. The archive carries the flags with it, and
-# any consumer of the manifest that wants these instances must extend its own
-# compile options to match.
+# V7/V8 W16A16 providers use target-specific compiler options. Keep the
+# NN and NT sources in their own manifest so external builds can apply the
+# same VGPR budget and kernel argument handling as the precompiled archive.
 if(GPU_TARGETS MATCHES "gfx936")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_v7_v8_device_args_provider_sources.txt)

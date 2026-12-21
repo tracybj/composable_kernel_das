@@ -5,6 +5,8 @@
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_pipeline.hpp"
 #include "ck_tile/ops/group_gemm/kernel/w16a16_nn_decode_kernel.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_splitk.hpp"
+#include "ck_tile/ops/gemm/kernel/gemm_tile_partitioner.hpp"
+#include "ck_tile/ops/gemm/grouped_gemm_selector.hpp"
 
 namespace {
 template <typename Config, bool FullTile>
@@ -723,4 +725,47 @@ int launch_fp16_nn_v7(const ck_tile::GroupedGemmProblem& problem,
             args, groups, slots, tpg, stream);
     }
     return -1;
+}
+
+int launch_fp16_nn_singlerow(const ck_tile::GroupedGemmProblem& p,
+                             ck_tile::GroupedGemmInstanceId id,
+                             void* args,
+                             hipStream_t stream)
+{
+    if(id != ck_tile::GroupedGemmInstanceId::fp16_nn_single_k7168)
+        return -1;
+
+    using Row  = ck_tile::tensor_layout::gemm::RowMajor;
+    using Half = ck_tile::half_t;
+    const auto columns = static_cast<ck_tile::index_t>(p.n.extent / 128);
+    const auto tiles   = static_cast<std::uint64_t>(p.group_count) * columns;
+    return v7_small_experiment_launch::launch<Fp16SingleRowConfig, Row, Row, Row, Half, Half, float, Half>(
+        args, p.group_count, tiles, columns, stream);
+}
+
+int launch_fp16_nn_chunk(const ck_tile::GroupedGemmProblem& p,
+                         ck_tile::GroupedGemmInstanceId id,
+                         void* args,
+                         hipStream_t stream)
+{
+    using Id  = ck_tile::GroupedGemmInstanceId;
+    int chunk = 0;
+    Id inner  = Id::fp16_nn_small_m_k32_exact;
+    if(id == Id::fp16_nn_chunk8)
+        chunk = 8;
+    if(id == Id::fp16_nn_chunk16)
+        chunk = 16;
+    if(chunk == 0)
+        return -1;
+    const int groups = p.group_count;
+    auto* descs      = static_cast<ck_tile::GemmTransKernelArgImpl<0>*>(args);
+    auto part        = p;
+    for(int first = 0; first < groups; first += chunk)
+    {
+        part.group_count = std::min(chunk, groups - first);
+        const int status = launch_fp16_nn_v7(part, inner, descs + first, 0, stream);
+        if(status)
+            return status;
+    }
+    return 0;
 }
