@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // Half-M schedules from f1bab84a and 614dd2b5, isolated from the default selector.
 #include "grouped_gemm_bf16_nn_half_m.hpp"
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_small_m_launch.hpp"

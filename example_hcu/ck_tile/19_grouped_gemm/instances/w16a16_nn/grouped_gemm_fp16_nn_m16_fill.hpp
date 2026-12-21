@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 #include "grouped_gemm_fp16_nn_m16_short_k.hpp"
 

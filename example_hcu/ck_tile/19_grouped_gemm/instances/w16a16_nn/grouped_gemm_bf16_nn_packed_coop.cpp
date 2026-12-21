@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "grouped_gemm_bf16_nn_packed_store.hpp"
 #include "ck_tile/ops/group_gemm/kernel/w16a16_nn_decode_kernel.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_decode_pipeline.hpp"

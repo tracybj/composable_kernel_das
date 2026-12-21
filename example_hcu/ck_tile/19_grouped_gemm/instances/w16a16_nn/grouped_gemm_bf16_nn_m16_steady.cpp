@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "grouped_gemm_bf16_nn_m16_fill.hpp"
 
 namespace ck_tile {
