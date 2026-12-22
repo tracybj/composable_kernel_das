@@ -45,14 +45,46 @@ CK_TILE_DEVICE uint16_t f32_to_bf16_rne(float value)
 #endif
 }
 
-CK_TILE_DEVICE uint16_t f32_to_bf16_rne_safe(float value)
+// Keep the BF16 result in the high half for v_perm_b32 and d16_hi stores.
+// The low 16 bits are unspecified.
+CK_TILE_DEVICE uint32_t f32_to_bf16_rne_safe_hi(float value)
 {
     const uint32_t bits = bit_cast<uint32_t>(value);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
+    using namespace group_gemm_bf16_bits;
+    const uint32_t rounded = bits + RoundToNearestEvenBias + ((bits >> DiscardedBits) & 1U);
+    const uint32_t quiet   = bits | Fp32QuietNanBit;
+    // Class mask 3 selects both signaling and quiet NaNs. Keep the sign and upper payload.
+    uint64_t nan_mask;
+    uint32_t result;
+    asm("v_cmp_class_f32 %0, %2, 3\n\t"
+        "v_cndmask_b32 %1, %3, %4, %0"
+        : "=&s"(nan_mask), "=v"(result)
+        : "v"(value), "v"(rounded), "v"(quiet));
+    return result;
+#else
     if((bits & group_gemm_bf16_bits::Fp32MagnitudeMask) > group_gemm_bf16_bits::Fp32Infinity)
-        return static_cast<uint16_t>((bits >> group_gemm_bf16_bits::DiscardedBits) |
-                                     group_gemm_bf16_bits::Bf16QuietNanBit);
-    return static_cast<uint16_t>(f32_to_bf16_bits_rne_asm(value) >>
+        return bits | group_gemm_bf16_bits::Fp32QuietNanBit;
+    return f32_to_bf16_bits_rne_asm(value);
+#endif
+}
+
+CK_TILE_DEVICE uint16_t f32_to_bf16_rne_safe(float value)
+{
+    return static_cast<uint16_t>(f32_to_bf16_rne_safe_hi(value) >>
                                  group_gemm_bf16_bits::DiscardedBits);
+}
+
+CK_TILE_DEVICE uint32_t f32x2_to_bf16x2_rne_safe(float first, float second)
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
+    // Bytes 2,3 of first form the low BF16. Bytes 2,3 of second form the high BF16.
+    return __builtin_amdgcn_perm(
+        f32_to_bf16_rne_safe_hi(second), f32_to_bf16_rne_safe_hi(first), 0x07060302);
+#else
+    return static_cast<uint32_t>(f32_to_bf16_rne_safe(first)) |
+           (static_cast<uint32_t>(f32_to_bf16_rne_safe(second)) << 16U);
+#endif
 }
 
 CK_TILE_DEVICE uint32_t f32x2_to_bf16x2_rne(float v0, float v1)

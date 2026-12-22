@@ -688,6 +688,19 @@ int dispatch_grouped_gemm_c_layout(const ck_tile_hcu_grouped_gemm_desc* descs,
     return -4;
 }
 
+template <typename Problem, typename Output>
+using GroupedGemmDirectStoreFor = GroupedGemmDirectStoreEpilogue<
+    typename Problem::CDataType,
+    Output,
+#if defined(CK_TILE_GROUPED_GEMM_GFX936_RR_BLAS_VENDOR_OPERAND_ORDER_V4)
+    false, false,
+#elif defined(CK_TILE_GROUPED_GEMM_GFX936_RR_BLAS_RING)
+    true, true,
+#else
+    Problem::TransposeC, false,
+#endif
+    GroupedGemmOutputCast<Problem, Output>>;
+
 template <typename GemmConfig,
           typename ADataType,
           typename BDataType,
@@ -789,21 +802,12 @@ float grouped_gemm(const std::vector<ck_tile::GroupedGemmHostArgsImpl<DsDataType
             GemmConfig::Pipeline>::template GemmPipeline<UniversalGemmProblem>;
 #if defined(CK_TILE_GROUPED_GEMM_DSREADM_OUTPUT_TILE_DIRECT_STORE)
         using GroupedGemmRegularEpilogue =
-            GroupedGemmOutputTileDirectStoreEpilogue<GemmPipeline,
-                                                      AccDataType,
-                                                      CDataType>;
+            GroupedGemmOutputTileDirectStoreEpilogue<
+                GemmPipeline, AccDataType, CDataType,
+                GroupedGemmOutputCast<UniversalGemmProblem, CDataType>>;
 #elif defined(CK_TILE_GROUPED_GEMM_TRITON_OPERAND_NO_D)
         using GroupedGemmRegularEpilogue =
-            GroupedGemmDirectStoreEpilogue<AccDataType,
-                                           CDataType,
-#if defined(CK_TILE_GROUPED_GEMM_GFX936_RR_BLAS_VENDOR_OPERAND_ORDER_V4)
-                                           false>;
-#elif defined(CK_TILE_GROUPED_GEMM_GFX936_RR_BLAS_RING)
-                                           true,
-                                           true>;
-#else
-                                           UniversalGemmProblem::TransposeC>;
-#endif
+            GroupedGemmDirectStoreFor<UniversalGemmProblem, CDataType>;
 #else
         using CShuffleGemmEpilogue = ck_tile::CShuffleEpilogue<
             ck_tile::CShuffleEpilogueProblem<ADataType,
@@ -838,21 +842,13 @@ float grouped_gemm(const std::vector<ck_tile::GroupedGemmHostArgsImpl<DsDataType
                                                  : GemmConfig::CShuffleWarpGemmMInterleave,
                                              GemmConfig::CShuffleWarpGemmNInterleave == 0
                                                  ? 1
-                                                 : GemmConfig::CShuffleWarpGemmNInterleave>>;
+                                                 : GemmConfig::CShuffleWarpGemmNInterleave>,
+            GroupedGemmOutputCast<UniversalGemmProblem, CDataType>>;
 #if defined(CK_TILE_GROUPED_GEMM_DIRECT_STORE_EPILOGUE)
         using GroupedGemmRegularEpilogue = std::conditional_t<
             std::tuple_size_v<DsDataType> == 0 &&
                 memory_operation == ck_tile::memory_operation_enum::set,
-            GroupedGemmDirectStoreEpilogue<AccDataType,
-                                           CDataType,
-#if defined(CK_TILE_GROUPED_GEMM_GFX936_RR_BLAS_VENDOR_OPERAND_ORDER_V4)
-                                           false>,
-#elif defined(CK_TILE_GROUPED_GEMM_GFX936_RR_BLAS_RING)
-                                           true,
-                                           true>,
-#else
-                                           UniversalGemmProblem::TransposeC>,
-#endif
+            GroupedGemmDirectStoreFor<UniversalGemmProblem, CDataType>,
             CShuffleGemmEpilogue>;
 #else
         using GroupedGemmRegularEpilogue = CShuffleGemmEpilogue;
@@ -996,21 +992,12 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
         using GemmPipeline = typename PipelineTraits::template GemmPipeline<UniversalGemmProblem>;
 #if defined(CK_TILE_GROUPED_GEMM_DSREADM_OUTPUT_TILE_DIRECT_STORE)
         using GroupedGemmRegularEpilogue =
-            GroupedGemmOutputTileDirectStoreEpilogue<GemmPipeline,
-                                                      AccDataType,
-                                                      CDataType>;
+            GroupedGemmOutputTileDirectStoreEpilogue<
+                GemmPipeline, AccDataType, CDataType,
+                GroupedGemmOutputCast<UniversalGemmProblem, CDataType>>;
 #elif defined(CK_TILE_GROUPED_GEMM_TRITON_OPERAND_NO_D)
         using GroupedGemmRegularEpilogue =
-            GroupedGemmDirectStoreEpilogue<AccDataType,
-                                           CDataType,
-#if defined(CK_TILE_GROUPED_GEMM_GFX936_RR_BLAS_VENDOR_OPERAND_ORDER_V4)
-                                           false>;
-#elif defined(CK_TILE_GROUPED_GEMM_GFX936_RR_BLAS_RING)
-                                           true,
-                                           true>;
-#else
-                                           UniversalGemmProblem::TransposeC>;
-#endif
+            GroupedGemmDirectStoreFor<UniversalGemmProblem, CDataType>;
 #else
         using GroupedGemmRegularEpilogue = ck_tile::CShuffleEpilogue<
             ck_tile::CShuffleEpilogueProblem<ADataType,
@@ -1046,7 +1033,8 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
                                               GemmConfig::CShuffleWarpGemmNInterleave == 0
                                                   ? 1
                                                   : GemmConfig::CShuffleWarpGemmNInterleave,
-                                             GemmConfig::InplaceAdd>>;
+                                             GemmConfig::InplaceAdd>,
+            GroupedGemmOutputCast<UniversalGemmProblem, CDataType>>;
 #endif
         using GemmEpilogue = std::conditional_t<
             ck_tile::is_grouped_gemm_wasp_pipeline<GemmPipeline>::value,

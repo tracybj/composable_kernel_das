@@ -3,15 +3,9 @@
 #pragma once
 
 #include "ck_tile/ops/group_gemm/epilogue/w16a16_nn_v7_epilogue.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
 
 namespace ck_tile {
-namespace v7u_epi_detail {
-CK_TILE_DEVICE uint32_t rounded_bf16_bits(float value)
-{
-    const uint32_t bits = bit_cast<uint32_t>(value);
-    return bits + 0x7fffu + ((bits >> 16) & 1u);
-}
-} // namespace v7u_epi_detail
 
 // Packed writeback for full tiles after the fixed K tail releases the input ring.
 template <typename G, typename AccTile>
@@ -42,8 +36,7 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
 
     CK_TILE_DEVICE static uint32_t pack(float first, float second)
     {
-        return __builtin_amdgcn_perm(v7u_epi_detail::rounded_bf16_bits(second),
-                                     v7u_epi_detail::rounded_bf16_bits(first), 0x07060302);
+        return f32x2_to_bf16x2_rne_safe(first, second);
     }
 
     // Cooperative 32-row tiles may have a partial last block and offset output.
@@ -166,7 +159,7 @@ struct GroupedGemmV7TransposedBf16Epilogue
             constexpr int m = v / (4 * G::kNTilesPerWave);
             const index_t row = first_row + 16 * m + 4 * component;
             auto* dst = out + static_cast<long_index_t>(row) * p.d_stride + column;
-            const auto bits = v7u_epi_detail::rounded_bf16_bits(
+            const auto bits = f32_to_bf16_rne_safe_hi(
                 acc.v[m * G::kNTilesPerWave + n][component]);
             asm volatile("global_store_short_d16_hi %0, %1, off offset:%2"
                          :: "v"(dst), "v"(bits), "n"(16 * sizeof(bf16_t) * n) : "memory");

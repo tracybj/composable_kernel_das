@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 #include "ck_tile/core.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wold-style-cast"
@@ -53,12 +54,6 @@ CK_TILE_DEVICE Bf16x8 read_b(uint32_t address)
     asm volatile("ds_read_m32x16_b16 %0, %1\n" : "=v"(value) : "v"(address) : "memory");
     return value;
 }
-CK_TILE_DEVICE uint16_t to_bf16(float value)
-{
-    uint32_t bits = __builtin_bit_cast(uint32_t, value);
-    bits += 0x7fffu + ((bits >> 16) & 1u);
-    return (uint16_t)(bits >> 16);
-}
 
 template <typename DataType = bf16_t>
 CK_TILE_DEVICE uint16_t pack_splitk_scalar(float value)
@@ -68,7 +63,7 @@ CK_TILE_DEVICE uint16_t pack_splitk_scalar(float value)
     else
     {
         static_assert(std::is_same_v<DataType, bf16_t>);
-        return to_bf16(value);
+        return f32_to_bf16_rne_safe(value);
     }
 }
 

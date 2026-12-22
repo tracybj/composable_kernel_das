@@ -204,8 +204,8 @@ inline int launch(const void* kargs_dev,
                                                           2>;
 
     using Pipeline = ck_tile::GemmPipelineV7Uniform<Problem, Config::Pipeline == CK_TILE_PIPELINE_COMPUTE_V8 ? ck_tile::V7UniformKind::TN : ck_tile::V7UniformKind::NN>;
-    using Epilogue =
-        ck_tile::GroupedGemmV7UniformStoreEpilogue<CDataType, typename Pipeline::AccTile>;
+    using Epilogue = ck_tile::GroupedGemmV7UniformStoreEpilogue<
+        CDataType, typename Pipeline::AccTile, typename Pipeline::G, Pipeline::kind>;
     using Partitioner = ck_tile::GemmSpatiallyLocalTilePartitioner<Shape,
                                                                   Config::TileParitionerGroupNum,
                                                                   Config::TileParitionerM01>;

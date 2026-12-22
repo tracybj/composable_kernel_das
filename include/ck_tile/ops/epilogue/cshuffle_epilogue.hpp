@@ -482,10 +482,19 @@ struct CShuffleEpilogue
         }
     }
 
+    template <typename Policy>
+    using OutputCast = typename Policy::CShuffleOutputCast;
+
     template <typename LdsTile, typename InLdsWindow>
     CK_TILE_DEVICE void cast_lds_tile(LdsTile& lds_tile, InLdsWindow& in_lds_window)
     {
-        const auto c_warptile_in_tensor_casted = cast_tile<ODataType>(lds_tile);
+        // Only policies declaring CShuffleOutputCast override the default tile cast.
+        const auto c_warptile_in_tensor_casted = [&]() {
+            if constexpr(is_detected<OutputCast, Policy_>::value)
+                return tile_elementwise_in(OutputCast<Policy_>{}, lds_tile);
+            else
+                return cast_tile<ODataType>(lds_tile);
+        }();
 
 #if defined(CK_TILE_GROUPED_GEMM_CSHUFFLE_XOR_PAIR_B64_STORE)
         // The two BF16x4 vectors in each pair land 32 bytes apart after the

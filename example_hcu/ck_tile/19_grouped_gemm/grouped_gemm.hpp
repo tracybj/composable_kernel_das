@@ -14,6 +14,7 @@
 #include "ck_tile/core.hpp"
 #include "ck_tile/host/kernel_launch.hpp"
 #include "ck_tile/ops/gemm.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
 #include "ck_tile/ops/elementwise/element_wise_operation.hpp"
 #include "ck_tile/ops/elementwise/unary_element_wise_operation.hpp"
 #include "ck_tile/utility/json_dump.hpp"
@@ -807,16 +808,55 @@ struct GemmConfigMls256Warp32x64 : public GemmConfigMls256<PrecType>
     static constexpr ck_tile::index_t CShuffleWarpGemmNInterleave = 4;
 };
 
+// The legacy grouped kernels also support NT, TN and other element types.
+// Only BF16 NN should use the same NaN payload and quieting rule as V7 and Decode.
+struct GroupedGemmBf16NNOutputCast
+{
+    using CShuffleOutputCast = GroupedGemmBf16NNOutputCast;
+
+    CK_TILE_DEVICE ck_tile::bf16_t operator()(float value) const
+    {
+        return ck_tile::bit_cast<ck_tile::bf16_t>(ck_tile::f32_to_bf16_rne_safe(value));
+    }
+};
+
+template <typename Problem, typename Output>
+using GroupedGemmOutputCast = std::conditional_t<
+    std::is_same_v<typename Problem::ALayout, ck_tile::tensor_layout::gemm::RowMajor> &&
+        std::is_same_v<typename Problem::BLayout, ck_tile::tensor_layout::gemm::RowMajor> &&
+        std::is_same_v<typename Problem::CLayout, ck_tile::tensor_layout::gemm::RowMajor> &&
+        std::is_same_v<typename Problem::ADataType, ck_tile::bf16_t> &&
+        std::is_same_v<typename Problem::BDataType, ck_tile::bf16_t> &&
+        std::is_same_v<typename Problem::CDataType, float> && std::is_same_v<Output, ck_tile::bf16_t>,
+    GroupedGemmBf16NNOutputCast,
+    void>;
+
+template <typename Output, typename OutputCast>
+struct GroupedGemmStoreCast
+{
+    template <typename T>
+    CK_TILE_DEVICE static Output Convert(T value)
+    {
+        if constexpr(std::is_void_v<OutputCast>)
+            return ck_tile::type_convert<Output>(value);
+        else
+            return OutputCast{}(value);
+    }
+};
+
 template <typename AccDataType_,
           typename ODataType_,
           bool TransposeBlockTiles_ = false,
-          bool SingleBlockTileRemap_ = false>
+          bool SingleBlockTileRemap_ = false,
+          typename OutputCast = void>
 struct GroupedGemmDirectStoreEpilogue
 {
     using AccDataType = ck_tile::remove_cvref_t<AccDataType_>;
     using ODataType   = ck_tile::remove_cvref_t<ODataType_>;
     using DsDataType  = ck_tile::tuple<>;
     using DsLayout    = ck_tile::tuple<>;
+
+    using StoreCast = GroupedGemmStoreCast<ODataType, OutputCast>;
 
     static constexpr ck_tile::index_t NumDTensor = 0;
     static constexpr ck_tile::memory_operation_enum MemoryOperation =
@@ -854,10 +894,10 @@ struct GroupedGemmDirectStoreEpilogue
               typename CBuffer>
     CK_TILE_DEVICE static Vec4 MakeAccVec4(const CBuffer& c)
     {
-        return Vec4{ck_tile::type_convert<ODataType>(c[ck_tile::number<I0>{}]),
-                    ck_tile::type_convert<ODataType>(c[ck_tile::number<I1>{}]),
-                    ck_tile::type_convert<ODataType>(c[ck_tile::number<I2>{}]),
-                    ck_tile::type_convert<ODataType>(c[ck_tile::number<I3>{}])};
+        return Vec4{StoreCast::Convert(c[ck_tile::number<I0>{}]),
+                    StoreCast::Convert(c[ck_tile::number<I1>{}]),
+                    StoreCast::Convert(c[ck_tile::number<I2>{}]),
+                    StoreCast::Convert(c[ck_tile::number<I3>{}])};
     }
 
     CK_TILE_DEVICE static Vec8 MakeOutputVec8(const Vec4& x0,
@@ -1076,7 +1116,7 @@ struct GroupedGemmDirectStoreEpilogue
                     ((m_group & 2) << 5) |
                     ((m_group & 4) << 5);
                 const ODataType output =
-                    ck_tile::type_convert<ODataType>(c_buffer[acc_idx]);
+                    StoreCast::Convert(c_buffer[acc_idx]);
                 o_view.get_buffer_view()
                     .template set_raw_immediate<
                         ODataType,
@@ -1127,7 +1167,7 @@ struct GroupedGemmDirectStoreEpilogue
                     ((m_group & 2) << 5) |
                     ((m_group & 4) << 5);
                 const ODataType output =
-                    ck_tile::type_convert<ODataType>(c_buffer[acc_idx]);
+                    StoreCast::Convert(c_buffer[acc_idx]);
                 o_view.get_buffer_view()
                     .template set_raw_immediate<
                         ODataType,
@@ -1180,7 +1220,7 @@ struct GroupedGemmDirectStoreEpilogue
                     ((col_group & 4) << 2) |
                     ((col_group & 8) << 4);
                 const ODataType output =
-                    ck_tile::type_convert<ODataType>(c_buffer[acc_idx]);
+                    StoreCast::Convert(c_buffer[acc_idx]);
                 o_view.get_buffer_view()
                     .template set_raw_immediate<
                         ODataType,
@@ -1232,7 +1272,7 @@ struct GroupedGemmDirectStoreEpilogue
                     ((col_group & 1) << 2) | ((col_group & 2) << 2) |
                     ((col_group & 4) << 2) | ((col_group & 8) << 4);
                 const ODataType output =
-                    ck_tile::type_convert<ODataType>(c_buffer[acc_idx]);
+                    StoreCast::Convert(c_buffer[acc_idx]);
                 o_view.get_buffer_view()
                     .template set_raw_immediate<
                         ODataType,
@@ -1281,7 +1321,7 @@ struct GroupedGemmDirectStoreEpilogue
                     block_origin.at(ck_tile::number<1>{}) +
                         col_from_tid + col_from_acc});
             const ODataType output =
-                ck_tile::type_convert<ODataType>(c_buffer[i_acc]);
+                StoreCast::Convert(c_buffer[i_acc]);
             o_view.template set_vectorized_elements_raw<
                 ODataType,
                 kStoreOobCheck>(coord, 0, output);
@@ -1314,7 +1354,7 @@ struct GroupedGemmDirectStoreEpilogue
                             local.at(ck_tile::number<0>{}),
                         block_origin.at(ck_tile::number<1>{}) +
                             local.at(ck_tile::number<1>{})});
-                const ODataType output = ck_tile::type_convert<ODataType>(
+                const ODataType output = StoreCast::Convert(
                     acc_tile[distributed_indices]);
                 o_view.template set_vectorized_elements_raw<
                     ODataType,
@@ -1363,7 +1403,7 @@ struct GroupedGemmDirectStoreEpilogue
                     block_origin.at(ck_tile::number<1>{}) +
                         col_from_tid + col_from_acc});
             const ODataType output =
-                ck_tile::type_convert<ODataType>(c_buffer[i_acc]);
+                StoreCast::Convert(c_buffer[i_acc]);
             o_view.template set_vectorized_elements_raw<
                 ODataType,
                 kStoreOobCheck>(coord, 0, output);
@@ -1420,9 +1460,9 @@ struct GroupedGemmDirectStoreEpilogue
                     acc_round_base + i_pair * 2;
                 constexpr ck_tile::index_t acc1 = acc0 + 1;
                 const ODataType output0 =
-                    ck_tile::type_convert<ODataType>(c_buffer[acc0]);
+                    StoreCast::Convert(c_buffer[acc0]);
                 const ODataType output1 =
-                    ck_tile::type_convert<ODataType>(c_buffer[acc1]);
+                    StoreCast::Convert(c_buffer[acc1]);
                 const std::uint32_t bits0 =
                     static_cast<std::uint32_t>(
                         ck_tile::bit_cast<std::uint16_t>(output0));
@@ -1726,7 +1766,7 @@ struct GroupedGemmDirectStoreEpilogue
 // in registers, after which CK's normal distributed-tile store can write it
 // directly.  Keep scalar stores for the first correctness/resource experiment;
 // vectorization can be layered on only after the output mapping is proven.
-template <typename GemmPipeline_, typename AccDataType_, typename ODataType_>
+template <typename GemmPipeline_, typename AccDataType_, typename ODataType_, typename OutputCast = void>
 struct GroupedGemmOutputTileDirectStoreEpilogue
 {
     using GemmPipeline = ck_tile::remove_cvref_t<GemmPipeline_>;
@@ -1734,6 +1774,8 @@ struct GroupedGemmOutputTileDirectStoreEpilogue
     using ODataType    = ck_tile::remove_cvref_t<ODataType_>;
     using DsDataType   = ck_tile::tuple<>;
     using DsLayout     = ck_tile::tuple<>;
+
+    using StoreCast = GroupedGemmStoreCast<ODataType, OutputCast>;
 
     static constexpr ck_tile::index_t NumDTensor = 0;
     static constexpr ck_tile::memory_operation_enum MemoryOperation =
@@ -1796,7 +1838,7 @@ struct GroupedGemmOutputTileDirectStoreEpilogue
                             local.at(ck_tile::number<0>{}),
                         block_origin.at(ck_tile::number<1>{}) +
                             local.at(ck_tile::number<1>{})});
-                const ODataType output = ck_tile::type_convert<ODataType>(
+                const ODataType output = StoreCast::Convert(
                     output_tile[distributed_indices]);
                 o_view.template set_vectorized_elements_raw<
                     ODataType,
@@ -1804,8 +1846,10 @@ struct GroupedGemmOutputTileDirectStoreEpilogue
             });
         });
 #else
-        ck_tile::store_tile(
-            o_window, ck_tile::cast_tile<ODataType>(output_tile));
+        if constexpr(std::is_void_v<OutputCast>)
+            ck_tile::store_tile(o_window, ck_tile::cast_tile<ODataType>(output_tile));
+        else
+            ck_tile::store_tile(o_window, ck_tile::tile_elementwise_in(OutputCast{}, output_tile));
 #endif
         ck_tile::buffer_store_fence();
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_uniform_launch.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_tile_pipeline.hpp"
 
 // --- grouped_gemm_v7_bf16_nn_device_args.cpp ---
@@ -357,12 +358,6 @@ struct PackedStore
     static_assert(G::kWaveTileM == 64 || G::kWaveTileM == 32);
     static_assert(SliceBytes * static_cast<unsigned>(G::kWaves) <= static_cast<unsigned>(G::kLdsBytes));
 
-    CK_TILE_DEVICE static std::uint32_t rounded_bits(float value)
-    {
-        const std::uint32_t bits = ck_tile::bit_cast<std::uint32_t>(value);
-        return bits + 0x7fffu + ((bits >> 16) & 1u);
-    }
-
     CK_TILE_DEVICE static std::uint32_t pack(float first, float second)
     {
         if constexpr(std::is_same_v<Output, ck_tile::half_t>)
@@ -375,7 +370,7 @@ struct PackedStore
         else
         {
             static_assert(std::is_same_v<Output, ck_tile::bf16_t>);
-            return __builtin_amdgcn_perm(rounded_bits(second), rounded_bits(first), 0x07060302);
+            return ck_tile::f32x2_to_bf16x2_rne_safe(first, second);
         }
     }
 

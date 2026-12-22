@@ -22,6 +22,7 @@
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_v7_uniform.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_small_m_pipeline.hpp"
 
 // The address arithmetic below is a port of the reference kernels, which are
@@ -59,33 +60,28 @@ CK_TILE_DEVICE u32x4 ds_read_b128(uint32_t addr)
     return v;
 }
 
-// fp32 -> output. The bf16 arm is the reference kernels' round-to-nearest-even
-// shift (bit-identical to what the validated trees produce); fp16 goes through
-// the hardware convert.
-template <typename Element_O>
-CK_TILE_DEVICE Element_O fp32_to(float f);
-template <>
-CK_TILE_DEVICE float fp32_to<float>(float f)
+// NN quiets NaNs and preserves their upper payload. The shared TN kernel
+// retains its original integer RNE conversion.
+template <typename Element_O, V7UniformKind Kind = V7UniformKind::NN>
+CK_TILE_DEVICE Element_O fp32_to(float f)
 {
-    return f;
-}
-template <>
-CK_TILE_DEVICE bf16_t fp32_to<bf16_t>(float f)
-{
-    union
+    if constexpr(std::is_same_v<Element_O, float>)
+        return f;
+    else if constexpr(std::is_same_v<Element_O, half_t>)
+        return __float2half(f);
+    else
     {
-        float fp32;
-        uint32_t u32;
-    } u = {f};
-    u.u32 += 0x7fff + ((u.u32 >> 16) & 1);
-    bf16_t r;
-    *reinterpret_cast<uint16_t*>(&r) = (uint16_t)(u.u32 >> 16);
-    return r;
-}
-template <>
-CK_TILE_DEVICE half_t fp32_to<half_t>(float f)
-{
-    return __float2half(f);
+        static_assert(std::is_same_v<Element_O, bf16_t>);
+        if constexpr(Kind == V7UniformKind::TN)
+        {
+            const uint32_t bits = bit_cast<uint32_t>(f);
+            const uint32_t rne  = bits + group_gemm_bf16_bits::RoundToNearestEvenBias +
+                                  ((bits >> 16) & 1U);
+            return bit_cast<bf16_t>(static_cast<uint16_t>(rne >> 16));
+        }
+        else
+            return bit_cast<bf16_t>(f32_to_bf16_rne_safe(f));
+    }
 }
 
 }   // namespace v7u_epi_detail
@@ -94,7 +90,10 @@ CK_TILE_DEVICE half_t fp32_to<half_t>(float f)
 // The epilogue. `store_tile` is called with the accumulator the pipeline filled
 // and the same LDS the ring used (which the k loop has released by then).
 // ---------------------------------------------------------------------------
-template <typename Element_O_, typename AccTile_, typename Geometry = V7UniformGeometry>
+template <typename Element_O_,
+          typename AccTile_,
+          typename Geometry = V7UniformGeometry,
+          V7UniformKind Kind = V7UniformKind::NN>
 struct GroupedGemmV7UniformStoreEpilogue
 {
     using Element_O = remove_cvref_t<Element_O_>;
@@ -160,7 +159,7 @@ struct GroupedGemmV7UniformStoreEpilogue
                     const uint32_t byte = (col_q + (uint32_t)(nF * 16 + 4 * c)) * (uint32_t)kE;
                     const uint32_t addr = epi_base + row_q * (uint32_t)kRowB +
                                           (((byte >> 4) ^ row_xor) << 4) + (byte & 15u);
-                    const Element_O val = fp32_to<Element_O>(acc.v[idx][c]);
+                    const Element_O val = fp32_to<Element_O, Kind>(acc.v[idx][c]);
                     if constexpr(kE == 2)
                     {
                         ds_write_ele(addr, *reinterpret_cast<const uint16_t*>(&val));
