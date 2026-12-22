@@ -2728,7 +2728,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
            (k == 2304 || (k == 1536 && ((n == 4096 && (groups == 8 || groups == 12)) || (n == 3072 && groups == 32)))))
         {
             if(k == 2304)
-                return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 128, false, true, false, 1, 3 | 32>(
+                return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 128, false, true, false, 1, 3 | 16 | 32, 1>(
                     args, scales, groups, m, n, k, stream);
             return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 128, false, false, false, 1, 3 | 16, 1>(
                 args, scales, groups, m, n, k, stream);
@@ -2860,8 +2860,8 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         {
             // For short M tiles, select the A read batch and K-team count
             // using the N tiles available across groups.
-            if(m == 16 && ((k == 1536 && columns < 32768) ||
-                           (k == 2048 && columns >= 32768 && columns < 65536)))
+            if(m == 16 && ((k == 1536 && (columns < 32768 || (n == 4096 && groups <= 16))) ||
+                           (k == 2048 && columns >= 32768 && (columns < 65536 || (n == 4096 && groups == 16)))))
                 return launch_w4a8_wasp<C, W4WaspBatchedA<16, 2, 1, 1>, true>(
                     args, scales, groups, m, n, k, stream);
             if(m == 32 && n >= 1536 && k == 2048 && columns >= 32768 && columns < 65536)
@@ -2907,6 +2907,9 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                     args, scales, groups, m, n, k, stream);
             if(m == 128 && n % 128 == 0)
             {
+                if(k == 7168 && n >= 4096 && groups >= 96)
+                    return launch_w4a8_wasp<C, W4WaspWideB512<12, false>, true>(
+                        args, scales, groups, m, n, k, stream);
                 if(k == 7168 && n >= 4096 &&
                    (groups >= 64 || (n == 4096 && (groups == 48 || groups == 32 || groups == 12))))
                 {
@@ -2937,7 +2940,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                             args, scales, groups, m, n, k, stream);
                 }
                 if(k == 4096 && n >= 4096 && groups >= 64)
-                    return launch_w4a8_wasp<C, W4WaspWideB512<12, true>, true>(
+                    return launch_w4a8_wasp<C, W4WaspWideB512<12, false>, true>(
                         args, scales, groups, m, n, k, stream);
                 if((k == 6144 || k == 7168) && n == 4096 && groups == 32)
                     return launch_w4a8_wasp<C, W4WaspBatchedAFlex<64, 12, 1, 4, true>, true>(
@@ -2951,7 +2954,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                 if(groups >= 64)
                 {
                     if(k == 6144 && n >= 4096)
-                        return launch_w4a8_wasp<C, W4WaspWideB512<12, true>, true>(
+                        return launch_w4a8_wasp<C, W4WaspWideB512<12, false>, true>(
                             args, scales, groups, m, n, k, stream);
                     if((k == 2048 && n == 4096) || (k == 3072 && n == 3072))
                         return launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<128, 2, 12, false, 1, true>>, true>(
@@ -3009,7 +3012,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         {
             // Small grids expose more independent work by splitting K
             // across register-only waves. Large grids amortize wider B reads.
-            if(k == 2048 && columns < 32768)
+            if(k == 2048 && (columns < 32768 || (n == 1024 && columns >= 65536)))
                 return launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 8, 8>,
                                                     2 * SharedK, true, true>(
                     args, scales, groups, m, n, k, stream);
@@ -3096,22 +3099,18 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         const int64_t tiles16 = int64_t{groups} * ((n - 1) / 128 + 1);
         const bool wide_short = (k >= 512 && k <= 768 && tiles16 <= 256) ||
                                 (k == 1024 && tiles16 >= 1024);
-        if(m == 8 && k >= 512 && k <= 1024 && tiles16 >= 80)
-        {
-            if(wide_short)
-                launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, true, 1, true>, true>(
-                    args, scales, groups, m, n, k, stream);
-            else
-                launch_w4a8_wasp<C, W4WaspProblem<16, 1, 4, true>, true>(
-                    args, scales, groups, m, n, k, stream);
-            return;
-        }
+        // M=8 K=512..1024 reaches the register_decode<1,2,1,4> route below.
         // A small grid does not have enough CTAs to amortize producer latency
         // once K needs several stages. Keep the register route in that case.
         if(m == 16 && (k <= 1536 || (k <= 3072 && tiles16 >= 80) || k > 4096 ||
                        (k == 2304 && groups <= 12 && n % 128 == 0)))
         {
-            if(((k <= 768 || (k <= 1024 && tiles16 < 2048)) && n % 128 == 0) || (k == 2304 && groups <= 12 && n % 128 == 0))
+            if(k == 1024 && tiles16 >= 1024 && tiles16 < 2048 && n % 128 == 0)
+                launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+            else if(k == 1024 && tiles16 >= 2048 && n % 128 == 0)
+                launch_w4a8_wasp<C, W4WaspBatchedA<16, 4, 1, 1>, true>(args, scales, groups, m, n, k, stream);
+            else if(((k <= 768 || (k <= 1024 && tiles16 < 2048)) && n % 128 == 0) || (k == 2304 && groups <= 12 && n % 128 == 0))
                 launch_w4a8_wasp<C, W4WaspPackedOutput<W4WaspProblem<16, 1, 2, false, 1, true>>, true>(
                     args, scales, groups, m, n, k, stream);
             else if(wide_short || k == 2048)
@@ -3194,7 +3193,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         }
         else
         {
-            if(k == 1536 && columns >= 65536)
+            if(((m == 8 && columns >= 32768) || columns >= 65536) && k == 1536)
                 return launch_w4a8_compact_decode<C, 2, 2 * SharedK>(
                     args, scales, groups, m, n, k, stream);
             if(k == 2048 && columns >= 32768 &&
@@ -3259,7 +3258,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
                 args, scales, groups, m, n, k, stream);
             return;
         }
-        if(k >= 1536 && k % (2 * SharedK) == 0 && (m == 8 || (m == 4 && k <= 2048)))
+        if(k % (2 * SharedK) == 0 && ((m == 8 && k >= 768) || (m == 4 && k >= 1536 && k <= 2048)))
         {
             launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true, true>(
                 args, scales, groups, m, n, k, stream);
@@ -3273,7 +3272,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
             launch_w4a8_register_decode<C, W4a8Tile<1, 4, 2, 2>>(args, scales, groups, m, n, k, stream);
             return;
         }
-        if(((m == 2 || m == 4) && k <= 2048) || (m == 8 && k > 1024))
+        if(((m == 2 || m == 4 || m == 8) && k <= 2048) || (m == 8 && k > 1024))
         {
             launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, SharedK, true, true>(
                 args, scales, groups, m, n, k, stream);
@@ -3322,7 +3321,7 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
             return launch_w4a8_wasp<C, W4WaspPackedKTail<64, 2, 4>, true, true>(
                 args, scales, groups, m, n, k, stream);
         if(m == 128)
-            return launch_w4a8_wasp<C, W4WaspPackedKTail<128, 2, 8>, true, true>(
+            return launch_w4a8_wasp<C, W4WaspPackedKTail<128, 1, 8>, true, true>(
                 args, scales, groups, m, n, k, stream);
     }
     if(n >= 128 && k >= 1024 && n % 16 == 0 && k % 16 == 0 &&
@@ -3330,6 +3329,9 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     {
         if(m == 2 || m == 4 || m == 8)
         {
+            if((m == 2 || m == 4) && n % 32 != 0 && k == 1536 && groups >= 128)
+                return launch_w4a8_wave_kparts<C, 16, 4, 4, 256, true, false, true>(
+                    args, scales, groups, m, n, k, stream);
             if(n % 32 != 0 && k % 512 == 0 && k <= 2048 && groups >= 128)
                 return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 128, true, false, true, 1, 3>(
                     args, scales, groups, m, n, k, stream);
