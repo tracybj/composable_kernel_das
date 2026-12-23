@@ -343,7 +343,8 @@ template <typename Problem,
           bool MaskPackedNTail     = false,
           bool PipelineKTail       = false,
           index_t PackedAReadBatch = 0,
-          bool WideB512            = false>
+          bool WideB512            = false,
+          index_t ProdWavesOverride = 0>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
@@ -353,7 +354,8 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     using BDataType      = remove_cvref_t<typename Problem::BDataType>;
 
     static constexpr index_t kNumProducerWaves =
-        BlockGemmShape::kM <= 64 ? 1 : BlockGemmShape::kM / 64;
+        ProdWavesOverride > 0 ? ProdWavesOverride
+                              : (BlockGemmShape::kM <= 64 ? 1 : BlockGemmShape::kM / 64);
     static constexpr index_t kNumConsumerWaves = BlockGemmShape::kN / 32;
 
     static constexpr index_t kConsumerSplitWave = ConsumerSplit;
