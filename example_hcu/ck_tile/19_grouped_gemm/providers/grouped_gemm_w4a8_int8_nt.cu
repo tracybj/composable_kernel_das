@@ -2840,6 +2840,125 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     if(k % SharedK == 0 && n >= 128 && n % 32 == 0)
     {
         const int64_t columns = int64_t{groups} * n;
+        if(m == 16 && n % 64 == 0)
+        {
+            if((k == 768 && n == 2048 && groups == 16) || (k == 1536 && n == 4096 && groups == 8))
+                return launch_w4a8_wideb_xpose<C, 16, 4, 1, 1, 256, 128, false, false, false, 1, 19, 1>(
+                    args, scales, groups, m, n, k, stream);
+            if(n % 128 == 0)
+            {
+                if((k == 1536 && ((n == 3072 && groups == 8) || (n == 4096 && groups == 6))) ||
+                   (k == 2048 && n == 4096 && groups == 16) ||
+                   (k == 3072 && n == 3072 && groups == 8))
+                    return launch_w4a8_wideb_xpose<C, 16, 2, 2, 2, 256, 128, false, false, false, 1, 17, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 1536 && ((n == 3072 && groups == 16) || (n == 4096 && (groups == 12 || groups == 32)))) ||
+                   (k == 2048 && n == 7168 && groups == 8))
+                    return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 128, false, false, false, 1, 19, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 2048 && n == 7168 && (groups == 16 || groups == 24)) ||
+                   (k == 3072 && n == 7168 && groups == 12))
+                    return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 128, false, false, false, 1, 51, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 2048 && n == 8192 && groups == 128) ||
+                   (k == 4096 && n == 4096 && (groups == 8 || groups == 16)))
+                    return launch_w4a8_wideb_xpose<C, 16, 2, 2, 2, 512, 128, false, false, false, 1, 17, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 6144 && n == 4096 && groups == 8)
+                    return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 256, false, false, false, 1, 24, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 4096 && ((n == 3072 && groups == 16) ||
+                                  (n == 4096 && (groups == 32 || groups == 64)))) ||
+                   (k == 5120 && n == 4608 && (groups == 24 || groups == 96)) ||
+                   (k == 7168 && n == 4096 && (groups == 12 || groups == 16)))
+                    return launch_w4a8_wideb_xpose<C, 16, 2, 2, 2, 512, 256, false, false, false, 1, 16, 1>(
+                        args, scales, groups, m, n, k, stream);
+            }
+        }
+        if(m == 32 && n % 128 == 0)
+        {
+            if((k == 512 && n == 2048 && groups == 16) ||
+               (k == 768 && n == 2048 && groups == 16) ||
+               (k == 1536 && ((n == 3072 && groups == 8) || (n == 4096 && (groups == 6 || groups == 8)))) ||
+               (k == 2048 && ((n == 1536 && groups == 16) || (n == 4096 && groups == 8))))
+                return launch_w4a8_wideb_xpose<C, 32, 4, 1, 1, 256, 128, false, false, false, 1, 19, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 512 && n == 2048 && groups >= 32) ||
+               (k == 1024 && n == 4096 && (groups == 16 || groups == 32 || groups >= 128)))
+                return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 256, 128, false, false, false, 1, 19, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 768 && n == 2048 && groups == 32) ||
+               (k == 1024 && n == 4096 && groups == 64))
+                return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 256, 128, false, false, false, 1, 19, 1>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 1536 && ((n == 3072 && (groups == 16 || groups == 32)) ||
+                              (n == 4096 && groups >= 12 && groups <= 48))) ||
+               (k == 2048 && n == 7168 && groups == 12) ||
+               (k == 4096 && n == 4096 && groups == 16))
+                return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 128, false, false, false, 1, 19, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 3584 && n == 6144 && (groups == 28 || groups == 112)) ||
+               (k == 7168 && n == 6144 && groups == 24))
+                return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 128, false, false, false, 1, 51, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 3584 && n == 6144 && (groups == 56 || groups == 224)) ||
+               (k == 6144 && n == 4096 && groups == 32))
+                return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 256, false, false, false, 1, 18, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 4096 && n == 3072 && groups == 12)
+                return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 256, false, false, false, 1, 26, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 4096 && n == 3072 && groups == 4)
+                return launch_w4a8_wideb_xpose<C, 32, 2, 2, 2, 256, 128, false, false, false, 1, 17, 2>(
+                    args, scales, groups, m, n, k, stream);
+        }
+        if(m == 64 && n % 128 == 0)
+        {
+            if((k == 512 && n == 2048 && (groups == 16 || groups == 32)) ||
+               (k == 768 && n == 2048 && groups == 32) ||
+               (k == 1024 && n == 4096 && groups == 32) ||
+               (k == 1536 && n == 4096 && groups == 6) ||
+               (k == 2048 && ((n == 1536 && groups == 16) || (n == 4096 && groups == 8))))
+                return launch_w4a8_wideb_xpose<C, 64, 4, 1, 2, 256, 128, false, false, false, 1, 51, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 768 && n == 2048 && groups == 16) ||
+               (k == 1536 && n == 3072 && groups == 8))
+                return launch_w4a8_wideb_xpose<C, 64, 4, 1, 2, 256, 128, false, false, false, 1, 59, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 1024 && n == 4096 && groups == 16)
+                return launch_w4a8_wideb_xpose<C, 64, 4, 1, 2, 256, 128, false, false, false, 1, 19, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 1536 && n == 4096 && groups == 8)
+                return launch_w4a8_wideb_xpose<C, 64, 8, 1, 2, 256, 128, false, false, false, 1, 17, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 1536 && ((n == 3072 && (groups == 32 || groups == 64)) ||
+                              (n == 4096 && (groups == 16 || groups == 32 || groups == 48)))) ||
+               (k == 2048 && ((n == 1024 && (groups == 32 || groups == 64)) ||
+                              (n == 1536 && groups == 32) ||
+                              (n == 4096 && groups == 32) ||
+                              (n == 6144 && (groups == 8 || groups == 32)) ||
+                              (n == 7168 && groups >= 8 && groups <= 32))) ||
+               (k == 3072 && ((n == 3072 && (groups == 8 || groups == 64)) ||
+                              (n == 7168 && groups == 12))) ||
+               (k == 4096 && ((n == 2048 && groups == 16) || (n == 3072 && groups == 8))))
+                return launch_w4a8_wideb_xpose<C, 64, 4, 1, 2, 512, 128, false, false, false, 1, 19, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if((k == 4096 && n == 3072 && (groups == 6 || groups == 16)) ||
+               (k == 6144 && n == 4096 && (groups == 32 || groups == 64)) ||
+               (k == 7168 && n == 4096 && (groups == 12 || groups == 48)))
+                return launch_w4a8_wideb_xpose<C, 64, 4, 1, 2, 512, 256, false, false, false, 1, 18, 2>(
+                    args, scales, groups, m, n, k, stream);
+        }
+        if(m == 128 && n % 128 == 0)
+        {
+            if((k == 4096 && n == 3072 && groups == 16) ||
+               (k == 6144 && n == 4096 && groups == 16))
+                return launch_w4a8_wideb_xpose<C, 128, 4, 1, 2, 512, 128, false, false, false, 1, 19, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if(n == 4096 && (k == 6144 || k == 7168) && groups == 32)
+                return launch_w4a8_wideb_xpose<C, 128, 4, 1, 2, 512, 128, false, false, false, 1, 27, 2>(
+                    args, scales, groups, m, n, k, stream);
+        }
         if(m == 16 && n >= 1536 && n % 128 == 0 &&
            (k == 2304 || (k == 1536 && ((n == 4096 && (groups == 8 || groups == 12)) || (n == 3072 && groups == 32)))))
         {
@@ -3395,6 +3514,12 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         const int64_t columns = int64_t{groups} * n;
         if(m == 1)
         {
+            if(k == 2048 && ((n == 4096 && groups >= 64) || (n >= 6144 && groups >= 16)))
+                return launch_w4a8_register_decode<C, Narrow, 2 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
+            if(k == 6144 && n == 4096 && groups >= 64)
+                return launch_w4a8_register_decode<C, W4a8Tile<1, 4, 1, 8, 8>, 4 * SharedK, true, true>(
+                    args, scales, groups, m, n, k, stream);
             if(k == 2304)
                 return launch_w4a8_register_decode<C, Narrow, 2 * SharedK, true, true>(
                     args, scales, groups, m, n, k, stream);
@@ -3410,6 +3535,70 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
         }
         else
         {
+            if(m == 2)
+            {
+                if((k == 4096 && ((n == 2048 && groups >= 64) || (n == 3072 && groups >= 6 && groups <= 24))) ||
+                   (k == 6144 && n == 4096 && groups == 32) ||
+                   (k == 7168 && ((n == 4096 && groups == 24) || (n == 6144 && groups == 12))))
+                    return launch_w4a8_compact_decode<C, 2, 4 * SharedK>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 6144 && n == 4096 && groups >= 64)
+                    return launch_w4a8_register_decode<C, W4a8Tile<1, 4, 1, 8, 8>, 4 * SharedK, true, true>(
+                        args, scales, groups, m, n, k, stream);
+            }
+            if(m == 4)
+            {
+                if(k == 1024 && n == 4096 && groups >= 128)
+                    return launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4>, 2 * SharedK, true, true>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 1536 && n == 3072 && groups == 16) ||
+                   (k == 4096 && n == 3072 && groups == 6))
+                    return launch_w4a8_compact_decode<C, 2, 2 * SharedK>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 3584 && columns >= 172032) ||
+                   (k == 5120 && n == 4608 && groups == 12))
+                    return launch_w4a8_compact_decode<C, 4, 4 * SharedK>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 3072 && n == 7168 && groups == 12)
+                    return launch_w4a8_compact_decode<C, 4, 2 * SharedK>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 4096 && n == 3072 && groups == 12) ||
+                   (k == 6144 && n == 4096 && groups == 8))
+                    return launch_w4a8_compact_decode<C, 2, 4 * SharedK>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 4096 && n == 4096 && groups == 8)
+                    return launch_w4a8_register_decode<C, W4a8Tile<1, 2, 1, 4, 4>, 4 * SharedK, true, true>(
+                        args, scales, groups, m, n, k, stream);
+                if(k == 5120 && n == 4608 && groups == 48)
+                    return launch_w4a8_register_decode<C, W4a8Tile<1, 4, 1, 8, 8>, 4 * SharedK, true, true>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 7168 && n >= 4096 && groups >= 12) ||
+                   (k == 5120 && n == 4608 && groups == 24))
+                    return launch_w4a8_wideb_xpose<C, 16, 2, 2, 2, 512, 256, true, false, false, 1, 16, 1>(
+                        args, scales, groups, m, n, k, stream);
+            }
+            if(m == 8)
+            {
+                if(k == 3072 && n == 3072 && (groups == 8 || groups == 16))
+                    return launch_w4a8_compact_decode<C, 4, 2 * SharedK>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 3072 && ((n == 3072 && groups == 32) || (n == 3584 && (groups == 28 || groups == 56)))) ||
+                   (k == 3584 && n == 6144 && (groups == 28 || groups == 56)) ||
+                   (k == 4096 && ((n == 2048 && groups == 16) ||
+                                  (n == 3072 && (groups == 6 || groups == 12)) ||
+                                  (n == 4096 && groups == 8))) ||
+                   (k == 5120 && n == 4608 && groups == 12) ||
+                   (k == 6144 && n == 4096 && groups == 8))
+                    return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 256, true, false, false, 1, 16, 1>(
+                        args, scales, groups, m, n, k, stream);
+                if((k == 4096 && n == 3072 && groups == 16) ||
+                   (k == 5120 && n == 4608 && groups == 24) ||
+                   (k == 7168 && ((n == 4096 && (groups == 12 || groups == 16)) ||
+                                  (n == 6144 && groups == 12))) ||
+                   (k == 8192 && n == 4096 && (groups == 64 || groups == 128)))
+                    return launch_w4a8_wideb_xpose<C, 16, 2, 2, 2, 512, 256, true, false, false, 1, 16, 1>(
+                        args, scales, groups, m, n, k, stream);
+            }
             if(((m == 8 && columns >= 32768) || columns >= 65536) && k == 1536)
                 return launch_w4a8_compact_decode<C, 2, 2 * SharedK>(
                     args, scales, groups, m, n, k, stream);
