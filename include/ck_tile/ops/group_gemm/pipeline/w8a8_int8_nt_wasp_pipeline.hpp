@@ -1030,7 +1030,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         constexpr uint32_t PackedBK   = 256;
         constexpr uint32_t BCols      = 16;
         const uint32_t lds_slot_id    = kWideB512HalfXpose
-                                            ? static_cast<uint32_t>(consumer_id % (kNumConsumerWaves / 2))
+                                            ? static_cast<uint32_t>(consumer_id % (kNumConsumerWaves > 1 ? kNumConsumerWaves / 2 : 1))
                                             : static_cast<uint32_t>(consumer_id);
         const uint32_t lds_xpose_warp = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds)) +
                                         2u * kAStageBytes + lds_slot_id * kWideBBytesPerWarp;
