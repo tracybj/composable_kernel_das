@@ -10,6 +10,9 @@ _Static_assert(sizeof(ck_tile_hcu_grouped_gemm_candidate_info_v2) >=
 _Static_assert(sizeof(ck_tile_hcu_grouped_gemm_scales_v2) == 2 * sizeof(void*),
                "scale array must contain only two device pointers");
 
+_Static_assert(sizeof(ck_tile_hcu_grouped_gemm_w4a16_scale_v2) == sizeof(void*),
+               "W4A16 BF16 NN requires one per-channel scale pointer per group");
+
 int main(void)
 {
     ck_tile_hcu_grouped_gemm_problem_v1 problem = {0};

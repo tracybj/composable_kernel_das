@@ -4,6 +4,7 @@
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -776,6 +777,169 @@ int main()
         tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(
                       &p2, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2 + 109u, &pr2) == 0 &&
                   pr2.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+
+        // W4A16 BF16 NN uses only original K-packed weights and per-channel scales.
+        {
+            auto w4 = p2;
+            w4.a_data_type = w4.c_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2;
+            w4.b_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT4_V2;
+            w4.quant_mode = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_B_V2;
+            w4.quant_flags = 0;
+            w4.m.extent = w4.max_m = 16384;
+            w4.k.extent = w4.max_stride_a = 1232;
+            w4.n.extent = w4.max_stride_b = w4.max_stride_c = 1232;
+            const auto id = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_K32_V2;
+            const auto wide = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M128_N256_V2;
+            auto sel = s2;
+            tuning_passed &= std::count(v2_ids.begin(), v2_ids.end(), id) == 1;
+            tuning_passed &= ck_tile_hcu_grouped_gemm_select_device_args_v2(&w4, &sel) == 0 &&
+                             sel.instance_id == wide;
+            ck_tile_hcu_grouped_gemm_candidate_info_v2 meta{};
+            meta.struct_size = sizeof(meta);
+            meta.abi_version = w4.abi_version;
+            tuning_passed &= ck_tile_hcu_grouped_gemm_query_instance_v2(id, &meta) == 0 &&
+                             meta.b_data_type_mask == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT4_V2 &&
+                             meta.quant_mode_mask == CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_B_V2 &&
+                             (meta.contract_flags & CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT4_NIBBLE_K_PACKED_V2);
+            tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(&w4, id, &pr2) == 0 &&
+                             pr2.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1 &&
+                             pr2.contract_flags == meta.contract_flags;
+            tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(&p2, id, &pr2) == 0 &&
+                             pr2.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+            tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(&w4, s2.instance_id, &pr2) == 0 &&
+                             pr2.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+            const auto id16 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M16_N256_V2;
+            const auto id32 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M32_N256_V2;
+            const auto narrow = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M128_N128_V2;
+            const auto square = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M256_N256_V2;
+            const auto half16 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M16_N128_V2;
+            const auto quarter16 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M16_N64_V2;
+            const auto half32 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M32_N128_V2;
+            const auto wide64 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M64_N256_V2;
+            const auto mid64 = CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M64_N128_V2;
+            for(const auto candidate :
+                {id16, id32, narrow, wide, square, half16, quarter16, half32, wide64, mid64})
+            {
+                tuning_passed &= std::count(v2_ids.begin(), v2_ids.end(), candidate) == 1;
+                tuning_passed &= ck_tile_hcu_grouped_gemm_query_instance_v2(candidate, &meta) == 0 &&
+                                 meta.instance_id == candidate && meta.workspace_bytes == 0 &&
+                                 meta.a_data_type_mask == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2 &&
+                                 meta.c_data_type_mask == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2 &&
+                                 meta.layout_mask == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1 &&
+                                 meta.b_data_type_mask == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT4_V2 &&
+                                 (meta.contract_flags & CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT4_NIBBLE_K_PACKED_V2);
+            }
+            auto decode = w4;
+            decode.group_count = 64;
+            decode.n.extent = decode.max_stride_b = decode.max_stride_c = 4096;
+            auto supports = [&](uint32_t candidate) {
+                return ck_tile_hcu_grouped_gemm_probe_instance_v2(&decode, candidate, &pr2) == 0 &&
+                       pr2.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1;
+            };
+            for(const auto m : {1, 16, 17, 32, 33})
+            {
+                decode.m.extent = decode.max_m = m;
+                tuning_passed &= ck_tile_hcu_grouped_gemm_select_device_args_v2(&decode, &sel) == 0 &&
+                                 sel.instance_id == (m <= 16 ? id16 : (m <= 32 ? id32 : id));
+                tuning_passed &= supports(id) && supports(id16) == (m <= 16) &&
+                                 supports(id32) == (m <= 32);
+            }
+            decode.m.extent = decode.max_m = 32;
+            decode.n.extent = decode.max_stride_b = decode.max_stride_c = 256;
+            for(const auto groups : {32, 33})
+            {
+                decode.group_count = groups;
+                tuning_passed &= ck_tile_hcu_grouped_gemm_select_device_args_v2(&decode, &sel) == 0 &&
+                                 sel.instance_id == (groups <= 32 ? id : id32) &&
+                                 supports(id) && supports(id32) && !supports(id16);
+            }
+            auto check_split = [&](int groups, int m, int n, int k, uint32_t expected_split) {
+                decode.group_count = groups;
+                decode.m.extent = decode.max_m = m;
+                decode.n.extent = decode.max_stride_b = decode.max_stride_c = n;
+                decode.k.extent = decode.max_stride_a = k;
+                const bool halves = n % 128 == 0 && k % 256 == 0;
+                return ck_tile_hcu_grouped_gemm_select_device_args_v2(&decode, &sel) == 0 &&
+                       sel.instance_id == expected_split && supports(id) &&
+                       supports(half16) == (halves && m <= 16) &&
+                       supports(half32) == (halves && m <= 32) &&
+                       supports(quarter16) == (m <= 16 && n % 64 == 0 && k % 512 == 0);
+            };
+            tuning_passed &= check_split(32, 16, 256, 256, half16);
+            tuning_passed &= check_split(32, 17, 256, 768, half32);
+            tuning_passed &= check_split(33, 16, 256, 2048, quarter16);
+            tuning_passed &= check_split(16, 16, 192, 1024, id16);
+            tuning_passed &= check_split(16, 16, 128, 512, id16);
+            tuning_passed &= check_split(17, 16, 256, 1232, id16);
+            tuning_passed &= check_split(96, 32, 256, 1024, half32);
+            tuning_passed &= check_split(192, 16, 2048, 2048, id16);
+            tuning_passed &= check_split(64, 16, 1024, 2048, quarter16);
+            auto check_tile = [&](int groups, int m, int n, int k, uint32_t expected_tile_id) {
+                decode.group_count = groups;
+                decode.m.extent = decode.max_m = m;
+                decode.n.extent = decode.max_stride_b = decode.max_stride_c = n;
+                decode.k.extent = decode.max_stride_a = k;
+                const bool full = m % 128 == 0 && n % 128 == 0 && k % 64 == 0;
+                return ck_tile_hcu_grouped_gemm_select_device_args_v2(&decode, &sel) == 0 &&
+                       sel.instance_id == expected_tile_id && supports(id) && !supports(id16) &&
+                       !supports(id32) && supports(narrow) == full &&
+                       supports(wide) == (m % 128 == 0 && k >= 64) &&
+                       supports(mid64) == (m % 64 == 0 && k >= 64) &&
+                       supports(wide64) == (m % 64 == 0 && k >= 64) &&
+                       supports(square) == (full && m % 256 == 0 && n % 256 == 0);
+            };
+            tuning_passed &= check_tile(16, 128, 512, 64, id);
+            tuning_passed &= check_tile(17, 128, 512, 64, narrow);
+            tuning_passed &= check_tile(40, 128, 512, 128, narrow);
+            tuning_passed &= check_tile(41, 128, 512, 128, wide);
+            tuning_passed &= check_tile(32, 256, 512, 2048, wide);
+            tuning_passed &= check_tile(64, 256, 512, 2048, wide);
+            tuning_passed &= check_tile(65, 256, 512, 2048, wide);
+            tuning_passed &= check_tile(32, 2048, 256, 512, wide);
+            tuning_passed &= check_tile(32, 2048, 384, 512, narrow);
+            tuning_passed &= check_tile(32, 2049, 256, 512, id);
+            tuning_passed &= check_tile(32, 2048, 1232, 512, wide);
+            tuning_passed &= check_tile(32, 2048, 256, 1232, wide);
+            tuning_passed &= check_tile(128, 64, 1536, 1232, mid64);
+            tuning_passed &= check_tile(16, 64, 1536, 1024, mid64);
+            tuning_passed &= check_tile(16, 64, 1536, 48, id);
+            tuning_passed &= check_tile(16, 65, 1536, 1024, id);
+            tuning_passed &= check_tile(32, 64, 1024, 2048, mid64);
+            tuning_passed &= check_tile(64, 64, 4096, 1024, mid64);
+            tuning_passed &= check_tile(16, 256, 1536, 2048, wide);
+            tuning_passed &= check_tile(4, 2048, 1536, 2048, wide);
+            tuning_passed &= check_tile(16, 64, 2048, 4096, mid64);
+            tuning_passed &= check_tile(128, 256, 512, 2048, wide);
+            tuning_passed &= check_tile(129, 256, 512, 2048, square);
+            tuning_passed &= check_tile(16, 128, 272, 48, id);
+            tuning_passed &= check_tile(33, 128, 272, 80, wide);
+            auto reject = [&](auto unsupported_problem) {
+                return ck_tile_hcu_grouped_gemm_select_device_args_v2(&unsupported_problem, &sel) ==
+                       CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
+            };
+            auto bad_w4 = w4;
+            bad_w4.max_stride_b *= 2;
+            tuning_passed &= reject(bad_w4);
+            bad_w4 = w4;
+            bad_w4.quant_flags = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_PACKED_B_AVAILABLE_V2;
+            tuning_passed &= reject(bad_w4);
+            bad_w4 = w4;
+            bad_w4.c_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2;
+            tuning_passed &= reject(bad_w4);
+            bad_w4.a_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2;
+            tuning_passed &= reject(bad_w4);
+            tuning_passed &= ck_tile_hcu_grouped_gemm_probe_instance_v2(&bad_w4, id, &pr2) == 0 &&
+                             pr2.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
+            bad_w4 = w4;
+            bad_w4.layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1;
+            tuning_passed &= reject(bad_w4);
+            bad_w4 = w4;
+            bad_w4.k.extent = bad_w4.max_stride_a = 1233;
+            tuning_passed &= reject(bad_w4);
+            bad_w4 = w4;
+            bad_w4.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+            tuning_passed &= reject(bad_w4);
+        }
 
         std::size_t ext_count = 0;
         tuning_passed &= ck_tile_hcu_grouped_gemm_list_candidates_v2(nullptr, 0, &ext_count) == 0 && ext_count > 0;

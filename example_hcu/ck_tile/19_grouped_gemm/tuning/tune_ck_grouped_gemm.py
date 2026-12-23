@@ -221,7 +221,7 @@ def parse_prefixed_json_lines(stdout: str, prefix: str) -> List[Dict[str, Any]]:
 
 
 def base_bench_cmd(bench_bin: Path, args: argparse.Namespace, shape: Dict[str, Any]) -> List[str]:
-    out_dtype = args.output_dtype if args.dtype == "int8" else args.dtype
+    out_dtype = args.output_dtype if args.dtype in ("int8", "w4a16") else args.dtype
     cmd = [
         str(bench_bin),
         f"--dtype={args.dtype}",
@@ -416,11 +416,11 @@ def tune_single_case(
             "case_id": shape["case_id"],
             "phase": shape["phase"],
             "arch": "",
-            "a_dtype": args.dtype,
-            "b_dtype": args.dtype,
-            "c_dtype": args.output_dtype if args.dtype == "int8" else args.dtype,
+            "a_dtype": args.output_dtype if args.dtype == "w4a16" else args.dtype,
+            "b_dtype": "int4" if args.dtype == "w4a16" else args.dtype,
+            "c_dtype": args.output_dtype if args.dtype in ("int8", "w4a16") else args.dtype,
             "layout": args.layout,
-            "quant_mode": "rowcol" if args.dtype == "int8" else "none",
+            "quant_mode": args.scale if args.dtype in ("int8", "w4a16") else "none",
             "groups": shape["groups"],
             "m": shape["m"],
             "n": shape["n"],
@@ -452,11 +452,11 @@ def tune_single_case(
         "case_id": shape["case_id"],
         "phase": shape["phase"],
         "arch": meta.get("arch", ""),
-        "a_dtype": meta.get("a_dtype", args.dtype),
-        "b_dtype": meta.get("b_dtype", args.dtype),
-        "c_dtype": meta.get("c_dtype", args.output_dtype if args.dtype == "int8" else args.dtype),
+        "a_dtype": meta.get("a_dtype", args.output_dtype if args.dtype == "w4a16" else args.dtype),
+        "b_dtype": meta.get("b_dtype", "int4" if args.dtype == "w4a16" else args.dtype),
+        "c_dtype": meta.get("c_dtype", args.output_dtype if args.dtype in ("int8", "w4a16") else args.dtype),
         "layout": meta.get("layout", args.layout),
-        "quant_mode": meta.get("quant_mode", "rowcol" if args.dtype == "int8" else "none"),
+        "quant_mode": meta.get("quant_mode", args.scale if args.dtype in ("int8", "w4a16") else "none"),
         "groups": shape["groups"],
         "m": shape["m"],
         "n": shape["n"],
@@ -609,10 +609,10 @@ def maybe_detach(args: argparse.Namespace, out_dir: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Offline autotuner for CK grouped_gemm")
     parser.add_argument("--bench-bin", default=None, help="Path to tile_example_grouped_gemm_benchmark")
-    parser.add_argument("--dtype", required=True, choices=["bf16", "fp16", "int8"])
+    parser.add_argument("--dtype", required=True, choices=["bf16", "fp16", "int8", "w4a16"])
     parser.add_argument("--output-dtype", default="bf16", choices=["bf16", "fp16"])
     parser.add_argument("--layout", required=True, choices=["NN", "NT"])
-    parser.add_argument("--scale", default="rowcol", choices=["rowcol"])
+    parser.add_argument("--scale", choices=["rowcol", "channel"])
     parser.add_argument("--shapes-csv", default=None, help="CSV with ID,M,N,K,G,phase")
     parser.add_argument("--all", action="store_true", help="Tune all shapes in --shapes-csv")
     parser.add_argument("--case-ids", default=None, help="Comma/range list of IDs, e.g. 1,2,10-15")
@@ -642,6 +642,12 @@ def main() -> int:
     parser.add_argument("--output-redzone", type=int, default=1)
     parser.add_argument("--timeout-sec", type=int, default=120)
     args = parser.parse_args()
+    if args.dtype == "w4a16" and (args.layout != "NN" or args.output_dtype != "bf16"):
+        parser.error("W4A16 requires --layout=NN and --output-dtype=bf16")
+    scale = "channel" if args.dtype == "w4a16" else "rowcol"
+    if args.scale is not None and args.scale != scale:
+        parser.error(f"--dtype={args.dtype} expects --scale={scale}")
+    args.scale = scale
 
     out_dir = Path(args.out).resolve()
     maybe_detach(args, out_dir)
@@ -656,7 +662,7 @@ def main() -> int:
     env["HIP_VISIBLE_DEVICES"] = str(args.gpu)
 
     print(
-        f"START cases={len(cases)} dtype={args.dtype} out={args.output_dtype if args.dtype == 'int8' else args.dtype} "
+        f"START cases={len(cases)} dtype={args.dtype} out={args.output_dtype if args.dtype in ('int8', 'w4a16') else args.dtype} "
         f"layout={args.layout} gpu={args.gpu} shard={args.shard or '1/1'} bench={bench_bin}"
     )
     for idx, shape in enumerate(cases, 1):

@@ -443,13 +443,26 @@ if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
         PRIVATE ${HCU_GROUPED_GEMM_PREFILL_DEFINITION})
 endif()
 
-# Unified INT8 NN/NT row/column scale device-args v2 integration.
+# Unified v2 dispatcher. Preserve the original library name for downstream callers.
 add_library(ck_tile_hcu_grouped_gemm_int8 STATIC EXCLUDE_FROM_ALL
     grouped_gemm_w8a8_int8_device_args.cpp
 )
 set_target_properties(ck_tile_hcu_grouped_gemm_int8 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_int8)
 if(GPU_TARGETS MATCHES "gfx936")
+    file(STRINGS
+        ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_w4a16_bf16_nn_device_args_provider_sources.txt
+        HCU_GROUPED_GEMM_W4A16_BF16_NN_PROVIDER_SOURCES REGEX "^[^#].+")
+    add_library(ck_tile_hcu_grouped_gemm_w4a16_bf16_nn STATIC EXCLUDE_FROM_ALL
+        ${HCU_GROUPED_GEMM_W4A16_BF16_NN_PROVIDER_SOURCES})
+    set_target_properties(ck_tile_hcu_grouped_gemm_w4a16_bf16_nn PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(NOT HCU_GROUPED_GEMM_RDC_BUILD)
+        target_compile_options(ck_tile_hcu_grouped_gemm_w4a16_bf16_nn PRIVATE "-fno-gpu-rdc")
+    endif()
+    target_link_libraries(ck_tile_hcu_grouped_gemm_int8 PUBLIC ck_tile_hcu_grouped_gemm_w4a16_bf16_nn)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm_int8
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN=1)
+
     set(HCU_GROUPED_GEMM_W8A8_INT8_NN_PROVIDER_MANIFEST
         ${CMAKE_CURRENT_LIST_DIR}/manifests/grouped_gemm_w8a8_int8_nn_device_args_provider_sources.txt)
     file(STRINGS ${HCU_GROUPED_GEMM_W8A8_INT8_NN_PROVIDER_MANIFEST}
@@ -735,6 +748,57 @@ if(CK_GROUPED_GEMM_HIPBLASLT_ROOT)
         PRIVATE "${CK_GROUPED_GEMM_HIPBLASLT_ROOT}/include")
 endif()
 
+if(GPU_TARGETS MATCHES "gfx936")
+    add_executable(tile_example_grouped_gemm_w4a16_bf16_nn_fast EXCLUDE_FROM_ALL
+        benchmarks/grouped_gemm_benchmark.cpp)
+    target_compile_definitions(tile_example_grouped_gemm_w4a16_bf16_nn_fast
+        PRIVATE CK_TILE_GROUPED_GEMM_BENCH_W4A16_BF16_NN_ONLY)
+    target_link_libraries(tile_example_grouped_gemm_w4a16_bf16_nn_fast
+        PRIVATE ck_tile_hcu_grouped_gemm_int8 ${CMAKE_DL_LIBS})
+
+    add_executable(tile_example_grouped_gemm_w4a16_bf16_nn_test EXCLUDE_FROM_ALL
+        tests/grouped_gemm_w4a16_bf16_nn_test.cpp)
+    add_test(NAME tile_example_grouped_gemm_w4a16_bf16_nn_unpack
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_w4a16_bf16_nn_test>)
+    add_executable(tile_example_grouped_gemm_w4a16_bf16_nn_nan_test EXCLUDE_FROM_ALL
+        tests/grouped_gemm_w4a16_bf16_nn_nan_test.cpp)
+    target_link_libraries(tile_example_grouped_gemm_w4a16_bf16_nn_nan_test
+        PRIVATE ck_tile_hcu_grouped_gemm_int8)
+    add_test(NAME tile_example_grouped_gemm_w4a16_bf16_nn_nan
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_w4a16_bf16_nn_nan_test>)
+    set_tests_properties(tile_example_grouped_gemm_w4a16_bf16_nn_unpack
+        tile_example_grouped_gemm_w4a16_bf16_nn_nan PROPERTIES
+        LABELS "hcu;ck_tile;grouped_gemm;w4a16_bf16_nn;correctness")
+
+    function(add_w4a16_bf16_nn_test name g m n k)
+        set(test_name tile_example_grouped_gemm_w4a16_bf16_nn_${name})
+        add_test(NAME ${test_name}
+            COMMAND $<TARGET_FILE:tile_example_grouped_gemm_benchmark>
+                --dtype=w4a16 --layout=NN --output-dtype=bf16 --scale=channel
+                --groups=${g} --m=${m} --n=${n} --k=${k} --init=rand
+                --validate=2 --validation-elements=0 --time=0 ${ARGN})
+        set_tests_properties(${test_name} PROPERTIES
+            LABELS "hcu;ck_tile;grouped_gemm;w4a16_bf16_nn;correctness")
+    endfunction()
+    add_w4a16_bf16_nn_test(smoke 3 67 208 80)
+    add_w4a16_bf16_nn_test(pipeline 3 67 208 592 --correctness-repeats=2)
+    add_w4a16_bf16_nn_test(decode16 5 15 144 512 --correctness-repeats=2)
+    add_w4a16_bf16_nn_test(decode32 17 31 272 592 --correctness-repeats=2)
+    foreach(id IN ITEMS 12003 12004 12005 12009 12010)
+        add_w4a16_bf16_nn_test(prefill_${id} 2 256 256 128 --instance-id=${id})
+    endforeach()
+    add_w4a16_bf16_nn_test(eight_wave 96 256 256 64)
+    add_w4a16_bf16_nn_test(eight_tail 41 128 272 112)
+    add_w4a16_bf16_nn_test(mid_schedule 16 64 2048 512 --instance-id=12010)
+    foreach(id IN ITEMS 12006 12007)
+        add_w4a16_bf16_nn_test(split_${id} 4 15 256 2560 --instance-id=${id} --correctness-repeats=2)
+    endforeach()
+    add_w4a16_bf16_nn_test(split_12008 4 31 256 1280 --instance-id=12008 --correctness-repeats=2)
+    foreach(id IN ITEMS 12005 12009 12010)
+        add_w4a16_bf16_nn_test(tail_${id} 4 128 272 1232 --instance-id=${id} --correctness-repeats=2)
+    endforeach()
+endif()
+
 add_executable(tile_example_grouped_gemm_bf16_fast EXCLUDE_FROM_ALL
     benchmarks/grouped_gemm_benchmark.cpp)
 target_compile_definitions(tile_example_grouped_gemm_bf16_fast
@@ -956,7 +1020,7 @@ add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_nn_padded_fast_s
 add_grouped_gemm_fast_smoke_test(tile_example_grouped_gemm_fp16_tn_padded_fast_smoke
     tile_example_grouped_gemm_fp16_fast fp16 C R GROUPED_GEMM_FAST_PADDED_TN_SHAPE_ARGS)
 
-# 新版 BF16 / INT8 独立 fast 目标 CTest smoke：直接验证最新最优实例的正确性与性能路径。
+# 独立 fast 目标共用统一 benchmark 的 CTest smoke 入口。
 function(add_grouped_gemm_bench_smoke_test test_name target_name)
     add_test(NAME ${test_name}
         COMMAND $<TARGET_FILE:${target_name}> ${ARGN}
@@ -995,6 +1059,20 @@ if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16 AND TARGET ck_tile_hcu_grouped_g
     add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_fp16_nt_uniform256_fast_smoke
         tile_example_grouped_gemm_benchmark
         --dtype=fp16 --layout=NT --groups=64 --m=2048 --n=256 --k=512 --validate=1 --time=0)
+endif()
+
+if(TARGET tile_example_grouped_gemm_w4a16_bf16_nn_fast)
+    add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_w4a16_bf16_nn_decode_fast_smoke
+        tile_example_grouped_gemm_w4a16_bf16_nn_fast
+        --dtype=w4a16 --output-dtype=bf16 --scale=channel --layout=NN
+        --groups=64 --m=1 --n=2048 --k=512 --validate=1 --time=0)
+    add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_w4a16_bf16_nn_prefill_fast_smoke
+        tile_example_grouped_gemm_w4a16_bf16_nn_fast
+        --dtype=w4a16 --output-dtype=bf16 --scale=channel --layout=NN
+        --groups=8 --m=2048 --n=2048 --k=512 --validate=1 --time=0)
+    add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_w4a16_bf16_nn_zero_fast_smoke
+        tile_example_grouped_gemm_w4a16_bf16_nn_fast
+        --groups=2 --m=17 --n=144 --k=80 --init=zero --validate=2 --validation-elements=0 --time=0)
 endif()
 
 add_grouped_gemm_bench_smoke_test(tile_example_grouped_gemm_int8_nn_bf16_fast_smoke

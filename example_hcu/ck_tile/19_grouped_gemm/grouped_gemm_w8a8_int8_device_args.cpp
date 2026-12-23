@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Hygon Info Technologies Ltd.
 // SPDX-License-Identifier: MIT
-// Unified v2 C ABI for INT8 NN and INT8 NT row/column scale grouped GEMM.
+// Unified v2 C ABI for INT8 NN/NT and W4A16 BF16 NN grouped GEMM.
 
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
+#include "ck_tile/ops/group_gemm/dispatch/w4a16_bf16_nn_selector.hpp"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_selector.hpp"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_ids.hpp"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_selector.hpp"
@@ -30,6 +31,12 @@ extern "C" int ck_tile_w8a8_int8_nt_probe_private(
     unsigned, int, int, int, int, int, int, int, int, int);
 extern "C" int ck_tile_w8a8_int8_nt_launch_private(
     unsigned, unsigned, const void*, const void*, int, int, int, hipStream_t);
+#endif
+
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN)
+extern "C" int ck_tile_hcu_grouped_gemm_w4a16_bf16_nn_run(
+    const ck_tile_hcu_grouped_gemm_problem_v2*, const ck_tile_hcu_grouped_gemm_launch_v2*,
+    unsigned, unsigned, unsigned);
 #endif
 
 namespace {
@@ -313,7 +320,43 @@ struct SelectedPlan
     uint32_t id        = 0;
     int nn_variant     = 0;
     NtInstance nt_inst = {};
+    const ck_tile::w4a16_bf16_nn::Instance* w4 = nullptr;
 };
+
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN)
+template <class Metadata>
+void w4_metadata(Metadata& out, const ck_tile::w4a16_bf16_nn::Instance& inst)
+{
+    out.instance_id      = inst.id;
+    out.architecture_mask = CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1;
+    out.a_data_type_mask = out.c_data_type_mask = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2;
+    out.b_data_type_mask = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT4_V2;
+    out.layout_mask      = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1;
+    out.quant_mode_mask  = CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_B_V2;
+    out.contract_flags   = CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT4_NIBBLE_K_PACKED_V2 |
+                           CK_TILE_HCU_GROUPED_GEMM_CONTRACT_CHANNELWISE_B_V2 |
+                           CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_BF16_V2;
+    std::snprintf(out.canonical_name, sizeof(out.canonical_name), "%s", inst.name);
+}
+#endif
+
+int select_w4(const Problem* p, SelectedPlan& plan, uint32_t requested = 0)
+{
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN)
+    if(ck_tile::get_hcu_target_enum() != ck_tile::hcu_target_enum::gfx936)
+        return UnsupportedArch;
+    plan.w4 = ck_tile::w4a16_bf16_nn::select(*p, requested);
+    if(!plan.w4)
+        return Unsupported;
+    plan.id = plan.w4->id;
+    return Success;
+#else
+    (void)requested;
+    (void)p;
+    (void)plan;
+    return UnsupportedArch;
+#endif
+}
 
 int validate_problem_common_v2(const Problem* p)
 {
@@ -344,6 +387,14 @@ int validate_problem_common_v2(const Problem* p)
     if(p->group_size != 0 && p->quant_mode != CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_GROUPWISE_K_V2)
         return Invalid;
 
+    if(p->b_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT4_V2)
+    {
+        if(p->m.extent <= 0 || p->n.extent <= 0 || p->k.extent <= 0)
+            return Invalid;
+        // The selector handles all W4A16 contract checks for both select and probe.
+        return Success;
+    }
+
     if((p->quant_flags & (Packed | Zp)) != 0 || p->k_batch != 1 ||
        p->a_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 ||
        p->b_data_type != CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2 ||
@@ -365,6 +416,8 @@ int select_core(const Problem* p, SelectedPlan& plan)
     if(status != Success)
         return status;
 
+    if(p->b_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT4_V2)
+        return select_w4(p, plan);
     if(p->layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1)
     {
         plan.is_nt = false;
@@ -390,6 +443,12 @@ int write_selection(const SelectedPlan& plan, Selection* out)
     out->struct_size        = out_size;
     out->abi_version        = V2Abi;
     out->instance_id        = plan.id;
+    if(plan.w4)
+    {
+        out->reason = CK_TILE_HCU_GROUPED_GEMM_SELECTION_W4A16_NN_V2;
+        std::snprintf(out->instance_name, sizeof(out->instance_name), "%s", plan.w4->name);
+        return Success;
+    }
     out->reason             = plan.is_nt ? CK_TILE_HCU_GROUPED_GEMM_SELECTION_W8A8_INT8_NT_V2
                                          : CK_TILE_HCU_GROUPED_GEMM_SELECTION_INT8_NN_V2;
     if(plan.is_nt)
@@ -424,6 +483,17 @@ extern "C" int ck_tile_hcu_grouped_gemm_query_instance_v2(uint32_t id, Candidate
         if(status != Success)
             return status;
 
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN)
+        if(const auto* w4 = ck_tile::w4a16_bf16_nn::find(id))
+        {
+            const auto size = out->struct_size;
+            *out = {};
+            out->struct_size = size;
+            out->abi_version = V2Abi;
+            w4_metadata(*out, *w4);
+            return Success;
+        }
+#endif
         if((id & NtBase) != 0)
         {
 #if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)
@@ -583,6 +653,11 @@ int probe_nt_core(const Problem* p, uint32_t req_id, SelectedPlan& plan)
 
 int probe_validated_plan(const Problem* p, uint32_t req_id, SelectedPlan& plan)
 {
+    if(p->b_data_type == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT4_V2)
+    {
+        const int status = select_w4(p, plan, req_id);
+        return status == Success && plan.id != req_id ? Unsupported : status;
+    }
     if(p->layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NN_V1)
         return probe_nn_core(p, req_id, plan);
     return probe_nt_core(p, req_id, plan);
@@ -603,6 +678,17 @@ int run_plan_core(const Problem* problem,
             return status;
     }
 
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN)
+    if(plan.w4)
+    {
+        if(reinterpret_cast<uintptr_t>(launch->device_args) % alignof(ck_tile::GemmTransKernelArg) ||
+           reinterpret_cast<uintptr_t>(launch->device_scales) %
+               alignof(ck_tile_hcu_grouped_gemm_w4a16_scale_v2))
+            return Invalid;
+        return ck_tile_hcu_grouped_gemm_w4a16_bf16_nn_run(
+            problem, launch, plan.w4->block_m, plan.w4->block_n, plan.w4->block_k);
+    }
+#endif
     if(!plan.is_nt)
     {
         if(reinterpret_cast<uintptr_t>(launch->device_args) % 8 != 0 ||
@@ -698,7 +784,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_run_device_args_v2(const Problem* proble
 extern "C" std::size_t ck_tile_hcu_grouped_gemm_device_args_size_v2()
 {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT) || \
-    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN)
+    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_INT8_NN) || \
+    defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN)
     return sizeof(ck_tile::GemmTransKernelArg);
 #else
     return 0;
@@ -733,6 +820,10 @@ extern "C" int ck_tile_hcu_grouped_gemm_list_candidates_v2(
             emit_id(ck_tile::int8_nt_public_id(key, true));
         }
 #endif
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN)
+        for(const auto& w4 : ck_tile::w4a16_bf16_nn::instances)
+            emit_id(w4.id);
+#endif
         *count = total;
         return Success;
     }
@@ -762,6 +853,14 @@ extern "C" int ck_tile_hcu_grouped_gemm_probe_instance_v2(
         probe->support_status   = CK_TILE_HCU_GROUPED_GEMM_SUPPORT_UNSUPPORTED_V1;
 
         bool found_meta = false;
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W4A16_BF16_NN)
+        if(const auto* w4 = ck_tile::w4a16_bf16_nn::find(req_id))
+        {
+            w4_metadata(*probe, *w4);
+            found_meta = true;
+        }
+        else
+#endif
         if((req_id & NtBase) != 0)
         {
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_INT8_NT)

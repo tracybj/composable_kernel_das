@@ -1,6 +1,6 @@
 # CK Grouped GEMM Offline Tuning & Playback Guide
 
-本目录提供面向 `composable_kernel-das` 全部 4 类集成算子（`w16a16_nn`、`w16a16_nt`、`w8a8_int8_nn`、`w8a8_int8_nt`，覆盖 `fp16` / `bf16` / `int8->bf16` / `int8->fp16`）的离线 Candidate 枚举、安全性/正确性探测、两阶段性能 Tuning，以及 Benchmark 查表回放框架。
+本目录提供面向 `composable_kernel-das` 5 类集成算子（`w16a16_nn`、`w16a16_nt`、`w8a8_int8_nn`、`w8a8_int8_nt`、`w4a16_bf16_nn`，覆盖 `fp16` / `bf16` / `int8->bf16` / `int8->fp16` / `int4 权重 + bf16 激活`）的离线 Candidate 枚举、安全性/正确性探测、两阶段性能 Tuning，以及 Benchmark 查表回放框架。
 
 ---
 
@@ -22,6 +22,7 @@ cmake -S . -B build \
 cmake --build build --target \
       tile_example_grouped_gemm_bf16_fast \
       tile_example_grouped_gemm_int8_fast \
+      tile_example_grouped_gemm_w4a16_bf16_nn_fast \
       tile_example_grouped_gemm_benchmark \
       tile_example_grouped_gemm_device_args_c_header_smoke \
       tile_example_grouped_gemm_device_args_query_test \
@@ -73,6 +74,11 @@ HIP_VISIBLE_DEVICES=0 python3 example_hcu/ck_tile/19_grouped_gemm/tuning/tune_ck
   --bench-bin "$BENCH" \
   --dtype=int8 --output-dtype=bf16 --layout=NT \
   --all --gpu=0 --out=./out_int8_nt_bf16 --detach
+
+# W4A16 BF16 NN，A/C 为 BF16，B 为原始沿 K 打包的 INT4，逐列缩放
+python3 example_hcu/ck_tile/19_grouped_gemm/tuning/tune_ck_grouped_gemm.py \
+  --bench-bin "$BENCH" --dtype=w4a16 --layout=NN --output-dtype=bf16 --scale=channel \
+  --all --gpu=0 --out=./out/w4a16_bf16_nn --detach
 
 # W8A8 INT8 NN (输出 bf16)
 HIP_VISIBLE_DEVICES=0 python3 example_hcu/ck_tile/19_grouped_gemm/tuning/tune_ck_grouped_gemm.py \

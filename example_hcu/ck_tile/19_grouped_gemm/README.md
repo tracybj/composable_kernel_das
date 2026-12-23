@@ -12,14 +12,16 @@
 cmake --build . --target tile_example_grouped_gemm_fp16_fast -j 16
 cmake --build . --target tile_example_grouped_gemm_bf16_fast -j 16
 cmake --build . --target tile_example_grouped_gemm_int8_fast -j 16
+cmake --build . --target tile_example_grouped_gemm_w4a16_bf16_nn_fast -j 16
 cmake --build . --target tile_example_grouped_gemm_benchmark -j 16
 ```
 
-注：tile_example_grouped_gemm_benchmark 包含 `bf16` / `fp16` / `int8` × `NN` / `NT` 的全量统一性能与正确性测试入口
+注：tile_example_grouped_gemm_benchmark 包含 `bf16` / `fp16` / `int8` × `NN` / `NT` 及 `w4a16_bf16_nn` 的统一性能与正确性测试入口
 
 等价的直接运行命令：
 
 ```bash
+./bin/tile_example_grouped_gemm_w4a16_bf16_nn_fast --dtype=w4a16 --layout=NN --output-dtype=bf16 --scale=channel --groups=64 --m=16 --n=2048 --k=512 --validate=1 --time=1
 ./bin/tile_example_grouped_gemm_fp16_fast -prec=fp16 -a_layout=R -b_layout=C -group_count=2 -Ms=128,256 -Ns=128,128 -Ks=128,128 -stride_As=128,128 -stride_Bs=128,128 -stride_Cs=128,128 -validate=1 -warmup=1 -repeat=1
 ./bin/tile_example_grouped_gemm_bf16_fast --dtype=bf16 --layout=NN --groups=64 --m=256 --n=1024 --k=2048 --validate=1 --time=1
 ./bin/tile_example_grouped_gemm_bf16_fast --dtype=bf16 --layout=NT --groups=8 --m=2048 --n=2048 --k=512 --validate=1 --time=1
@@ -29,7 +31,7 @@ cmake --build . --target tile_example_grouped_gemm_benchmark -j 16
 ./bin/tile_example_grouped_gemm_int8_fast --dtype=int8 --output-dtype=fp16 --scale=rowcol --layout=NT --groups=8 --m=2048 --n=2048 --k=2048 --validate=1 --time=1
 ```
 
-`tile_example_grouped_gemm_bf16_fast`、`tile_example_grouped_gemm_int8_fast` 与 `tile_example_grouped_gemm_benchmark` 共用 `benchmarks/grouped_gemm_benchmark.cpp` 的 `--dtype=... --layout=...` 参数接口（详细 CLI 参数、1191 全量测试与离线 Tune 见文末 [统一 Benchmark / Device-Args 编译与测试指南](#统一-benchmark--device-args-编译与测试指南)）。通过 CTest 运行 smoke 测试：
+`tile_example_grouped_gemm_bf16_fast`、`tile_example_grouped_gemm_int8_fast`、`tile_example_grouped_gemm_w4a16_bf16_nn_fast` 与 `tile_example_grouped_gemm_benchmark` 共用 `benchmarks/grouped_gemm_benchmark.cpp` 的 `--dtype=... --layout=...` 参数接口（详细 CLI 参数、1191 全量测试与离线 Tune 见文末 [统一 Benchmark / Device-Args 编译与测试指南](#统一-benchmark--device-args-编译与测试指南)）。通过 CTest 运行 smoke 测试：
 
 ```bash
 HIP_VISIBLE_DEVICES=0 ctest -R 'tile_example_grouped_gemm_.*_fast_smoke' --output-on-failure
@@ -361,7 +363,31 @@ cmake --build . --target tile_example_grouped_gemm_device_args_query_test tile_e
 
 生成的可执行文件位于 `build/bin/`（下文 `./bin/...` 均以 `build` 目录为当前工作目录；若只需单精度编译，可直接替换目标为上文的 `tile_example_grouped_gemm_bf16_fast` 或 `tile_example_grouped_gemm_int8_fast`，命令行参数完全一致）：
 - `tile_example_grouped_gemm_device_args_query_test`：C ABI（`v1` / `v2`）路由选择与调优枚举单元测试。
-- `tile_example_grouped_gemm_benchmark`：同时包含 `bf16` / `fp16` / `int8` × `NN` / `NT` 的全量统一性能与正确性测试入口。
+- `tile_example_grouped_gemm_benchmark`：同时包含 `bf16` / `fp16` / `int8` × `NN` / `NT` 及 `w4a16_bf16_nn` 的统一性能与正确性测试入口。
+
+#### gfx936 W4A16 BF16 NN 的 device-args v2 路径
+
+`w4a16_bf16_nn` 通过统一的 V2 接口选择、查询和执行实例。A、C、每列 Scale 均用 BF16。B 保留 NN 行主序，按 K 方向将两行的 INT4 合并为一个字节。内核直接读取原始权重，所有片上解包和转换开销都计入 GEMM。
+
+- 按组提供连续的 A[M,K]、B[K/2,N]、C[M,N]。首地址按 16 字节对齐，stride 分别为 K、N、N。B 的 stride 单位是字节。B[k/2,n] 低四位对应偶数 k，高四位对应奇数 k。解码值为 `q - 8`，零权重字节为 `0x88`。
+- 在 `ck_tile_hcu_grouped_gemm_problem_v2` 中设 A/C 为 BF16、B 为 INT4，layout 为 NN，quant_mode 为 CHANNELWISE_B。设置 `k_batch=1`、`group_size=0`、`problem_flags=quant_flags=0`。各组使用相同的正 M/N/K，N 与 K 是 16 的倍数，K 表示逻辑长度。设 `max_m=M`，三个最大 stride 与实参一致。
+- `launch.device_args` 指向 G 个设备端 `ck_tile::GemmTransKernelArg`。`launch.device_scales` 指向 G 个设备端 `ck_tile_hcu_grouped_gemm_w4a16_scale_v2`。每个 `scale_b` 指向该组 N 个连续的 BF16 值。调用方负责描述符中各尺寸、地址和对齐有效，缓冲区在流完成前保持有效。无需额外工作区。
+- [选核规则](../../../include/ck_tile/ops/group_gemm/dispatch/w4a16_bf16_nn_selector.hpp)和[实例入口](providers/grouped_gemm_w4a16_bf16_nn_device_args.cpp)覆盖通用 K32、小 M Decode、块内 Split-K 和 K16 Prefill。FP32 累加与归约完成后按列乘 Scale，采用最近偶数舍入写回。对缩放结果中的 NaN 保留符号和高位载荷，置位 quiet bit。完整分块的成对写回使用 wave 级 NaN 检查。
+
+[统一 benchmark 的参数构造](benchmarks/grouped_gemm_w4a16_bf16_nn.inc)可用作 V2 调用示例。在构建目录中执行以下命令。GPU 测试前选择空闲设备。
+
+```bash
+cmake --build . --target tile_example_grouped_gemm_benchmark \
+    tile_example_grouped_gemm_device_args_query_test \
+    tile_example_grouped_gemm_w4a16_bf16_nn_fast \
+    tile_example_grouped_gemm_w4a16_bf16_nn_test \
+    tile_example_grouped_gemm_w4a16_bf16_nn_nan_test -j 12
+ctest -R '^tile_example_grouped_gemm_(w4a16_bf16_nn_|device_args_query_test)' --output-on-failure
+./bin/tile_example_grouped_gemm_benchmark --dtype=w4a16 --layout=NN --output-dtype=bf16 \
+    --scale=channel --groups=3 --m=67 --n=208 --k=80 --validate=2 --validation-elements=0 --init=rand --time=0
+```
+
+`--validate=1` 使用 GPU 参考结果。`--validate=2` 使用 CPU 标量参考并逐字节确认 B 未被改写。`--validation-elements=0` 检查全部输出。解包测试覆盖所有字节取值，NaN 测试同时覆盖 FP32 全位模式和 V2 实际 GEMM。全表测试脚本使用 `tests/run_1191_all_modes.py --modes=w4a16_bf16_nn`。调优和回放见[调优指南](tuning/README.md)。
 
 #### gfx936 FP16 NT 的 device-args v1 路径
 

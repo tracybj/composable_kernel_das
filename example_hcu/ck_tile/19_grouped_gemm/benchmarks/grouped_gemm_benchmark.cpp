@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Standalone grouped GEMM verification & average-latency benchmark.
-// Supports --dtype=bf16|fp16|int8 and --layout=NN|NT, offline candidate
+// Supports --dtype=bf16|fp16|int8|w4a16 and --layout=NN|NT, offline candidate
 // enumeration (--tune-enumerate=1), forced instance execution (--instance-id),
 // and offline tuning-table playback (--tuning-table=...).
 
@@ -12,6 +12,7 @@
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
 #include "ck_tile/host.hpp"
 #include "ck_tile/host/reference/reference_gemm.hpp"
+#include "ck_tile/host/reference/reference_w4a16_bf16_nn.hpp"
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -63,8 +64,9 @@ inline InitMethod parse_init_method(const std::string& s)
     throw std::runtime_error("unknown --init=" + s + " (expected rand, fast, or zero)");
 }
 
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_W4A16_BF16_NN_ONLY)
 template <typename T>
-void fill_random_fp(std::vector<T>& dst, std::mt19937& rng, float lo = -0.75f, float hi = 0.75f)
+[[maybe_unused]] void fill_random_fp(std::vector<T>& dst, std::mt19937& rng, float lo = -0.75f, float hi = 0.75f)
 {
     std::uniform_real_distribution<float> dist(lo, hi);
     for(auto& v : dst)
@@ -88,7 +90,7 @@ inline void fill_random_scale(std::vector<float>& dst, std::mt19937& rng)
 #endif
 
 template <typename T>
-__global__ void gpu_fill_fp_fast_kernel(T* dst, size_t n)
+[[maybe_unused]] __global__ void gpu_fill_fp_fast_kernel(T* dst, size_t n)
 {
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
@@ -117,6 +119,7 @@ __global__ void gpu_fill_sentinel_kernel(uint16_t* dst, size_t n, uint16_t senti
     for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
         dst[i] = sentinel;
 }
+#endif
 
 inline unsigned gpu_init_grid(size_t n)
 {
@@ -146,7 +149,9 @@ struct Event
     }
 };
 
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_W4A16_BF16_NN_ONLY)
 size_t rounded(size_t n, size_t a) { return (n + a - 1) / a * a; }
+#endif
 
 std::string normalize_arch_name(const std::string& raw)
 {
@@ -202,6 +207,8 @@ struct BenchOptions
 {
 #if defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
     std::string dtype          = "bf16";
+#elif defined(CK_TILE_GROUPED_GEMM_BENCH_W4A16_BF16_NN_ONLY)
+    std::string dtype          = "w4a16";
 #else
     std::string dtype          = "int8";
 #endif
@@ -301,7 +308,7 @@ BenchOptions parse_options(int argc, char* argv[])
     opts.layout              = text("layout", opts.layout);
     opts.output_dtype        = text("output-dtype", opts.output_dtype);
     opts.backend             = text("backend", opts.backend);
-    opts.scale               = text("scale", opts.scale);
+    opts.scale               = text("scale", opts.dtype == "w4a16" ? "channel" : opts.scale);
     opts.init                = to_lower_copy(text("init", opts.init));
     opts.init_method         = parse_init_method(opts.init);
     opts.groups              = integer("groups", opts.groups);
@@ -701,9 +708,13 @@ PerfStats run_timing_avg(const BenchOptions& opts, hipStream_t stream, LaunchFn&
     stats.avg_ms = static_cast<double>(total_ms) / static_cast<double>(opts.repeat);
     stats.tflops =
         2.0 * static_cast<double>(opts.groups) * opts.m * opts.n * opts.k / stats.avg_ms / 1e9;
+    const auto precision = std::cout.precision();
+    if(opts.dtype == "w4a16")
+        std::cout << std::setprecision(17);
     std::cout << "PERF backend=ck_device_args warmup=" << opts.warmup
               << " repeat=" << opts.repeat << " total_ms=" << total_ms
               << " avg_ms=" << stats.avg_ms << " tflops=" << stats.tflops << std::endl;
+    std::cout.precision(precision);
     return stats;
 }
 
@@ -843,7 +854,7 @@ void run_instance_ids_batch(const BenchOptions& opts,
 // ============================================================================
 // Implementation 1: BF16 / FP16 NN & NT via v1 public device-args C ABI
 // ============================================================================
-#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY) && !defined(CK_TILE_GROUPED_GEMM_BENCH_W4A16_BF16_NN_ONLY)
 template <typename T>
 __global__ void build_w16a16_v1_device_args(ck_tile::GemmTransKernelArg* args,
                                             const T* a,
@@ -1255,7 +1266,7 @@ int run_fp16_v1(const BenchOptions& opts) { return run_w16a16_v1_impl<ck_tile::f
 // ============================================================================
 // Implementation 2: W8A8 INT8 NN via v2 public device-args C ABI
 // ============================================================================
-#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY) && !defined(CK_TILE_GROUPED_GEMM_BENCH_W4A16_BF16_NN_ONLY)
 __global__ void build_int8_v2_device_args(ck_tile::GemmTransKernelArg* args,
                                           ck_tile_hcu_grouped_gemm_scales_v2* scales,
                                           const signed char* a,
@@ -2186,19 +2197,26 @@ int run_w8a8_int8_nt(const BenchOptions& opts)
 }
 #endif
 
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY) && !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
+#include "grouped_gemm_w4a16_bf16_nn.inc"
+#endif
+
 using ImplKey     = std::pair<std::string, std::string>;
 using ImplHandler = std::function<int(const BenchOptions&)>;
 
 const std::map<ImplKey, ImplHandler>& get_dispatch_table()
 {
     static const std::map<ImplKey, ImplHandler> table = {
-#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY) && !defined(CK_TILE_GROUPED_GEMM_BENCH_W4A16_BF16_NN_ONLY)
         {{"fp16", "NN"}, run_fp16_v1},
         {{"fp16", "NT"}, run_fp16_v1},
         {{"bf16", "NN"}, run_bf16_v1},
         {{"bf16", "NT"}, run_bf16_v1},
 #endif
-#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY) && !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
+        {{"w4a16", "NN"}, run_w4a16_bf16_nn},
+#endif
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY) && !defined(CK_TILE_GROUPED_GEMM_BENCH_W4A16_BF16_NN_ONLY)
         {{"int8", "NN"}, run_w8a8_int8_nn},
         {{"int8", "NT"}, run_w8a8_int8_nt},
 #endif
@@ -2252,7 +2270,7 @@ int main(int argc, char* argv[])
         {
             throw std::runtime_error("unsupported (dtype=" + opts.dtype +
                                      ", layout=" + opts.layout +
-                                     "); supported: fp16/NN, fp16/NT, bf16/NN, bf16/NT, int8/NN, int8/NT");
+                                     "); supported: fp16/NN, fp16/NT, bf16/NN, bf16/NT, int8/NN, int8/NT, w4a16/NN");
         }
         return it->second(opts);
     }

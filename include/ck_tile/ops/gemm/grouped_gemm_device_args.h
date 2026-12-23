@@ -371,9 +371,8 @@ int ck_tile_hcu_grouped_gemm_query_instance_v1(
     ck_tile_hcu_grouped_gemm_candidate_info_v1* candidate);
 
 // Compatible extension: v1 structures and meanings remain unchanged.
-// v2 provides the unified C ABI for gfx936 INT8 NN and INT8 NT row/token and
-// column/channel FP32 scales, with BF16/FP16 output. Float-input callers
-// continue to use v1.
+// v2 provides the unified C ABI for gfx936 INT8 NN/NT and W4A16 BF16 NN.
+// W16A16 callers continue to use v1.
 #define CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2 2u
 #define CK_TILE_HCU_GROUPED_GEMM_SCALE_ROWCOL_V2 1u
 #define CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_INT8_NN_V2 5
@@ -382,7 +381,20 @@ int ck_tile_hcu_grouped_gemm_query_instance_v1(
 #define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_BF16_BASE_V2 10000u
 #define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_INT8_NN_FP16_BASE_V2 11000u
 
-// Caller declarations about every GemmTransKernelArg in NN device_args:
+#define CK_TILE_HCU_GROUPED_GEMM_SELECTION_W4A16_NN_V2 21
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_K32_V2 12000u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M16_N256_V2 12001u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M32_N256_V2 12002u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M128_N128_V2 12003u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M256_N256_V2 12004u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M128_N256_V2 12005u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M16_N128_V2 12006u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M16_N64_V2 12007u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M32_N128_V2 12008u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M64_N256_V2 12009u
+#define CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A16_NN_BF16_M64_N128_V2 12010u
+
+// Caller declarations about every GemmTransKernelArg in INT8 NN device_args:
 // common M/N/K, k_batch=1, row-major strides K/N/N, A/B aligned to 16 B,
 // output aligned to 8 B, and FP32 scales aligned to 4 B.
 #define CK_TILE_HCU_GROUPED_GEMM_ARGS_UNIFORM_V2 (1u << 0)
@@ -417,7 +429,8 @@ typedef enum ck_tile_hcu_grouped_gemm_quant_mode_v2
     CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_NONE_V2                = 1,
     CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_TENSORWISE_V2          = 2,
     CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_ROW_COL_V2 = 3,
-    CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_GROUPWISE_K_V2         = 4
+    CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_GROUPWISE_K_V2         = 4,
+    CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_CHANNELWISE_B_V2       = 5
 } ck_tile_hcu_grouped_gemm_quant_mode_v2;
 
 typedef enum ck_tile_hcu_grouped_gemm_quant_mode_mask_v2
@@ -425,7 +438,8 @@ typedef enum ck_tile_hcu_grouped_gemm_quant_mode_mask_v2
     CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_NONE_V2                = 1u << 0,
     CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_TENSORWISE_V2          = 1u << 1,
     CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_ROW_COL_V2 = 1u << 2,
-    CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_GROUPWISE_K_V2         = 1u << 3
+    CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_GROUPWISE_K_V2         = 1u << 3,
+    CK_TILE_HCU_GROUPED_GEMM_QUANT_MODE_MASK_CHANNELWISE_B_V2       = 1u << 4
 } ck_tile_hcu_grouped_gemm_quant_mode_mask_v2;
 
 typedef enum ck_tile_hcu_grouped_gemm_quant_flags_v2
@@ -452,8 +466,21 @@ typedef enum ck_tile_hcu_grouped_gemm_contract_flags_v2
     CK_TILE_HCU_GROUPED_GEMM_CONTRACT_ROWCOL_SCALE_V2         = 1u << 4,
     CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT8_ALIGNED_V2         = 1u << 5,
     CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_BF16_V2          = 1u << 6,
-    CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_FP16_V2          = 1u << 7
+    CK_TILE_HCU_GROUPED_GEMM_CONTRACT_OUTPUT_FP16_V2          = 1u << 7,
+    CK_TILE_HCU_GROUPED_GEMM_CONTRACT_CHANNELWISE_B_V2        = 1u << 8
 } ck_tile_hcu_grouped_gemm_contract_flags_v2;
+
+// W4A16 BF16 NN CHANNELWISE_B uses BF16 for A, C and scale_b.
+// Common positive M/N/K, N and K divisible by 16, k_batch=1, group_size=0,
+// problem_flags=quant_flags=0. Per-group A[M,K], B[K/2,N] and C[M,N] are
+// dense row-major, 16-byte aligned. Strides K/N/N count storage elements
+// (bytes for B). Logical K is unchanged. B[k/2,n] stores q_even in bits 0..3
+// and q_odd in 4..7. Weight = q - 8. Multiply the FP32 sum by scale_b[n]
+// once before output conversion. No A scale, zero-point array or workspace.
+typedef struct ck_tile_hcu_grouped_gemm_w4a16_scale_v2
+{
+    const void* scale_b; // N contiguous, naturally aligned elements in device memory
+} ck_tile_hcu_grouped_gemm_w4a16_scale_v2;
 
 // INT8 NN per-group scale entry in GPU memory (per-row A, per-column B).
 typedef struct ck_tile_hcu_grouped_gemm_scales_v2
@@ -507,6 +534,7 @@ typedef struct ck_tile_hcu_grouped_gemm_launch_v2
     // GPU GemmTransKernelArg array, caller-owned and kept alive until stream completion.
     const void* device_args;
     // GPU per-group scale array:
+    // - W4A16 NN: ck_tile_hcu_grouped_gemm_w4a16_scale_v2[group_count]
     // - INT8 NN: ck_tile_hcu_grouped_gemm_scales_v2[group_count]
     // - INT8 NT: ck_tile_hcu_grouped_gemm_int8_scale_v2[group_count]
     const void* device_scales;
@@ -542,7 +570,7 @@ typedef struct ck_tile_hcu_grouped_gemm_candidate_info_v2
     uint64_t reserved[4];
 } ck_tile_hcu_grouped_gemm_candidate_info_v2;
 
-// Unified v2 public C ABI for INT8 NN and INT8 NT: select -> query -> build device args -> run.
+// Unified v2 public C ABI for INT8 NN/NT and W4A16 BF16 NN: select -> query -> build device args -> run.
 int ck_tile_hcu_grouped_gemm_select_device_args_v2(
     const ck_tile_hcu_grouped_gemm_problem_v2* problem,
     ck_tile_hcu_grouped_gemm_selection_v2* selection);
@@ -564,7 +592,7 @@ int ck_tile_hcu_grouped_gemm_run_device_args_v2(
 size_t ck_tile_hcu_grouped_gemm_device_args_size_v2(void);
 
 // Offline candidate enumeration, per-problem compatibility probing, and explicit
-// instance execution across v1 (FP16/BF16) and unified v2 (INT8 NN/NT).
+// instance execution across v1 (FP16/BF16) and unified v2 (INT8 NN/NT, W4A16 NN).
 typedef enum ck_tile_hcu_grouped_gemm_candidate_support_status_v1
 {
     CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1        = 0,

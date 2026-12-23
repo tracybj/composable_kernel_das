@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
-"""Batch runner for 1191 grouped GEMM shapes in BF16, FP16 and INT8 modes."""
+"""Batch runner for 1191 grouped GEMM shapes in W16A16, W4A16 and INT8 modes."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 MODE_SPECS: Dict[str, Dict[str, str]] = {
+    "w4a16_bf16_nn": {"dtype": "w4a16", "layout": "NN", "output_dtype": "bf16", "scale": "channel"},
     "bf16_nn": {"dtype": "bf16", "layout": "NN", "output_dtype": "bf16", "scale": "none"},
     "fp16_nn": {"dtype": "fp16", "layout": "NN", "output_dtype": "fp16", "scale": "none"},
     "fp16_nt": {"dtype": "fp16", "layout": "NT", "output_dtype": "fp16", "scale": "none"},
@@ -108,6 +109,11 @@ def parse_log(log_path: Path) -> Dict[str, Dict[str, Any]]:
                     cur["instance_id"] = m_id.group(1)
                 if m_nm:
                     cur["instance_name"] = m_nm.group(1)
+                source = re.search(r"source=(\S+)", line)
+                if source:
+                    cur["source"] = source.group(1)
+            elif line.startswith("ACCURACY "):
+                cur.update(re.findall(r"\b(checked|failed|redzone_failed)=(\d+)", line))
             elif line.startswith("PERF "):
                 m_ms = re.search(r"avg_ms=([0-9.eE+-]+)", line)
                 m_tf = re.search(r"tflops=([0-9.eE+-]+)", line)
@@ -127,7 +133,7 @@ def parse_log(log_path: Path) -> Dict[str, Dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run 1191 grouped GEMM cases across bf16/fp16/int8 x NN/NT.")
+    parser = argparse.ArgumentParser(description="Run 1191 grouped GEMM cases across supported dtype and layout combinations.")
     default_csv = Path(__file__).resolve().parents[1] / "tuning" / "shapes_1191.csv"
     parser.add_argument("--shapes-csv", default=str(default_csv), help="Path to shapes_1191.csv")
     parser.add_argument("--bench-bin", default=None, help="Path to tile_example_grouped_gemm_benchmark")
@@ -146,8 +152,9 @@ def main() -> int:
         "--init",
         default="fast",
         choices=["rand", "fast", "zero"],
-        help="Input init method: rand (CPU mt19937 random, default), fast (GPU non-zero +/-0.25 or +/-1), zero (all zeros via hipMemsetAsync)",
+        help="Input initialization (default fast). W4A16 uses GPU data and zero means packed zero weights (0x88).",
     )
+    parser.add_argument("--validation-elements", type=int, default=4096, help="0 checks every output")
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations")
     parser.add_argument("--repeat", type=int, default=20, help="Timing repeat iterations")
     parser.add_argument("--case-ids", default=None, help="Optional subset, e.g. 1-10,620")
@@ -192,6 +199,7 @@ def main() -> int:
             f"--output-dtype={spec['output_dtype']}",
             f"--scale={spec['scale']}",
             f"--validate={args.validate}",
+            f"--validation-elements={args.validation_elements}",
             f"--init={args.init}",
             "--correctness-repeats=1",
             f"--warmup={args.warmup}",
@@ -222,6 +230,7 @@ def main() -> int:
             for line in proc.stdout:
                 lf.write(line)
                 if line.startswith("SUMMARY "):
+                    lf.flush()
                     done_cnt += 1
                     if "result=PASS" in line:
                         ok_cnt += 1
@@ -253,14 +262,15 @@ def main() -> int:
         per_csv = out_dir / f"summary_{mode}.csv"
         with per_csv.open("w", newline="", encoding="utf-8") as cf:
             writer = csv.writer(cf)
-            writer.writerow(["case_id", "g", "m", "n", "k", "phase", "status", "instance_id", "instance_name", "avg_ms", "tflops", "reason"])
+            extra = ["source", "checked", "failed", "redzone_failed"] if spec["dtype"] == "w4a16" else []
+            writer.writerow(["case_id", "g", "m", "n", "k", "phase", "status", "instance_id", "instance_name", "avg_ms", "tflops", "reason"] + extra)
             for row in shapes:
                 res = parsed.get(row["case_id"], {})
                 writer.writerow([
                     row["case_id"], row["g"], row["m"], row["n"], row["k"], row["phase"],
                     res.get("status", "MISSING"), res.get("instance_id", ""), res.get("instance_name", ""),
                     res.get("avg_ms", ""), res.get("tflops", ""), res.get("reason", ""),
-                ])
+                ] + [res.get(k, "") for k in extra])
 
     all_csv = out_dir / "summary_all.csv"
     with all_csv.open("w", newline="", encoding="utf-8") as af:
