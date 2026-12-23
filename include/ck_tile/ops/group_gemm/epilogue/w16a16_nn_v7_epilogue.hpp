@@ -37,6 +37,41 @@
 
 namespace ck_tile {
 
+// One unordered comparison detects either NaN in the pair. Reduce the active
+// lanes' masks before choosing a conversion path shared by the whole wave.
+template <int Fragments, typename AccTile>
+CK_TILE_DEVICE bool bf16_wave_has_nan(const AccTile& acc)
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__) && !__FINITE_MATH_ONLY__
+    uint64_t mask = 0;
+#pragma unroll
+    for(int i = 0; i < Fragments; ++i)
+    {
+        const auto values = acc.v[i];
+        mask |= __ballot(__builtin_isunordered(values[0], values[1]));
+        mask |= __ballot(__builtin_isunordered(values[2], values[3]));
+    }
+    return __builtin_expect(mask != 0, false);
+#else
+    (void)acc;
+    return true;
+#endif
+}
+
+// The caller has ruled out NaNs for both elements.
+CK_TILE_DEVICE uint32_t f32x2_to_bf16x2_rne_no_nan(float first, float second)
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
+    const uint32_t a = bit_cast<uint32_t>(first);
+    const uint32_t b = bit_cast<uint32_t>(second);
+    const uint32_t ra = a + group_gemm_bf16_bits::RoundToNearestEvenBias + ((a >> 16) & 1U);
+    const uint32_t rb = b + group_gemm_bf16_bits::RoundToNearestEvenBias + ((b >> 16) & 1U);
+    return __builtin_amdgcn_perm(rb, ra, 0x07060302);
+#else
+    return f32x2_to_bf16x2_rne_safe(first, second);
+#endif
+}
+
 namespace v7u_epi_detail {
 
 // A pipeline can put its per-wave output slabs in a retired LDS ring slot.
@@ -242,6 +277,13 @@ struct GroupedGemmV7SmallMStoreEpilogue
     {
         using namespace v7u_epi_detail;
         (void)smem;
+        if constexpr(std::is_same_v<Element_O, bf16_t> && FullTile && !CheckColTail &&
+                     G::kBlockM == 128 && G::kBlockN == 128 && G::kWaves == 8 &&
+                     G::kWaveTileM == 32 && G::kWaveTileN == 64)
+        {
+            if(!bf16_wave_has_nan<G::kMTilesPerWave * G::kNTilesPerWave>(acc))
+                return store_no_nan(p, acc, smem);
+        }
 
         Element_O* d_out = reinterpret_cast<Element_O*>(p.d_ptr);
         const index_t d_stride = p.d_stride;
@@ -340,6 +382,50 @@ struct GroupedGemmV7SmallMStoreEpilogue
                 if(FullTile || (row < p.m && (!CheckColTail || col0 + (16 / kE) <= p.n)))
                     *reinterpret_cast<u32x4*>(&d_out[row * d_stride + col0]) = vj[j];
             }
+        }
+    }
+
+private:
+    // Eight waves cover the full 128 x 128 tile. Each wave transposes
+    // two 16 x 64 slices through its own slab before the 16-byte stores.
+    CK_TILE_DEVICE static void store_no_nan(const V7UniformTileParams& p,
+                                           const AccTile& acc,
+                                           void*)
+    {
+        using namespace v7u_epi_detail;
+        static_assert(G::kWaveTileM == 32 && G::kWaveTileN == 64);
+        const uint32_t wave = threadIdx.x / 64;
+        const uint32_t lane = threadIdx.x % 64;
+        const uint32_t slab = kStoreOffset<G> + wave * kSliceB;
+        const uint32_t base = slab + (lane % 16) * kRowB;
+        const index_t row0  = p.m_start + static_cast<index_t>(wave / 2) * G::kWaveTileM;
+        const index_t col0  = p.n_start + static_cast<index_t>(wave % 2) * G::kWaveTileN;
+        auto* const out     = static_cast<bf16_t*>(p.d_ptr);
+
+        v7u::wait_all_buffer_data_arrived<true>(0);
+#pragma unroll
+        for(index_t m = 0; m < G::kMTilesPerWave; ++m)
+        {
+#pragma unroll
+            for(index_t n = 0; n < G::kNTilesPerWave; ++n)
+            {
+                const auto v = acc.v[m * G::kNTilesPerWave + n];
+#pragma unroll
+                for(unsigned c = 0; c < 4; ++c)
+                {
+                    const uint32_t byte = 2u * (lane / 16 + 16u * static_cast<unsigned>(n) + 4u * c);
+                    ds_write_ele(base + (byte ^ ((lane % 8) * 16)), f32_to_bf16_rne(v[c]));
+                }
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            const uint32_t read = slab + (lane / 8) * kRowB + ((lane % 8) ^ (lane / 8)) * 16;
+            const u32x4 first   = ds_read_b128(read);
+            const u32x4 second  = ds_read_b128(read + 8 * kRowB);
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            const index_t row = row0 + 16 * m + static_cast<index_t>(lane / 8);
+            const index_t col = col0 + static_cast<index_t>(lane % 8) * 8;
+            *reinterpret_cast<u32x4*>(&out[row * p.d_stride + col])       = first;
+            *reinterpret_cast<u32x4*>(&out[(row + 8) * p.d_stride + col]) = second;
         }
     }
 };

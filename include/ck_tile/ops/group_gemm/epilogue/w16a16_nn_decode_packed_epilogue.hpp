@@ -7,7 +7,7 @@
 
 namespace ck_tile {
 
-// Packed writeback for full tiles after the fixed K tail releases the input ring.
+// Packed writeback for decode and the uniform BF16 NN pipeline.
 template <typename G, typename AccTile>
 struct GroupedGemmV7DecodePackedBf16Epilogue
 {
@@ -20,7 +20,12 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
 
     static constexpr unsigned kVectorBytes = 16;
     static constexpr unsigned kRowBytes = G::kWaveTileN * sizeof(bf16_t);
-    static constexpr unsigned kRowPitch = kRowBytes + kVectorBytes;
+
+    // The uniform tile uses all 64 KiB for two 16-row slices per wave.
+    // XOR the column instead of padding the rows to keep each slice at 4 KiB.
+    static constexpr bool kUniform = std::is_same_v<G, V7UniformGeometry>;
+    static_assert(!kUniform || v7u_epi_detail::kStoreOffset<G> == 0);
+    static constexpr unsigned kRowPitch = kRowBytes + (kUniform ? 0 : kVectorBytes);
     static constexpr unsigned kSliceBytes = 16 * kRowPitch;
     static constexpr unsigned kUnitsPerRow = kRowBytes / kVectorBytes;
     static constexpr unsigned kRowsPerRead = G::kWaveSize / kUnitsPerRow;
@@ -32,6 +37,18 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
     static_assert(kSlicesPerBatch * kSliceBytes * G::kWaves <=
                   static_cast<unsigned>(G::kLdsBytes));
 
+    // XOR only the pair index. Bit zero must stay intact since ds_write2
+    // writes the second vector exactly 16 bytes after the first.
+    CK_TILE_HOST_DEVICE static constexpr unsigned vector_index(unsigned row, unsigned column)
+    {
+        if constexpr(kUniform)
+        {
+            static_assert(kUnitsPerRow == 16);
+            return column ^ (row & 6u);
+        }
+        return column;
+    }
+
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return 0; }
 
     CK_TILE_DEVICE static uint32_t pack(float first, float second)
@@ -39,12 +56,16 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
         return f32x2_to_bf16x2_rne_safe(first, second);
     }
 
-    // Cooperative 32-row tiles may have a partial last block and offset output.
-    template <bool Guarded = false>
+    // Cooperative and uniform tiles may have a partial last block.
+    template <bool Guarded = false, bool CheckNan = true>
     CK_TILE_DEVICE static void store_tile(const V7UniformTileParams& p,
                                           const AccTile& acc,
                                           void*)
     {
+        // Uniform direct-to-LDS loads must drain before any wave reuses the ring.
+        if constexpr(kUniform)
+            v7u::wait_all_buffer_data_arrived<true>(0);
+
         const unsigned wave = threadIdx.x / G::kWaveSize;
         const unsigned lane = threadIdx.x % G::kWaveSize;
         const unsigned slab = v7u_epi_detail::kStoreOffset<G> + wave * kSlicesPerBatch * kSliceBytes;
@@ -63,10 +84,17 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
                 for(index_t n = 0; n < G::kNTilesPerWave; ++n)
                 {
                     const auto values = acc.v[(m + slice) * G::kNTilesPerWave + n];
-                    const uint32_t first = pack(values[0], values[1]);
-                    const uint32_t second = pack(values[2], values[3]);
+                    const auto encode = [](float x, float y) {
+                        if constexpr(CheckNan)
+                            return pack(x, y);
+                        else
+                            return f32x2_to_bf16x2_rne_no_nan(x, y);
+                    };
+                    const uint32_t first  = encode(values[0], values[1]);
+                    const uint32_t second = encode(values[2], values[3]);
                     const unsigned addr =
-                        write_base + slice * kSliceBytes + static_cast<unsigned>(n) * 32;
+                        write_base + slice * kSliceBytes +
+                        vector_index(lane % 16, static_cast<unsigned>(n) * 2) * kVectorBytes;
                     asm volatile("ds_write2_b32 %0, %1, %2 offset1:4"
                                  ::"v"(addr), "v"(first), "v"(second) : "memory");
                 }
@@ -83,7 +111,8 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
                     const unsigned row = lane / kUnitsPerRow + kRowsPerRead * j;
                     const unsigned column = lane % kUnitsPerRow;
                     segments[slice][j] = v7u_epi_detail::ds_read_b128(
-                        slab + slice * kSliceBytes + row * kRowPitch + column * kVectorBytes);
+                        slab + slice * kSliceBytes + row * kRowPitch +
+                        vector_index(row, column) * kVectorBytes);
                 }
             }
             // The register permutes must remain behind the wait for the inline LDS reads.
@@ -104,12 +133,14 @@ struct GroupedGemmV7DecodePackedBf16Epilogue
                         wave_row + (m + static_cast<index_t>(slice)) * 16 +
                         static_cast<index_t>(lane / kUnitsPerRow + kRowsPerRead * j);
                     const index_t column = wave_col + static_cast<index_t>(lane % kUnitsPerRow) * 8;
-                    if constexpr(Guarded)
+                    if constexpr(Guarded || kUniform)
                     {
                         if(row >= p.m)
                             continue;
                         auto* const dst = &out[static_cast<long_index_t>(row) * p.d_stride + column];
-                        if((reinterpret_cast<uintptr_t>(dst) & (kVectorBytes - 1)) == 0)
+                        if constexpr(kUniform)
+                            __builtin_memcpy(dst, &contiguous, sizeof(contiguous));
+                        else if((reinterpret_cast<uintptr_t>(dst) & (kVectorBytes - 1)) == 0)
                             __builtin_memcpy(__builtin_assume_aligned(dst, kVectorBytes),
                                              &contiguous, sizeof(contiguous));
                         else

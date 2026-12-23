@@ -112,6 +112,13 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_cache_m01_5_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_cache_noslc_m01_5_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t);
+namespace ck_tile::bf16_long_k {
+int launch(void*, int, hipStream_t, GroupedGemmInstanceId);
+} // namespace ck_tile::bf16_long_k
+namespace ck_tile::bf16_dense_tail {
+int launch_fixed(void*, int, hipStream_t, GroupedGemmInstanceId, int);
+int launch(void*, int, hipStream_t, GroupedGemmInstanceId);
+} // namespace ck_tile::bf16_dense_tail
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, std::int32_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_fulltile_device_args(
@@ -151,6 +158,11 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_wasp_k64_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, ck_tile::index_t, std::uint32_t, int);
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_packed_tail_device_args(
     void*, int, std::uint32_t, hipStream_t, ck_tile::index_t, ck_tile::index_t, ck_tile::index_t, std::uint64_t);
+namespace v7_tu_6
+{
+int launch_bf16_nn_short_k(void*, int, hipStream_t, ck_tile::index_t, ck_tile::index_t,
+                          ck_tile::index_t, std::uint64_t, ck_tile::index_t);
+} // namespace v7_tu_6
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_wave_aligned_device_args(
     void*, int, std::uint32_t, hipStream_t, std::uint64_t, ck_tile::index_t, std::uint32_t);
 extern "C" int ck_tile_hcu_grouped_gemm_v8_bf16_tn_device_args(
@@ -1953,6 +1965,42 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     }
 #endif
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
+    if(problem.arch == ck_tile::GroupedGemmArch::gfx936 &&
+       dtype == ck_tile::GroupedGemmDataType::bf16 && layout == ck_tile::GroupedGemmLayout::nn &&
+       !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
+       problem.m.kind == ck_tile::GroupedGemmDimensionKind::common &&
+       problem.n.kind == ck_tile::GroupedGemmDimensionKind::common &&
+       problem.k.kind == ck_tile::GroupedGemmDimensionKind::common)
+    {
+        const auto m = problem.m.extent;
+        const auto n = problem.n.extent;
+        const auto k = problem.k.extent;
+        if((n == 1024 && k == 2048 &&
+            instance_id == InstanceId::v7_bf16_nn_tail256 && groups == 64 && m == 256) ||
+           (instance_id == InstanceId::v7_bf16_nn_small_m_k16_steady && groups == 32 && m == 64 &&
+            ((n == 1024 && k == 2048) || (n == 2048 && k == 4096))))
+            return ck_tile::bf16_dense_tail::launch_fixed(
+                device_args, groups, stream, instance_id, static_cast<int>(k));
+
+        if((instance_id == InstanceId::v7_bf16_nn_cache_noslc_m01_5 ||
+            instance_id == InstanceId::v7_bf16_nn_a_noslc) &&
+           groups >= 32 && problem.m.extent == 256 && problem.n.extent == 3072 &&
+           problem.k.extent == 4096)
+            return ck_tile::bf16_long_k::launch(device_args, groups, stream, instance_id);
+        if(instance_id == InstanceId::v7_bf16_nn_small_m_k32 &&
+           groups >= 16 && problem.m.extent == 64 && problem.n.extent == 4096 &&
+           problem.k.extent == 6144)
+            return ck_tile::bf16_long_k::launch(device_args, groups, stream, instance_id);
+    }
+    if((instance_id == InstanceId::v7_bf16_nn_tail128 ||
+        instance_id == InstanceId::v7_bf16_nn_tail256) &&
+       problem.arch == ck_tile::GroupedGemmArch::gfx936 &&
+       dtype == ck_tile::GroupedGemmDataType::bf16 && layout == ck_tile::GroupedGemmLayout::nn &&
+       !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
+       problem.m.kind == ck_tile::GroupedGemmDimensionKind::common && problem.m.extent == 256 &&
+       problem.n.kind == ck_tile::GroupedGemmDimensionKind::common && problem.n.extent == 1536 &&
+       problem.k.kind == ck_tile::GroupedGemmDimensionKind::common && problem.k.extent == 2048)
+        return ck_tile::bf16_dense_tail::launch(device_args, groups, stream, instance_id);
     if(ck_tile::bf16_aux_id(instance_id))
     {
         using namespace ck_tile;
@@ -2314,6 +2362,27 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
                launch_slots <= 0 || launch_slots > max_i32)
             {
                 return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
+            }
+            // Short K with eight N tiles. Only use the no-SLC variant for one M tile.
+            const bool dense_2048 =
+                dtype == ck_tile::GroupedGemmDataType::bf16 &&
+                problem.m.kind == ck_tile::GroupedGemmDimensionKind::common &&
+                problem.n.kind == ck_tile::GroupedGemmDimensionKind::common &&
+                problem.k.kind == ck_tile::GroupedGemmDimensionKind::common &&
+                !problem.group_lengths_are_ragged && !problem.may_have_empty_groups &&
+                problem.n.extent == 2048 && problem.m.extent % 256 == 0;
+            if(dense_2048 && ((problem.k.extent == 512 && problem.m.extent >= 2048) ||
+                              (problem.k.extent == 768 && m_tiles == 1)))
+            {
+                return v7_tu_6::launch_bf16_nn_short_k(
+                    device_args,
+                    groups,
+                    stream,
+                    static_cast<ck_tile::index_t>(tpg),
+                    static_cast<ck_tile::index_t>(head_256),
+                    static_cast<ck_tile::index_t>(total_256),
+                    static_cast<std::uint64_t>(launch_slots),
+                    static_cast<ck_tile::index_t>(problem.k.extent));
             }
             const auto launch_tail = dtype == ck_tile::GroupedGemmDataType::fp16
                 ? ck_tile_hcu_grouped_gemm_v7_fp16_nn_packed_tail_device_args

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+#include <limits>
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_small_m_launch.hpp"
 #include "grouped_gemm_bf16_nn_candidates.hpp"
 #include "ck_tile/ops/group_gemm/kernel/w16a16_nn_decode_kernel.hpp"
@@ -29,14 +30,25 @@ extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_fulltile_device_args(
     return v7_tail_launch::launch<GemmConfigV7Tail128,Row,Row,Row,ck_tile::bf16_t,ck_tile::bf16_t,float,ck_tile::bf16_t,true>(args,groups,tiles,tiles_per_group,stream);
 }
 
+template <class Base>
+struct ComputeFirstProblem : Base, ck_tile::V7ComputeFirst
+{
+};
+
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_packed_device_args(
     void* args, int groups, hipStream_t stream, std::uint64_t tiles,
     ck_tile::index_t tiles_per_group)
 {
     using Row = ck_tile::tensor_layout::gemm::RowMajor;
     using Bf16 = ck_tile::bf16_t;
-    return v7_tail_launch::launch<GemmConfigV7Tail128, Row, Row, Row, Bf16, Bf16, float,
-        Bf16, true, 128, 16, 8, v7_tail_launch::StoreMode::TransposedWideWave>(args, groups, tiles, tiles_per_group, stream);
+    using Cfg = GemmConfigV7Tail128;
+    using Base = typename ck_tile_v7_launch_detail::V7ProblemOf<
+        Cfg, Row, Row, Row, Bf16, Bf16, float, Bf16>::Problem;
+    using Pipe = ck_tile::GemmPipelineV7Tail128<ComputeFirstProblem<Base>, 128, 128, true>;
+    using Store = ck_tile::GroupedGemmV7TransposedBf16Epilogue<Pipe::G, Pipe::AccTile>;
+    return ck_tile_v7_launch_detail::launch_kernel_common<
+        Cfg, Pipe, Store, Pipe::BlockSize, 16, false, 8,
+        Row, Row, Row, Bf16, Bf16, float, Bf16>(args, groups, tiles, tiles_per_group, stream);
 }
 
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_tail128_k_device_args(
@@ -548,3 +560,240 @@ int launch_bf16_split_write(const ck_tile::GroupedGemmProblem& p,
     ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
     return 0;
 }
+
+namespace ck_tile::bf16_dense_tail {
+namespace {
+constexpr index_t M = 256, N = 1536, K = 2048;
+using Row     = tensor_layout::gemm::RowMajor;
+using Problem = typename ck_tile_v7_launch_detail::V7ProblemOf<
+    GemmConfigV7Tail256, Row, Row, Row, bf16_t, bf16_t, float, bf16_t>::Problem;
+using Pipe   = GemmPipelineV7Tail256<Problem, 256, K / 16>;
+using G      = typename Pipe::G;
+using Acc    = typename Pipe::AccTile;
+using Packed = GroupedGemmV7DecodePackedBf16Epilogue<G, Acc>;
+static_assert(M == 2 * G::kBlockM && N % G::kBlockN == 0 && G::kStageK == 16);
+
+struct PairedRows
+{
+    static constexpr unsigned TilesPerGroup = 2 * (N / G::kBlockN);
+
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        run<N>(args);
+    }
+
+    template <index_t Columns>
+    CK_TILE_DEVICE static void run(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args)
+    {
+        static_assert(Columns % G::kBlockN == 0);
+        constexpr unsigned tiles = 2 * (Columns / G::kBlockN);
+        const unsigned bid   = static_cast<unsigned>(get_block_1d_id());
+        const unsigned group = bid / tiles;
+        const unsigned local = bid % tiles;
+        const auto* desc     = reinterpret_cast<const GemmTransKernelArgImpl<0>*>(
+            cast_pointer_to_generic_address_space(args));
+        const auto& d = desc[group].group_karg;
+        V7UniformTileParams p{};
+        p.a_ptr    = d.as_ptr[0];
+        p.b_ptr    = d.bs_ptr[0];
+        p.d_ptr    = d.e_ptr;
+        p.a_stride = d.stride_As[0];
+        p.b_stride = d.stride_Bs[0];
+        p.d_stride = d.stride_E;
+        p.m        = M;
+        p.n        = Columns;
+        p.k        = K;
+        // Adjacent blocks read the same B panel and own disjoint halves of M.
+        p.m_start = static_cast<index_t>(local % 2) * G::kBlockM;
+        p.n_start = static_cast<index_t>(local / 2) * G::kBlockN;
+        Acc acc;
+        Pipe{}.run_tile(p, acc, nullptr);
+
+        // Retire the full input ring before reusing its LDS for the two output slices.
+        v7u::wait_all_buffer_data_arrived<true>(0);
+        const bool vector_store = (reinterpret_cast<uintptr_t>(p.d_ptr) & 15) == 0 &&
+                                  (p.d_stride & 7) == 0 && p.d_stride >= Columns &&
+                                  p.d_stride <= std::numeric_limits<index_t>::max() / M;
+        if(vector_store && !bf16_wave_has_nan<G::kMmacPerStage>(acc))
+            Packed::template store_tile<false, false>(p, acc, nullptr);
+        else
+            Packed::template store_tile<true>(p, acc, nullptr);
+    }
+};
+
+struct PairedRows1024
+{
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        PairedRows::run<1024>(args);
+    }
+};
+
+template <class Config, class... Policies>
+struct DenseProblem : ck_tile_v7_launch_detail::V7ProblemOf<
+                          Config, Row, Row, Row, bf16_t, bf16_t, float, bf16_t>::Problem,
+                      Policies...
+{
+};
+
+template <class Config, class P, class Store, int Tiles, bool Fixed = false>
+int launch_rows(void* args, int groups, hipStream_t stream)
+{
+    return ck_tile_v7_launch_detail::launch_kernel_common<
+        Config, P, Store, P::BlockSize, Fixed ? Tiles : 0, Fixed, 0,
+        Row, Row, Row, bf16_t, bf16_t, float, bf16_t>(
+            args, groups, static_cast<std::uint64_t>(groups) * Tiles, Tiles, stream);
+}
+} // namespace
+
+int launch_fixed(void* args, int groups, hipStream_t stream, GroupedGemmInstanceId id, int k)
+{
+    if(!args || groups <= 0 || groups > kGroupedGemmV7NnMaxGroups)
+        return -1;
+    if(id == GroupedGemmInstanceId::v7_bf16_nn_tail256)
+    {
+        constexpr unsigned tiles = 2 * (1024 / G::kBlockN);
+        const auto kernel = ck_tile::make_kernel<Pipe::BlockSize, 1>(
+            PairedRows1024{}, dim3(tiles * static_cast<unsigned>(groups)), dim3(Pipe::BlockSize),
+            G::kLdsBytes, cast_pointer_to_constant_address_space(args));
+        launch_kernel(stream_config{stream}, kernel);
+        return 0;
+    }
+    if(id != GroupedGemmInstanceId::v7_bf16_nn_small_m_k16_steady)
+        return -1;
+    if(k == 2048)
+    {
+        // Consume the current register bank before waiting for the next LDS panel.
+        using Cfg = GemmConfigV7Steady<0, 64>;
+        using P   = GemmPipelineV7SmallMK32Pgr4<
+            DenseProblem<Cfg, V7LinearA>, 128, false, 64, 4, true, false, true>;
+        using Store = GroupedGemmV7TransposedBf16Epilogue<P::G, P::AccTile>;
+        return launch_rows<Cfg, P, Store, 8, true>(args, groups, stream);
+    }
+    if(k != 4096)
+        return -1;
+    using Cfg = GemmConfigV7Steady<0, 128>;
+    using P   = GemmPipelineV7SmallMK32Pgr4<
+        DenseProblem<Cfg, V7IssueBFirst>, 128, false, 128, 4, true, true, false>;
+    using Store = GroupedGemmV7DecodePackedBf16Epilogue<P::G, P::AccTile>;
+    return launch_rows<Cfg, P, Store, 16>(args, groups, stream);
+}
+
+int launch(void* args, int groups, hipStream_t stream, GroupedGemmInstanceId id)
+{
+    if(!args || groups <= 0 || groups > kGroupedGemmV7NnMaxGroups)
+        return -1;
+    if(id == GroupedGemmInstanceId::v7_bf16_nn_tail128)
+    {
+        // Four wide waves store contiguous columns directly from the accumulators.
+        constexpr int columns = N / 128;
+        constexpr int tiles   = (M / 128) * columns;
+        return v7_tail_launch::launch<GemmConfigV7Tail128, Row, Row, Row, bf16_t, bf16_t, float,
+                                      bf16_t, true, K / 16, tiles, columns,
+                                      v7_tail_launch::StoreMode::TransposedWideWave>(
+            args, groups, static_cast<std::uint64_t>(groups) * tiles, tiles, stream);
+    }
+    if(id != GroupedGemmInstanceId::v7_bf16_nn_tail256)
+        return -1;
+    const dim3 grid(PairedRows::TilesPerGroup * static_cast<unsigned>(groups));
+    const auto kernel = ck_tile::make_kernel<Pipe::BlockSize, 1>(
+        PairedRows{}, grid, dim3(Pipe::BlockSize), G::kLdsBytes,
+        cast_pointer_to_constant_address_space(args));
+    launch_kernel(stream_config{stream}, kernel);
+    return 0;
+}
+} // namespace ck_tile::bf16_dense_tail
+
+namespace ck_tile::bf16_long_k {
+namespace {
+using Row = tensor_layout::gemm::RowMajor;
+
+template <class Config>
+using Problem = typename ck_tile_v7_launch_detail::V7ProblemOf<
+    Config, Row, Row, Row, bf16_t, bf16_t, float, bf16_t>::Problem;
+
+struct WideProblem : Problem<GemmConfigV7NnBf16>, V7TransposeK4096
+{
+};
+using SmallConfig = GemmConfigV7SmallExperiment<1>;
+struct SmallProblem : Problem<SmallConfig>, V7PrefetchA6144
+{
+};
+
+// The caller has checked that all groups have the same dimensions.
+// Read the actual pointers and leading dimensions from each group descriptor.
+struct DenseLongProblem : SmallProblem, V7DenseRows6144
+{
+};
+
+struct DenseRows6144
+{
+    using Pipe  = GemmPipelineV7SmallMK32S2A3B<DenseLongProblem, false, 0, false, false>;
+    using G     = typename Pipe::G;
+    using Store = GroupedGemmV7SmallMStoreEpilogue<bf16_t, Pipe::AccTile, G, true>;
+    static constexpr index_t Columns = 4096;
+    static constexpr index_t Tiles   = Columns / G::kBlockN;
+    static_assert(G::kBlockM == 64 && Columns % G::kBlockN == 0);
+
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* args) const
+    {
+        const unsigned bid = static_cast<unsigned>(get_block_1d_id());
+        const auto* desc   = reinterpret_cast<const GemmTransKernelArgImpl<0>*>(
+            cast_pointer_to_generic_address_space(args));
+        const auto& d = desc[bid / Tiles].group_karg;
+        V7UniformTileParams p{};
+        p.a_ptr    = d.as_ptr[0];
+        p.b_ptr    = d.bs_ptr[0];
+        p.d_ptr    = d.e_ptr;
+        p.a_stride = d.stride_As[0];
+        p.b_stride = d.stride_Bs[0];
+        p.d_stride = d.stride_E;
+        p.m        = G::kBlockM;
+        p.n        = Columns;
+        p.k        = 6144;
+        p.n_start  = static_cast<index_t>(bid % Tiles) * G::kBlockN;
+        Pipe::AccTile acc;
+        Pipe::run_tile(p, acc, nullptr);
+        Store::store_tile(p, acc, nullptr);
+    }
+};
+} // namespace
+
+int launch(void* args, int groups, hipStream_t stream, GroupedGemmInstanceId id)
+{
+    if(!args || groups <= 0 || groups > kGroupedGemmV7NnMaxGroups)
+        return -1;
+    if(id == GroupedGemmInstanceId::v7_bf16_nn_small_m_k32)
+    {
+        if(groups == 16)
+        {
+            using Tile = DenseRows6144;
+            const auto kernel = ck_tile::make_kernel<Tile::Pipe::BlockSize, 2>(
+                Tile{}, dim3(Tile::Tiles * static_cast<unsigned>(groups)), dim3(Tile::Pipe::BlockSize),
+                Tile::G::kLdsBytes, cast_pointer_to_constant_address_space(args));
+            launch_kernel(stream_config{stream}, kernel);
+            return 0;
+        }
+        using Pipe = GemmPipelineV7SmallMK32S2A3B<SmallProblem>;
+        using Store = GroupedGemmV7SmallMStoreEpilogue<bf16_t, Pipe::AccTile, Pipe::G, true>;
+        constexpr int tiles = 4096 / Pipe::G::kBlockN;
+        static_assert(Pipe::G::kBlockM == 64 && tiles == 32);
+        return ck_tile_v7_launch_detail::launch_kernel_common<
+            SmallConfig, Pipe, Store, Pipe::BlockSize, tiles, true, 0,
+            Row, Row, Row, bf16_t, bf16_t, float, bf16_t>(
+                args, groups, static_cast<std::uint64_t>(groups) * tiles, tiles, stream);
+    }
+
+    if(id != GroupedGemmInstanceId::v7_bf16_nn_a_noslc &&
+       id != GroupedGemmInstanceId::v7_bf16_nn_cache_noslc_m01_5)
+        return -1;
+    using Pipe = GemmPipelineV7CacheNoSlc<WideProblem, V7UniformKind::NN>;
+    using Store = GroupedGemmV7TransposedBf16Epilogue<Pipe::G, Pipe::AccTile>;
+    constexpr int tiles = 3072 / Pipe::G::kBlockN;
+    static_assert(Pipe::G::kBlockM == 256 && tiles == 12);
+    return ck_tile_v7_launch_detail::launch_kernel_common<
+        GemmConfigV7NnBf16, Pipe, Store, Pipe::BlockSize, 0, false, 0,
+        Row, Row, Row, bf16_t, bf16_t, float, bf16_t>(
+            args, groups, static_cast<std::uint64_t>(groups) * tiles, tiles, stream);
+}
+} // namespace ck_tile::bf16_long_k

@@ -1318,6 +1318,10 @@ CK_TILE_DEVICE void Bf16NNScheduleV7M128N128K16Miwt8x2<Problem, TileN, kSlcB, Fi
     if(kt < S.n_stages) { stage_step<2, false>(S, acc, a_bank, b_bank, kt); ++kt; }
 }
 
+struct V7LinearA
+{
+};
+
 struct V7Square128Pgr4Geometry
 {
     static constexpr index_t kBlockM           = 128;
@@ -2181,12 +2185,19 @@ CK_TILE_DEVICE void load_a(v7u::buffer_rsrc_t rsrc, uint64_t pair,
 }
 } // namespace bf16_nn_tail
 
+// All four waves compute from the current bank before fetching the next one.
+struct V7ComputeFirst
+{
+};
+
 template <typename Problem, index_t TileN, int FixedStages = 0, bool TransposeWideWave = false>
 struct Bf16NNTailSchedule
     : Bf16NNMatrixPipelineTraits<Problem,
                                  Bf16NNTailWaveGeometry<TileN, TransposeWideWave>,
                                  V7SmallMAccTile<Bf16NNTailWaveGeometry<TileN, TransposeWideWave>>>
 {
+    static constexpr bool kComputeFirst = std::is_base_of_v<V7ComputeFirst, Problem>;
+    static_assert(!kComputeFirst || TransposeWideWave);
     using G       = Bf16NNTailWaveGeometry<TileN, TransposeWideWave>;
     static_assert(!TransposeWideWave || TileN == 128);
     static_assert(TileN == 128 || TileN == 256);
@@ -2237,7 +2248,8 @@ struct Bf16NNTailSchedule
         // The pragma-unrolled loop body is written out for bank 0 so the MMAC
         // burst starts with a `s_setprio 3` as in the reference kernel.
         acc.v[0] = multiply(a_bank[bank][0], b_bank[bank][0], acc.v[0]);
-        v7u::set_prio<3>();
+        if constexpr(!kComputeFirst)
+            v7u::set_prio<3>();
 #pragma unroll
         for(index_t i = 1; i < G::kMmacPerStage; ++i)
         {
@@ -2245,7 +2257,8 @@ struct Bf16NNTailSchedule
             const index_t n = i % G::kNTilesPerWave;
             acc.v[i]       = multiply(a_bank[bank][m], b_bank[bank][n], acc.v[i]);
         }
-        v7u::set_prio<1>();
+        if constexpr(!kComputeFirst)
+            v7u::set_prio<1>();
     }
 
     template <int kBank, uint32_t kReadSlot, uint32_t kLoadSlot, bool kDoRead = true, bool kDoLoad = true>
@@ -2258,8 +2271,11 @@ struct Bf16NNTailSchedule
         {
             if constexpr(kKind == V7UniformKind::NN)
             {
+                if constexpr(kComputeFirst)
+                    bf16_nn_tail::read_a<G, kReadSlot>(s.a_rd, a_bank[kBank]);
                 bf16_nn_tail::read_b<G, kReadSlot>(s.b_rb, b_bank[kBank]);
-                bf16_nn_tail::read_a<G, kReadSlot>(s.a_rd, a_bank[kBank]);
+                if constexpr(!kComputeFirst)
+                    bf16_nn_tail::read_a<G, kReadSlot>(s.a_rd, a_bank[kBank]);
             }
             else
             {
@@ -2540,7 +2556,7 @@ CK_TILE_DEVICE void Bf16NNTailSchedule<Problem, TileN, FixedStages, TransposeWid
     // uniform-branch variant corrupts on this toolchain (the scheduler reorders
     // the inline-asm waits).
     int kt = 0;
-    if(S.wid < (int)G::kWaveGroup)
+    if(kComputeFirst || S.wid < (int)G::kWaveGroup)
     {
         if constexpr(FixedStages > 0)
         {

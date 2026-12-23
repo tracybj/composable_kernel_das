@@ -424,6 +424,10 @@ struct V7Pgr4ProblemGeometry
 template <typename Problem, index_t TileN, int Waves>
 using V7Pgr4GeometryFor = typename V7Pgr4ProblemGeometry<Problem, TileN, Waves>::type;
 
+struct V7IssueBFirst
+{
+};
+
 template <typename Problem, index_t TileN, bool kSlcB = false, int FixedStages = 0, int Waves = 4,
           bool ByteOffsetB = false, bool WaitBeforeMmac = false, bool TransposeMmac = false>
 struct Bf16NNScheduleV7SmallMK32Pgr4
@@ -584,7 +588,8 @@ struct Bf16NNScheduleV7SmallMK32Pgr4
             v7k32::read_b<G, kReadSlot>(s.b_rb, b_bank[kBankNext]);
             read_a_slot(a_bank[kBankNext]);
             v7u::wait_lds_data_arrived<false>(G::kReadsPerStage);
-            issue_loads(s, kt + G::kPrefetchDist, kLoadSlot);
+            issue_loads<std::is_base_of_v<V7IssueBFirst, Problem>>(
+                s, kt + G::kPrefetchDist, kLoadSlot);
             if constexpr(WaitBeforeMmac)
             {
                 // Publish the next LDS panel before computing from the current register bank.
@@ -695,7 +700,8 @@ CK_TILE_DEVICE void Bf16NNScheduleV7SmallMK32Pgr4<Problem, TileN, kSlcB, FixedSt
         S.a_pair = (uint64_t)a_index |
                    ((uint64_t)((uint32_t)(a_row_global * (int)a_off_rem + a_kh * 16)) << 32);
         const uint32_t a_size_bytes = (uint32_t)((int64_t)p.m * a_stride_bytes);
-        S.a_rsrc = make_buffer_rsrc(p.a_ptr, a_stride_desc, a_size_bytes, /*swizzle=*/true);
+        S.a_rsrc = make_buffer_rsrc(
+            p.a_ptr, a_stride_desc, a_size_bytes, !std::is_base_of_v<V7LinearA, Problem>);
 
         const uint32_t a_rho      = (uint32_t)(lane & 15);
         const uint32_t a_uu       = (uint32_t)(lane >> 4);
@@ -1282,12 +1288,22 @@ struct V7S2A3BGeometryOf
     using type = V7SmallMK32S2A3BGeometry;
 };
 
+struct V7DenseRows6144
+{
+};
+
+struct V7PrefetchA6144
+{
+};
+
 template <typename Problem, bool kSlcB = false, int FixedStages = 0,
           bool kSingleRow = false, bool kPrioritizeWaves = true>
 struct Bf16NNScheduleV7SmallMK32S2A3B
     : Bf16NNMatrixPipelineTraits<Problem, typename V7S2A3BGeometryOf<Problem>::type,
                                  V7SmallMAccTile<typename V7S2A3BGeometryOf<Problem>::type>>
 {
+    static constexpr bool kEarlyA = std::is_base_of_v<V7PrefetchA6144, Problem>;
+    static constexpr bool kDenseRows = std::is_base_of_v<V7DenseRows6144, Problem>;
     using G       = typename V7S2A3BGeometryOf<Problem>::type;
     using AccTile = V7SmallMAccTile<G>;
     static_assert(!kSingleRow || FixedStages == 7168 / G::kStageK);
@@ -1341,7 +1357,7 @@ struct Bf16NNScheduleV7SmallMK32S2A3B
             }
         }
         if constexpr(kPrioritizeWaves)
-            v7u::set_prio<1>();
+            v7u::set_prio<kEarlyA ? 0 : 1>();
     }
 
     template <uint32_t Offset>
@@ -1426,9 +1442,17 @@ struct Bf16NNScheduleV7SmallMK32S2A3B
     {
         if constexpr(kSteady)
         {
+            // The previous barrier retired the old A panel. Start its replacement
+            // before reading the next panel from the other slot, keeping A before B.
+            if constexpr(kEarlyA)
+                issue_load_a(s, kt + G::kNumStagesA, kLoadSlotA);
+            if constexpr(kDenseRows)
+                read_a<kReadSlotA>(s, a_bank[kBankNext]);
             v7k32::read_b<G, kReadSlotB>(s.b_rb, b_bank[kBankNext]);
-            read_a<kReadSlotA>(s, a_bank[kBankNext]);
-            issue_load_a(s, kt + G::kNumStagesA, kLoadSlotA);
+            if constexpr(!kDenseRows)
+                read_a<kReadSlotA>(s, a_bank[kBankNext]);
+            if constexpr(!kEarlyA)
+                issue_load_a(s, kt + G::kNumStagesA, kLoadSlotA);
             issue_load_b(s, kt + 3, kLoadSlotB);
             mmac_tile(acc, a_bank, b_bank, kBankCur);
             v7u::wait_lds_data_arrived<false>(0);
@@ -1485,7 +1509,10 @@ struct Bf16NNScheduleV7SmallMK32S2A3B
         S.n_stages       = FixedStages > 0 ? FixedStages : (int)(p.k / G::kStageK);
         S.b_stride_bytes = (int)p.b_stride * 2;
         S.m0_a_base      = __builtin_amdgcn_readfirstlane((uint32_t)(G::kLdsBaseA + wid * 1024));
-        S.m0_b_base      = __builtin_amdgcn_readfirstlane((uint32_t)(G::kLdsBaseB + wid * 1024));
+        // Rotate B producers across column tiles. Global rows and LDS
+        // destinations rotate together, so the consumer layout is unchanged.
+        const int producer = kEarlyA ? wid ^ ((n_block_start / G::kBlockN) & 3) : wid;
+        S.m0_b_base = __builtin_amdgcn_readfirstlane((uint32_t)(G::kLdsBaseB + producer * 1024));
 
         if constexpr(G::kPrimeB)
         {
@@ -1528,7 +1555,7 @@ struct Bf16NNScheduleV7SmallMK32S2A3B
         // B = [K, N], N-contiguous
         if constexpr(!G::kPrimeB)
         {
-            const uint32_t row   = (uint32_t)(wid * 4 + (lane >> 4));
+            const uint32_t row   = (uint32_t)(producer * 4 + (lane >> 4));
             const uint32_t r16   = row & 15u;
             const uint32_t b_k   = (r16 & 3u) + 8u * (r16 >> 2);
             const uint32_t octet = (uint32_t)(lane & 15) ^ (4u * (r16 & 1u));

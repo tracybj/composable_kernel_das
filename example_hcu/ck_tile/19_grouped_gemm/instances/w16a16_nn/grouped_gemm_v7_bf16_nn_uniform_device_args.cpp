@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_uniform_launch.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
+#include "ck_tile/ops/group_gemm/epilogue/w16a16_nn_decode_packed_epilogue.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_tile_pipeline.hpp"
 
 // --- grouped_gemm_v7_bf16_nn_device_args.cpp ---
@@ -437,9 +438,12 @@ struct PackedStore
     }
 };
 
-template <typename DataType>
-struct GroupedGemmV7PackedTailKernel
+template <typename DataType, int FixedK>
+struct PackedTailKernel
 {
+    static_assert(FixedK == 0 || (std::is_same_v<DataType, ck_tile::bf16_t> &&
+                                  (FixedK == 512 || FixedK == 768)));
+
     using Row   = ck_tile::tensor_layout::gemm::RowMajor;
     using Config = GemmConfigV7Uniform<DataType, CK_TILE_PIPELINE_COMPUTE_V7>;
 
@@ -497,7 +501,10 @@ struct GroupedGemmV7PackedTailKernel
                                                              2,
                                                              2>;
 
-    using Pipeline256 = ck_tile::GemmPipelineV7Uniform<Problem256, ck_tile::V7UniformKind::NN>;
+    using Pipeline256 = std::conditional_t<
+        FixedK == 768,
+        ck_tile::GemmPipelineV7CacheNoSlc<Problem256, ck_tile::V7UniformKind::NN>,
+        ck_tile::GemmPipelineV7Uniform<Problem256, ck_tile::V7UniformKind::NN>>;
     using Pipeline128 = ck_tile::GemmPipelineV7PrefillTile<Problem128, 128, 256, false>;
     using Epilogue256 =
         ck_tile::GroupedGemmV7UniformStoreEpilogue<DataType, typename Pipeline256::AccTile>;
@@ -541,13 +548,18 @@ struct GroupedGemmV7PackedTailKernel
         const ck_tile::index_t local_256 =
             __builtin_amdgcn_readfirstlane(orig_256 - group_id * tiles_256_per_group);
         const auto& kargs         = descs[group_id].group_karg;
-        const ck_tile::index_t n0 = __builtin_amdgcn_readfirstlane(kargs.N >> 8);
+        // The host restricts fixed K to N = 2048 (eight 256-column tiles).
+        const ck_tile::index_t n0 =
+            FixedK != 0 ? 8 : __builtin_amdgcn_readfirstlane(kargs.N >> 8);
         if(kargs.K == 0 || n0 <= 0)
         {
             return;
         }
         const ck_tile::index_t i_m256 = __builtin_amdgcn_readfirstlane(local_256 / n0);
-        const ck_tile::index_t i_n256 = __builtin_amdgcn_readfirstlane(local_256 - i_m256 * n0);
+        // Rotate each K=512 tile row by one column relative to the previous row.
+        // Both halves of a split tile use the original tile id and the same rotation.
+        const ck_tile::index_t i_n256 = __builtin_amdgcn_readfirstlane(
+            FixedK == 512 ? ((local_256 + i_m256) & 7) : local_256 - i_m256 * n0);
 
         ck_tile::V7UniformTileParams p{};
         p.a_ptr    = kargs.as_ptr[0];
@@ -555,7 +567,7 @@ struct GroupedGemmV7PackedTailKernel
         p.d_ptr    = kargs.e_ptr;
         p.m        = __builtin_amdgcn_readfirstlane(kargs.M);
         p.n        = __builtin_amdgcn_readfirstlane(kargs.N);
-        p.k        = __builtin_amdgcn_readfirstlane(kargs.K);
+        p.k        = FixedK != 0 ? FixedK : __builtin_amdgcn_readfirstlane(kargs.K);
         p.a_stride = __builtin_amdgcn_readfirstlane(kargs.stride_As[0]);
         p.b_stride = __builtin_amdgcn_readfirstlane(kargs.stride_Bs[0]);
         p.d_stride = __builtin_amdgcn_readfirstlane(kargs.stride_E);
@@ -570,8 +582,17 @@ struct GroupedGemmV7PackedTailKernel
         {
             typename Pipeline256::AccTile acc;
             Pipeline256{}.run_tile(p, acc, nullptr);
-            PackedStore<DataType, typename Pipeline256::G, typename Pipeline256::AccTile>::store_tile(p,
-                                                                                              acc);
+            if constexpr(FixedK != 0)
+            {
+                using Store = ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<
+                    typename Pipeline256::G, typename Pipeline256::AccTile>;
+                Store::store_tile(p, acc, nullptr);
+            }
+            else
+            {
+                PackedStore<DataType, typename Pipeline256::G, typename Pipeline256::AccTile>::store_tile(
+                    p, acc);
+            }
         }
         else
         {
@@ -583,9 +604,15 @@ struct GroupedGemmV7PackedTailKernel
     }
 };
 
+// Preserve the generic BF16 and FP16 kernel entry points.
+template <typename DataType>
+struct GroupedGemmV7PackedTailKernel : PackedTailKernel<DataType, 0>
+{
+};
+
 } // namespace
 
-template <typename DataType>
+template <typename DataType, int FixedK = 0>
 static int launch_packed_tail(
     void* args,
     int groups,
@@ -603,7 +630,9 @@ static int launch_packed_tail(
         return -1;
     }
 
-    using Kernel = GroupedGemmV7PackedTailKernel<DataType>;
+    using Kernel = std::conditional_t<FixedK == 0,
+                                      GroupedGemmV7PackedTailKernel<DataType>,
+                                      PackedTailKernel<DataType, FixedK>>;
     const dim3 grid(static_cast<unsigned>(launch_slots));
     const dim3 block(Kernel::BlockSize());
     const auto kernel = ck_tile::make_kernel<512, 1>(
@@ -618,6 +647,24 @@ static int launch_packed_tail(
         total_256_blocks);
     ck_tile::launch_kernel(ck_tile::stream_config{stream}, kernel);
     return 0;
+}
+
+int launch_bf16_nn_short_k(void* args,
+                           int groups,
+                           hipStream_t stream,
+                           ck_tile::index_t tiles_per_group,
+                           ck_tile::index_t head,
+                           ck_tile::index_t total,
+                           std::uint64_t launch_slots,
+                           ck_tile::index_t k)
+{
+    if(k == 512)
+        return launch_packed_tail<ck_tile::bf16_t, 512>(
+            args, groups, stream, tiles_per_group, head, total, launch_slots);
+    if(k == 768)
+        return launch_packed_tail<ck_tile::bf16_t, 768>(
+            args, groups, stream, tiles_per_group, head, total, launch_slots);
+    return -1;
 }
 
 extern "C" int ck_tile_hcu_grouped_gemm_v7_bf16_nn_packed_tail_device_args(

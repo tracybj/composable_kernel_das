@@ -32,7 +32,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 31,gfx936,bf16,bf16,bf16,NN,none,8,32,2048,512,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.01464,36.6715,5014,0.018696,1.277,ok
 32,gfx936,bf16,bf16,bf16,NN,none,8,64,2048,512,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.019312,55.5997,5008,0.019904,1.0307,ok
 33,gfx936,bf16,bf16,bf16,NN,none,8,128,2048,512,1,5009,v7.nn_b.small_m.128x128x16,v7.nn_b.small_m.128x128x16,0.023872,89.9583,5009,0.023904,1.0013,ok
-34,gfx936,bf16,bf16,bf16,NN,none,8,256,2048,512,1,5006,v7.nn_b.uniform_d2l.256x256x16.a_noslc.m01_8,v7.nn_b.uniform_d2l.256x256x16.a_noslc.m01_8,0.03164,135.7449,5006,0.031728,1.0028,ok
+34,gfx936,bf16,bf16,bf16,NN,none,8,256,2048,512,1,5012,v7.nn_b.uniform_d2l.256x256x16.cache_noslc_m01_5,v7.nn_b.uniform_d2l.256x256x16.cache_noslc_m01_5,0.034612,124.089,5006,0.039141,1.1308,ok
 35,gfx936,bf16,bf16,bf16,NN,none,64,2048,2048,512,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,1.219867,225.3343,7070,1.225876,1.0049,ok
 36,gfx936,bf16,bf16,bf16,NN,none,64,4096,2048,512,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,2.39688,229.3631,7070,2.396501,0.9998,ok
 37,gfx936,bf16,bf16,bf16,NN,none,64,8192,2048,512,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,4.614022,238.2979,7070,4.602206,0.9974,ok
@@ -64,7 +64,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 63,gfx936,bf16,bf16,bf16,NN,none,16,32,2048,768,1,6120,v7.nn_b.m32.k32.paired_panels,v7.nn_b.m32.k32.paired_panels,0.043496,37.029,5014,0.045824,1.0535,ok
 64,gfx936,bf16,bf16,bf16,NN,none,16,64,2048,768,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.049824,64.6521,5008,0.049952,1.0026,ok
 65,gfx936,bf16,bf16,bf16,NN,none,16,128,2048,768,1,5009,v7.nn_b.small_m.128x128x16,v7.nn_b.small_m.128x128x16,0.059328,108.5904,5009,0.059408,1.0013,ok
-66,gfx936,bf16,bf16,bf16,NN,none,16,256,2048,768,1,5006,v7.nn_b.uniform_d2l.256x256x16.a_noslc.m01_8,v7.nn_b.uniform_d2l.256x256x16.a_noslc.m01_8,0.075968,169.6096,5006,0.076096,1.0017,ok
+66,gfx936,bf16,bf16,bf16,NN,none,16,256,2048,768,1,5005,v7.nn_b.uniform_d2l.256x256x16.a_noslc,v7.nn_b.uniform_d2l.256x256x16.a_noslc,0.08104,158.9945,5006,0.089456,1.1039,ok
 67,gfx936,bf16,bf16,bf16,NN,none,8,1,2048,768,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.019536,1.2882,5014,0.02256,1.1548,ok
 68,gfx936,bf16,bf16,bf16,NN,none,8,2,2048,768,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.01936,2.5998,5014,0.022904,1.1831,ok
 69,gfx936,bf16,bf16,bf16,NN,none,8,4,2048,768,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.019496,5.1633,5014,0.023112,1.1855,ok
@@ -209,7 +209,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 208,gfx936,bf16,bf16,bf16,NN,none,32,32,4096,1536,1,6120,v7.nn_b.m32.k32.paired_panels,v7.nn_b.m32.k32.paired_panels,0.304465,42.3199,5008,0.321936,1.0574,ok
 209,gfx936,bf16,bf16,bf16,NN,none,32,64,4096,1536,1,6143,v7.nn_b.small_m.k32.fixed,v7.nn_b.small_m.k32.fixed,0.32748,78.6912,5008,0.331152,1.0112,ok
 210,gfx936,bf16,bf16,bf16,NN,none,32,128,4096,1536,1,5016,v7.nn_b.tail256,v7.nn_b.tail256,0.35316,145.9384,6114,0.365376,1.0346,ok
-211,gfx936,bf16,bf16,bf16,NN,none,32,256,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,0.422008,244.259,7070,0.420912,0.9974,ok
+211,gfx936,bf16,bf16,bf16,NN,none,32,256,4096,1536,1,7041,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,0.437097,235.827,7070,0.440515,1.0078,ok
 212,gfx936,bf16,bf16,bf16,NN,none,48,1,4096,1536,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.444392,1.3591,5008,0.443672,0.9984,ok
 213,gfx936,bf16,bf16,bf16,NN,none,48,2,4096,1536,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.439448,2.7488,5008,0.441688,1.0051,ok
 214,gfx936,bf16,bf16,bf16,NN,none,48,4,4096,1536,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.440072,5.4898,5008,0.440152,1.0002,ok
@@ -218,7 +218,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 217,gfx936,bf16,bf16,bf16,NN,none,48,32,4096,1536,1,6120,v7.nn_b.m32.k32.paired_panels,v7.nn_b.m32.k32.paired_panels,0.459898,42.0253,5008,0.471521,1.0253,ok
 218,gfx936,bf16,bf16,bf16,NN,none,48,64,4096,1536,1,6143,v7.nn_b.small_m.k32.fixed,v7.nn_b.small_m.k32.fixed,0.47956,80.6046,5007,0.50548,1.0541,ok
 219,gfx936,bf16,bf16,bf16,NN,none,48,128,4096,1536,1,5016,v7.nn_b.tail256,v7.nn_b.tail256,0.51112,151.255,5018,0.541384,1.0592,ok
-220,gfx936,bf16,bf16,bf16,NN,none,48,256,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,0.6128,252.3154,7070,0.61336,1.0009,ok
+220,gfx936,bf16,bf16,bf16,NN,none,48,256,4096,1536,1,7041,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,0.611428,252.881,7070,0.629889,1.0302,ok
 221,gfx936,bf16,bf16,bf16,NN,none,16,1,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.144768,1.3907,5014,0.157856,1.0904,ok
 222,gfx936,bf16,bf16,bf16,NN,none,16,2,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.14704,2.7384,5014,0.157696,1.0725,ok
 223,gfx936,bf16,bf16,bf16,NN,none,16,4,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.148232,5.4327,5014,0.158776,1.0711,ok
@@ -227,7 +227,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 226,gfx936,bf16,bf16,bf16,NN,none,16,32,4096,1536,1,6120,v7.nn_b.m32.k32.paired_panels,v7.nn_b.m32.k32.paired_panels,0.157632,40.8701,5014,0.16844,1.0686,ok
 227,gfx936,bf16,bf16,bf16,NN,none,16,64,4096,1536,1,6145,v7.nn_b.steady.k32.packed,v7.nn_b.steady.k32.packed,0.174256,73.9424,5008,0.1778,1.0203,ok
 228,gfx936,bf16,bf16,bf16,NN,none,16,128,4096,1536,1,6121,v7.nn_b.m128.k32.four_panels,v7.nn_b.m128.k32.four_panels,0.191136,134.8242,5007,0.196776,1.0295,ok
-229,gfx936,bf16,bf16,bf16,NN,none,16,256,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,0.228232,225.8211,7070,0.229856,1.0071,ok
+229,gfx936,bf16,bf16,bf16,NN,none,16,256,4096,1536,1,7041,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,0.234034,220.223,7070,0.236516,1.0106,ok
 230,gfx936,bf16,bf16,bf16,NN,none,24,1,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.218552,1.3818,5008,0.22268,1.0189,ok
 231,gfx936,bf16,bf16,bf16,NN,none,24,2,4096,1536,1,6123,decode.nn.coop4.fixed_k.packed,decode.nn.coop4.fixed_k.packed,0.22156,2.726,5008,0.222472,1.0041,ok
 232,gfx936,bf16,bf16,bf16,NN,none,24,4,4096,1536,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.223128,5.4138,5008,0.223032,0.9996,ok
@@ -236,7 +236,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 235,gfx936,bf16,bf16,bf16,NN,none,24,32,4096,1536,1,6120,v7.nn_b.m32.k32.paired_panels,v7.nn_b.m32.k32.paired_panels,0.230601,41.9066,5008,0.238776,1.0355,ok
 236,gfx936,bf16,bf16,bf16,NN,none,24,64,4096,1536,1,6143,v7.nn_b.small_m.k32.fixed,v7.nn_b.small_m.k32.fixed,0.24468,78.9904,5008,0.247336,1.0109,ok
 237,gfx936,bf16,bf16,bf16,NN,none,24,128,4096,1536,1,5016,v7.nn_b.tail256,v7.nn_b.tail256,0.25948,148.9699,5018,0.28088,1.0825,ok
-238,gfx936,bf16,bf16,bf16,NN,none,24,256,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,0.307784,251.1808,7070,0.30804,1.0008,ok
+238,gfx936,bf16,bf16,bf16,NN,none,24,256,4096,1536,1,7041,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,0.316432,244.316,7070,0.31843,1.0063,ok
 239,gfx936,bf16,bf16,bf16,NN,none,8,1,4096,1536,1,6153,v7.nn_b.tiles.coop.direct.adaptive,v7.nn_b.tiles.coop.direct.adaptive,0.071376,1.4103,5014,0.07772,1.0889,ok
 240,gfx936,bf16,bf16,bf16,NN,none,8,2,4096,1536,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.071752,2.8059,5014,0.078168,1.0894,ok
 241,gfx936,bf16,bf16,bf16,NN,none,8,4,4096,1536,1,5014,v7.nn_b.small_m.32x128x32.s3,v7.nn_b.small_m.32x128x32.s3,0.078032,5.1601,5014,0.078656,1.008,ok
@@ -245,7 +245,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 244,gfx936,bf16,bf16,bf16,NN,none,8,32,4096,1536,1,6145,v7.nn_b.steady.k32.packed,v7.nn_b.steady.k32.packed,0.0816,39.4758,5014,0.082208,1.0075,ok
 245,gfx936,bf16,bf16,bf16,NN,none,8,64,4096,1536,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.08668,74.3246,5008,0.085608,0.9876,ok
 246,gfx936,bf16,bf16,bf16,NN,none,8,128,4096,1536,1,5016,v7.nn_b.tail256,v7.nn_b.tail256,0.095168,135.3913,6114,0.096504,1.014,ok
-247,gfx936,bf16,bf16,bf16,NN,none,8,256,4096,1536,1,5005,v7.nn_b.uniform_d2l.256x256x16.a_noslc,v7.nn_b.uniform_d2l.256x256x16.a_noslc,0.114304,225.4498,5006,0.113408,0.9922,ok
+247,gfx936,bf16,bf16,bf16,NN,none,8,256,4096,1536,1,7041,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,0.114212,225.631,5006,0.122943,1.0764,ok
 248,gfx936,bf16,bf16,bf16,NN,none,12,1,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.10788,1.3997,5014,0.114792,1.0641,ok
 249,gfx936,bf16,bf16,bf16,NN,none,12,2,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.109168,2.7663,5014,0.1158,1.0608,ok
 250,gfx936,bf16,bf16,bf16,NN,none,12,4,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.10976,5.5027,5014,0.116888,1.0649,ok
@@ -254,7 +254,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 253,gfx936,bf16,bf16,bf16,NN,none,12,32,4096,1536,1,6120,v7.nn_b.m32.k32.paired_panels,v7.nn_b.m32.k32.paired_panels,0.117056,41.2779,5014,0.123056,1.0513,ok
 254,gfx936,bf16,bf16,bf16,NN,none,12,64,4096,1536,1,6145,v7.nn_b.steady.k32.packed,v7.nn_b.steady.k32.packed,0.128168,75.3985,5008,0.12988,1.0134,ok
 255,gfx936,bf16,bf16,bf16,NN,none,12,128,4096,1536,1,6121,v7.nn_b.m128.k32.four_panels,v7.nn_b.m128.k32.four_panels,0.141224,136.8558,5007,0.145032,1.027,ok
-256,gfx936,bf16,bf16,bf16,NN,none,12,256,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,0.171888,224.8832,7070,0.173136,1.0073,ok
+256,gfx936,bf16,bf16,bf16,NN,none,12,256,4096,1536,1,7041,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,0.173992,222.164,7070,0.186327,1.0709,ok
 257,gfx936,bf16,bf16,bf16,NN,none,4,1,4096,1536,1,6153,v7.nn_b.tiles.coop.direct.adaptive,v7.nn_b.tiles.coop.direct.adaptive,0.03564,1.4122,5008,0.03936,1.1044,ok
 258,gfx936,bf16,bf16,bf16,NN,none,4,2,4096,1536,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.035624,2.8257,5008,0.039392,1.1058,ok
 259,gfx936,bf16,bf16,bf16,NN,none,4,4,4096,1536,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.035904,5.6074,5008,0.03912,1.0896,ok
@@ -263,7 +263,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 262,gfx936,bf16,bf16,bf16,NN,none,4,32,4096,1536,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.038504,41.8298,5008,0.041208,1.0702,ok
 263,gfx936,bf16,bf16,bf16,NN,none,4,64,4096,1536,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.042408,75.9581,5008,0.04236,0.9989,ok
 264,gfx936,bf16,bf16,bf16,NN,none,4,128,4096,1536,1,5016,v7.nn_b.tail256,v7.nn_b.tail256,0.048104,133.9276,6114,0.049768,1.0346,ok
-265,gfx936,bf16,bf16,bf16,NN,none,4,256,4096,1536,1,7072,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc.wave_aligned,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc.wave_aligned,0.053992,238.6447,5006,0.05432,1.0061,ok
+265,gfx936,bf16,bf16,bf16,NN,none,4,256,4096,1536,1,7041,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,0.055324,232.8995,5006,0.059915,1.083,ok
 266,gfx936,bf16,bf16,bf16,NN,none,6,1,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.055032,1.3719,6113,0.05712,1.0379,ok
 267,gfx936,bf16,bf16,bf16,NN,none,6,2,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.055632,2.7142,6113,0.057752,1.0381,ok
 268,gfx936,bf16,bf16,bf16,NN,none,6,4,4096,1536,1,6151,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,v7.nn_b.tiles.coop.fixed_m.k1536.slcb,0.056744,5.322,6113,0.058496,1.0309,ok
@@ -272,7 +272,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 271,gfx936,bf16,bf16,bf16,NN,none,6,32,4096,1536,1,6120,v7.nn_b.m32.k32.paired_panels,v7.nn_b.m32.k32.paired_panels,0.062264,38.8013,6113,0.065752,1.056,ok
 272,gfx936,bf16,bf16,bf16,NN,none,6,64,4096,1536,1,6142,v7.nn_b.m64.columns,v7.nn_b.m64.columns,0.067808,71.2575,5015,0.070768,1.0436,ok
 273,gfx936,bf16,bf16,bf16,NN,none,6,128,4096,1536,1,6121,v7.nn_b.m128.k32.four_panels,v7.nn_b.m128.k32.four_panels,0.07852,123.0726,5007,0.08276,1.054,ok
-274,gfx936,bf16,bf16,bf16,NN,none,6,256,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,0.102848,187.9216,5006,0.107176,1.0421,ok
+274,gfx936,bf16,bf16,bf16,NN,none,6,256,4096,1536,1,7041,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,v7.nn_b.uniform_d2l.256x256x16.swizzle.noslc,0.108228,178.5795,5006,0.113996,1.0533,ok
 275,gfx936,bf16,bf16,bf16,NN,none,32,2048,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,2.526512,326.3922,7070,2.526944,1.0002,ok
 276,gfx936,bf16,bf16,bf16,NN,none,32,4096,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,4.952567,333.0126,7070,4.951808,0.9998,ok
 277,gfx936,bf16,bf16,bf16,NN,none,32,8192,4096,1536,1,7070,v7.nn_b.uniform_d2l.256x256x16.packed_tail,v7.nn_b.uniform_d2l.256x256x16.packed_tail,9.806638,336.3573,7070,9.807272,1.0001,ok
@@ -628,7 +628,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 627,gfx936,bf16,bf16,bf16,NN,none,16,16,1024,2048,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.055304,19.4153,5008,0.055248,0.999,ok
 628,gfx936,bf16,bf16,bf16,NN,none,16,32,1024,2048,1,5014,v7.nn_b.small_m.32x128x32.s3,v7.nn_b.small_m.32x128x32.s3,0.057792,37.1589,5014,0.057768,0.9996,ok
 629,gfx936,bf16,bf16,bf16,NN,none,16,64,1024,2048,1,5015,v7.nn_b.small_m.64x128x32.pgr4,v7.nn_b.small_m.64x128x32.pgr4,0.061608,69.7146,5008,0.062008,1.0065,ok
-630,gfx936,bf16,bf16,bf16,NN,none,16,128,1024,2048,1,6114,v7.nn_b.small_m.128x256x16.w8,v7.nn_b.small_m.128x256x16.w8,0.071592,119.9846,5018,0.071528,0.9991,ok
+630,gfx936,bf16,bf16,bf16,NN,none,16,128,1024,2048,1,5018,v7.nn_b.small_m.128x128x16.pgr4,v7.nn_b.small_m.128x128x16.pgr4,0.071896,119.4775,5018,0.071896,1.0,ok
 631,gfx936,bf16,bf16,bf16,NN,none,8,1,1024,2048,1,6113,decode.nn.coop.k32.d4.slcb,decode.nn.coop.k32.d4.slcb,0.027552,1.2179,5015,0.02788,1.0119,ok
 632,gfx936,bf16,bf16,bf16,NN,none,8,2,1024,2048,1,6113,decode.nn.coop.k32.d4.slcb,decode.nn.coop.k32.d4.slcb,0.028032,2.394,5015,0.028168,1.0049,ok
 633,gfx936,bf16,bf16,bf16,NN,none,8,4,1024,2048,1,6113,decode.nn.coop.k32.d4.slcb,decode.nn.coop.k32.d4.slcb,0.028176,4.7635,5015,0.028232,1.002,ok
@@ -669,7 +669,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 668,gfx936,bf16,bf16,bf16,NN,none,16,32,1536,2048,1,5015,v7.nn_b.small_m.64x128x32.pgr4,v7.nn_b.small_m.64x128x32.pgr4,0.090192,35.7152,5014,0.09148,1.0143,ok
 669,gfx936,bf16,bf16,bf16,NN,none,16,64,1536,2048,1,5015,v7.nn_b.small_m.64x128x32.pgr4,v7.nn_b.small_m.64x128x32.pgr4,0.092432,69.6994,5015,0.09272,1.0031,ok
 670,gfx936,bf16,bf16,bf16,NN,none,16,128,1536,2048,1,5019,v7.nn_b.small_m.128x128x32,v7.nn_b.small_m.128x128x32,0.10668,120.781,5019,0.106712,1.0003,ok
-671,gfx936,bf16,bf16,bf16,NN,none,16,256,1536,2048,1,5012,v7.nn_b.uniform_d2l.256x256x16.cache_noslc_m01_5,v7.nn_b.uniform_d2l.256x256x16.cache_noslc_m01_5,0.146272,176.1774,5006,0.146152,0.9992,ok
+671,gfx936,bf16,bf16,bf16,NN,none,16,256,1536,2048,1,5016,v7.nn_b.tail256,v7.nn_b.tail256,0.147012,175.29,5006,0.150687,1.025,ok
 672,gfx936,bf16,bf16,bf16,NN,none,8,1,1536,2048,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.040216,1.2515,5014,0.040728,1.0127,ok
 673,gfx936,bf16,bf16,bf16,NN,none,8,2,1536,2048,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.040584,2.4804,5014,0.040816,1.0057,ok
 674,gfx936,bf16,bf16,bf16,NN,none,8,4,1536,2048,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.040504,4.9705,5014,0.04128,1.0192,ok
@@ -874,7 +874,7 @@ case_id,arch,a_dtype,b_dtype,c_dtype,layout,quant_mode,groups,m,n,k,uniform_dens
 873,gfx936,bf16,bf16,bf16,NN,none,12,32,3072,4096,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.225832,42.7914,5015,0.24312,1.0766,ok
 874,gfx936,bf16,bf16,bf16,NN,none,12,64,3072,4096,1,5008,v7.nn_b.small_m.64x128x32,v7.nn_b.small_m.64x128x32,0.23232,83.1928,5006,0.23976,1.032,ok
 875,gfx936,bf16,bf16,bf16,NN,none,12,128,3072,4096,1,6114,v7.nn_b.small_m.128x256x16.w8,v7.nn_b.small_m.128x256x16.w8,0.246176,157.0206,5006,0.24852,1.0095,ok
-876,gfx936,bf16,bf16,bf16,NN,none,12,256,3072,4096,1,5006,v7.nn_b.uniform_d2l.256x256x16.a_noslc.m01_8,v7.nn_b.uniform_d2l.256x256x16.a_noslc.m01_8,0.26716,289.3749,5005,0.266712,0.9983,ok
+876,gfx936,bf16,bf16,bf16,NN,none,12,256,3072,4096,1,5005,v7.nn_b.uniform_d2l.256x256x16.a_noslc,v7.nn_b.uniform_d2l.256x256x16.a_noslc,0.271296,284.9635,5005,0.271296,1.0,ok
 877,gfx936,bf16,bf16,bf16,NN,none,4,1,3072,4096,1,6153,v7.nn_b.tiles.coop.direct.adaptive,v7.nn_b.tiles.coop.direct.adaptive,0.074648,1.3485,5014,0.078072,1.0459,ok
 878,gfx936,bf16,bf16,bf16,NN,none,4,2,3072,4096,1,5014,v7.nn_b.small_m.32x128x32.s3,v7.nn_b.small_m.32x128x32.s3,0.07736,2.6025,5014,0.078528,1.0151,ok
 879,gfx936,bf16,bf16,bf16,NN,none,4,4,3072,4096,1,6146,decode.nn.coop.k32.slcab.packed,decode.nn.coop.k32.slcab.packed,0.075064,5.3641,5014,0.078696,1.0484,ok

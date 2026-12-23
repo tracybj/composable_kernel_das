@@ -12,6 +12,11 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wold-style-cast"
 namespace ck_tile {
+// Only the dense K=4096 launch with transposed output opts into this schedule.
+struct V7TransposeK4096
+{
+};
+
 template <typename Problem, V7UniformKind kKind>
 struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7UniformGeometry, V7UniformAccTile>
 {
@@ -145,6 +150,80 @@ struct Bf16NNScheduleV7CacheNoSlc : Bf16NNMatrixPipelineTraits<Problem, V7Unifor
         {
             v7u::wait_all_warp_arrived();
         }
+    }
+
+    // Reversing the MMAC operands makes adjacent lanes own adjacent columns.
+    // The transposed epilogue then stores directly, without reusing the LDS ring.
+    template <int First, int Last, int Bank>
+    CK_TILE_DEVICE static void accumulate_columns(AccTile& acc, const AOpBank& a, const BOpBank& b)
+    {
+#pragma unroll
+        for(int i = First; i < Last; ++i)
+        {
+            const int m = i / G::kNTilesPerWave;
+            const int n = i % G::kNTilesPerWave;
+            acc.v[i] = v7u::mmac_w16<ADataType>(b[Bank][n], a[Bank][m], acc.v[i]);
+        }
+    }
+
+    // Remaining includes this stage. A full cycle always has at least six
+    // stages left, so its instructions need no run-time bounds tests.
+    template <int Pos, bool ComputeFirst, int Remaining = 6>
+    CK_TILE_DEVICE static void long_step(
+        Addr& s, AccTile& acc, AOpBank& a, BOpBank& b, int kt)
+    {
+        constexpr int split = ComputeFirst ? 24 : 0;
+        constexpr int bank  = Pos % G::kOpRing;
+        if constexpr(ComputeFirst)
+            accumulate_columns<0, split, bank>(acc, a, b);
+        if constexpr(Remaining > G::kPrefetchDist)
+        {
+            constexpr uint32_t slot =
+                ((Pos + G::kPrefetchDist) % G::kNumStages) * G::kLdsBytesPerStage;
+            const uint32_t k = static_cast<uint32_t>((kt + G::kPrefetchDist) * G::kStageK);
+            v7u::buffer_load_dwordx4_idxen_lds(
+                s.a_rsrc, s.a_pair, k * 2u, s.m0_a_base + slot);
+            v7u::buffer_load_dwordx4_offen_lds(
+                s.b_rsrc, s.b_vaddr, k * static_cast<uint32_t>(s.b_stride_bytes), s.m0_b_base + slot);
+        }
+        if constexpr(Remaining > 2)
+        {
+            constexpr uint32_t slot = ((Pos + 2) % G::kNumStages) * G::kLdsBytesPerStage;
+            constexpr int next = (Pos + 2) % G::kOpRing;
+            v7u::ds_read_m32x16_x8<slot>(s.b_rb, b[next]);
+            v7u::ds_read_b64_x4<slot>(s.a_rd, a[next][0], a[next][1], a[next][2], a[next][3]);
+        }
+        accumulate_columns<split, G::kMmacPerStage, bank>(acc, a, b);
+
+        // Finish the LDS reads before the next stage reuses that slot.
+        // With no more prefetches, retire the remaining pairs of A/B loads.
+        if constexpr(Remaining > 2)
+            v7u::wait_lds_data_arrived<false>(0);
+        if constexpr(Remaining >= 4)
+            v7u::wait_all_buffer_data_arrived<false>(Remaining > 5 ? 4 : 2 * (Remaining - 4));
+        if constexpr(Remaining > 2 && !(Remaining > 5 && Pos == G::kPhaseCycle - 1))
+            v7u::wait_all_warp_arrived();
+    }
+
+    template <bool ComputeFirst>
+    CK_TILE_DEVICE static void long_loop(Addr& s, AccTile& acc, AOpBank& a, BOpBank& b)
+    {
+        static_assert(kKind == V7UniformKind::NN && G::kStageK == 16 &&
+                      G::kPhaseCycle == 12 && G::kPrefetchDist == 5);
+        constexpr int stages = 4096 / G::kStageK;
+        constexpr int body   = (stages - G::kPrefetchDist) / G::kPhaseCycle * G::kPhaseCycle;
+#pragma unroll 1
+        for(int kt = 0; kt < body; kt += G::kPhaseCycle)
+        {
+            static_for<0, G::kPhaseCycle, 1>{}([&](auto pos) {
+                long_step<pos, ComputeFirst>(s, acc, a, b, kt + pos);
+            });
+            v7u::wait_all_warp_arrived();
+        }
+        static_for<0, stages - body, 1>{}([&](auto pos) {
+            long_step<pos % G::kPhaseCycle, ComputeFirst, stages - body - pos>(
+                s, acc, a, b, body + pos);
+        });
     }
 
     CK_TILE_DEVICE static void run_tile(const V7UniformTileParams& p, AccTile& acc, void* smem);
@@ -351,6 +430,15 @@ CK_TILE_DEVICE void Bf16NNScheduleV7CacheNoSlc<Problem, kKind>::run_tile(
             buffer_load_dwordx4_offen_lds(S.a_rsrc, S.a_vaddr, so_a, S.m0_a_base + kPreSlot);
             buffer_load_dwordx4_offen_lds(S.b_rsrc, S.b_vaddr, so_b, S.m0_b_base + kPreSlot);
         }
+    }
+
+    if constexpr(std::is_base_of_v<V7TransposeK4096, Problem>)
+    {
+        if(S.wid < G::kWaveGroup)
+            long_loop<true>(S, acc, a_bank, b_bank);
+        else
+            long_loop<false>(S, acc, a_bank, b_bank);
+        return;
     }
 
     // The k loop. One divergent branch for the whole kernel (not per step): the
@@ -1177,6 +1265,12 @@ struct GroupedGemmV7WaspNnStoreEpilogue
             return;
         }
 
+        if constexpr(std::is_same_v<Element_O, bf16_t>)
+        {
+            if(!bf16_wave_has_nan<G::kMTilesPerWave * G::kNTilesPerWave>(acc))
+                return store_no_nan(p, acc, tid, wid);
+        }
+
         Element_O* d_out       = reinterpret_cast<Element_O*>(p.d_ptr);
         const index_t d_stride = p.d_stride;
         const int lane         = tid & 63;
@@ -1204,6 +1298,73 @@ struct GroupedGemmV7WaspNnStoreEpilogue
                                           (((byte >> 4) ^ row_xor) << 4) + (byte & 15u);
                     const Element_O val = v7u_epi_detail::fp32_to<Element_O>(acc.v[idx][c]);
                     const uint16_t bits = *reinterpret_cast<const uint16_t*>(&val);
+                    asm volatile("ds_write_b16 %0, %1" ::"v"(addr), "v"((uint32_t)bits) : "memory");
+                }
+            }
+            wait_lgkmcnt0();
+
+            constexpr int kJ = kSliceB / 64 / 16;   // 8 reads per lane (4 rows x 512 B per pass)
+            u32x4 vj[kJ];
+#pragma unroll
+            for(int j = 0; j < kJ; ++j)
+            {
+                const uint32_t t    = (uint32_t)lane + 64u * (uint32_t)j;
+                const uint32_t r_in = t / (uint32_t)kUnits;
+                const uint32_t u    = t % (uint32_t)kUnits;
+                const uint32_t addr =
+                    epi_base + r_in * (uint32_t)kRowB + ((u ^ (r_in & 7u)) << 4);
+                asm volatile("ds_read_b128 %0, %1" : "=v"(vj[j]) : "v"(addr) : "memory");
+            }
+            wait_lgkmcnt0();
+#pragma unroll
+            for(int j = 0; j < kJ; ++j)
+            {
+                const uint32_t t    = (uint32_t)lane + 64u * (uint32_t)j;
+                const uint32_t r_in = t / (uint32_t)kUnits;
+                const uint32_t u    = t % (uint32_t)kUnits;
+                const index_t row   = p.m_start + wave_m_start + mF * 16 + (index_t)r_in;
+                if(row < p.m)
+                {
+                    const index_t col0 = p.n_start + (index_t)u * (16 / kE);
+                    *reinterpret_cast<u32x4*>(&d_out[row * d_stride + col0]) = vj[j];
+                }
+            }
+        }
+    }
+
+private:
+    CK_TILE_DEVICE static void store_no_nan(const V7UniformTileParams& p,
+                                            const AccTile& acc,
+                                            int tid,
+                                            int wid)
+    {
+        using namespace v7_wasp_nn_detail;
+        bf16_t* d_out          = static_cast<bf16_t*>(p.d_ptr);
+        const index_t d_stride = p.d_stride;
+        const int lane         = tid & 63;
+        const int wave_m_start = wid * (int)G::kWaveTileM;
+
+        wait_vmcnt0();
+
+        const uint32_t epi_base = (uint32_t)(wid * kSliceB);
+        const uint32_t row_q    = (uint32_t)(lane & 15);
+        const uint32_t row_xor  = (uint32_t)(lane & 7);
+        const uint32_t col_q    = (uint32_t)(lane >> 4);
+
+#pragma unroll
+        for(index_t mF = 0; mF < G::kMTilesPerWave; ++mF)
+        {
+#pragma unroll
+            for(index_t nF = 0; nF < G::kNTilesPerWave; ++nF)
+            {
+                const index_t idx = mF * G::kNTilesPerWave + nF;
+#pragma unroll
+                for(int c = 0; c < 4; ++c)
+                {
+                    const uint32_t byte = (col_q + (uint32_t)(nF * 16 + 4 * c)) * (uint32_t)kE;
+                    const uint32_t addr = epi_base + row_q * (uint32_t)kRowB +
+                                          (((byte >> 4) ^ row_xor) << 4) + (byte & 15u);
+                    const uint16_t bits = f32_to_bf16_rne(acc.v[idx][c]);
                     asm volatile("ds_write_b16 %0, %1" ::"v"(addr), "v"((uint32_t)bits) : "memory");
                 }
             }

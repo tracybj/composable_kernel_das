@@ -6,6 +6,7 @@
 #pragma once
 
 #include "ck_tile/ops/group_gemm/dispatch/w16a16_nn_v7_uniform_launch.hpp"
+#include "ck_tile/ops/group_gemm/epilogue/w16a16_nn_decode_packed_epilogue.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_swizzle_policy.hpp"
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
 #include "ck_tile/ops/group_gemm/pipeline/w16a16_nn_v7_tile_pipeline.hpp"
@@ -150,8 +151,11 @@ inline int launch(const void* kargs_dev,
         NoSlc,
         ck_tile::GemmPipelineV7CacheNoSlc<Problem, ck_tile::V7UniformKind::NN>,
         ck_tile::GemmPipelineV7Uniform<Problem, Config::Pipeline == CK_TILE_PIPELINE_COMPUTE_V8 ? ck_tile::V7UniformKind::TN : ck_tile::V7UniformKind::NN>>;
-    using Epilogue =
-        ck_tile::GroupedGemmV7UniformStoreEpilogue<DataType, typename Pipeline::AccTile>;
+    using Epilogue = std::conditional_t<
+        NoSlc && std::is_same_v<DataType, ck_tile::bf16_t>,
+        ck_tile::GroupedGemmV7DecodePackedBf16Epilogue<ck_tile::V7UniformGeometry,
+                                                     typename Pipeline::AccTile>,
+        ck_tile::GroupedGemmV7UniformStoreEpilogue<DataType, typename Pipeline::AccTile>>;
     using Partitioner = ck_tile::GemmSpatiallyLocalTilePartitioner<Shape, 1, 1>;
     using Kernel =
         GroupedGemmV7SwizzleKernel<ck_tile::GroupedGemmKernel<Partitioner, Pipeline, Epilogue>>;

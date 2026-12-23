@@ -1209,7 +1209,10 @@ struct M128K32Store : GroupedGemmV7DecodePackedBf16Epilogue<G, Acc>
             __builtin_amdgcn_sched_barrier(0);
             asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n\ts_barrier\n" ::: "memory");
             __builtin_amdgcn_sched_barrier(0);
-            Packed::store_tile(p, acc, smem);
+            if(bf16_wave_has_nan<G::kMTilesPerWave * G::kNTilesPerWave>(acc))
+                Packed::store_tile(p, acc, smem);
+            else
+                Packed::template store_tile<false, false>(p, acc, smem);
             return;
         }
 
