@@ -254,9 +254,10 @@ struct Options
     os << "用法: " << program << " [选项]\n"
        << "  --m=<int> --n=<int> --k=<int> --groups=<int>\n"
        << "  --group-lengths=2102,2120,... --variable-capacity=65536\n"
-       << "  --dtype=fp16|bf16|int8 --layout=NT|NN|TN\n"
+       << "  --dtype=fp16|bf16|int8|w4a8 --layout=NT|NN|TN\n"
        << "  --backend=ck|blas|both\n"
        << "  INT8: --layout=NN|NT --output-dtype=bf16|fp16 --scale=rowcol --backend=ck\n"
+       << "  W4A8: --layout=NT    --output-dtype=bf16|fp16 --scale=rowcol --backend=ck\n"
        << "  INT8 与 BLASLt 的对比请使用 tile_example_grouped_gemm_benchmark。\n"
        << "  --blas-root=/path/to/hipblaslt-install\n"
        << "  --blas-lib=/path/to/libhipblaslt.so|libhipblas.so\n"
@@ -419,28 +420,32 @@ Options parse_options(int argc, char* argv[])
         throw std::runtime_error("M/N/K/group count 必须为正数");
     if((options.time && options.samples <= 0) || options.correctness_repeats <= 0)
         throw std::runtime_error("计时开启时 samples、所有模式下 correctness-repeats 必须为正数");
-    if(options.dtype != "fp16" && options.dtype != "bf16" && options.dtype != "int8")
-        throw std::runtime_error("dtype 只支持 fp16、bf16 或 int8");
+    if(options.dtype != "fp16" && options.dtype != "bf16" && options.dtype != "int8" &&
+       options.dtype != "w4a8")
+        throw std::runtime_error("dtype 只支持 fp16、bf16、int8 或 w4a8");
+    const bool is_quant = options.dtype == "int8" || options.dtype == "w4a8";
     if(options.backend.empty())
-        options.backend = options.dtype == "int8" ? "ck" : "both";
-    if(options.dtype == "int8")
+        options.backend = is_quant ? "ck" : "both";
+    if(is_quant)
     {
+        if(options.dtype == "w4a8" && options.layout != "NT")
+            throw std::runtime_error("W4A8 只支持 NT layout");
         if(options.layout != "NN" && options.layout != "NT")
             throw std::runtime_error("INT8 只支持 NN 或 NT layout");
         if(options.backend != "ck")
             throw std::runtime_error(
-                "INT8 请选择 --backend=ck；BLASLt 对比请使用 tile_example_grouped_gemm_benchmark");
+                "量化 GEMM 请选择 --backend=ck；BLASLt 对比请使用 tile_example_grouped_gemm_benchmark");
         if(options.output_dtype.empty())
             options.output_dtype = "bf16";
         std::transform(options.output_dtype.begin(), options.output_dtype.end(),
                        options.output_dtype.begin(), lower);
         if(options.output_dtype != "bf16" && options.output_dtype != "fp16")
-            throw std::runtime_error("INT8 --output-dtype 只支持 bf16 或 fp16");
+            throw std::runtime_error("量化 GEMM --output-dtype 只支持 bf16 或 fp16");
         if(!options.scale.empty() && options.scale != "rowcol")
-            throw std::runtime_error("INT8 --scale 只支持 rowcol");
+            throw std::runtime_error("量化 GEMM --scale 只支持 rowcol");
     }
     else if(!options.output_dtype.empty() || !options.scale.empty())
-        throw std::runtime_error("--output-dtype 与 --scale 用于 INT8 输入");
+        throw std::runtime_error("--output-dtype 与 --scale 用于 INT8/W4A8 输入");
     if(options.layout != "NT" && options.layout != "NN" && options.layout != "TN")
         throw std::runtime_error("layout 只支持 NT、NN 或 TN");
     if(options.backend != "ck" && options.backend != "blas" && options.backend != "both")
@@ -668,7 +673,7 @@ void initialize_inputs(const Options& options,
 // 关键流程 4：和 Primus 一样，在 GPU 上构造 GemmTransKernelArg 数组。
 // selector 若声明 C_TRANSPOSED_VIEW contract，则将 TN 问题改写成 C^T=B^T*A，
 // 仅交换 descriptor 解释，不移动 A/B/C 的物理数据。
-template <typename T, typename Output = T>
+template <typename T, typename Output = T, bool IsW4a8 = false>
 __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
                                   const T* a,
                                   const T* b,
@@ -696,9 +701,11 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
     const int k = variable_k ? static_cast<int>(length) : common_k;
     const std::size_t a_offset = static_cast<std::size_t>(offset) *
                                  (variable_k ? common_m : common_k);
+    const std::size_t packed_k = IsW4a8 ? static_cast<std::size_t>(common_k + 1) / 2
+                                        : static_cast<std::size_t>(common_k);
     const std::size_t b_offset = variable_k
                                      ? static_cast<std::size_t>(offset) * n
-                                     : static_cast<std::size_t>(group) * common_k * n;
+                                     : static_cast<std::size_t>(group) * packed_k * n;
     const std::size_t c_offset = variable_k
                                      ? static_cast<std::size_t>(group) * common_m * n
                                      : static_cast<std::size_t>(offset) * n;
@@ -741,7 +748,7 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
     karg.N                                                    = n;
     karg.K                                                    = k;
     karg.stride_As[0]                                         = a_col ? common_m : common_k;
-    karg.stride_Bs[0]                                         = b_col ? k : n;
+    karg.stride_Bs[0]                                         = b_col ? (IsW4a8 ? static_cast<int>(packed_k) : k) : n;
     karg.stride_E                                             = n;
     karg.k_batch                                              = 1;
 }
@@ -1747,19 +1754,21 @@ void check_int8_api(int status, const char* operation)
         throw std::runtime_error(std::string(operation) + ", status=" + std::to_string(status));
 }
 
-template <typename Output>
+template <typename Output, bool IsW4a8 = false>
 int run_int8(const Options& options)
 {
     const GroupPlan plan = make_group_plan(options);
     const auto max_m     = *std::max_element(plan.lengths.begin(), plan.lengths.end());
     if(max_m > std::numeric_limits<std::int32_t>::max())
         throw std::runtime_error("INT8 每组 M 超出 device-args 范围");
+    const int packed_k = (options.k + 1) / 2;
 
     ck_tile_hcu_grouped_gemm_problem_v2 problem{};
     problem.struct_size = sizeof(problem);
     problem.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
     problem.a_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
-    problem.b_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
+    problem.b_data_type = IsW4a8 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT4_V2
+                                 : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INT8_V2;
     problem.c_data_type = std::is_same_v<Output, ck_tile::half_t>
                               ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2
                               : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2;
@@ -1782,7 +1791,7 @@ int run_int8(const Options& options)
     problem.k            = common_dimension(options.k);
     problem.max_m        = static_cast<std::int32_t>(max_m);
     problem.max_stride_a = options.k;
-    problem.max_stride_b = options.layout == "NT" ? options.k : options.n;
+    problem.max_stride_b = IsW4a8 ? packed_k : (options.layout == "NT" ? options.k : options.n);
     problem.max_stride_c = options.n;
 
     ck_tile_hcu_grouped_gemm_selection_v2 selection{};
@@ -1801,6 +1810,34 @@ int run_int8(const Options& options)
 
     std::vector<std::int8_t> host_a, host_b;
     initialize_inputs(options, plan, host_a, host_b);
+    std::vector<std::uint8_t> packed_b;
+    if constexpr(IsW4a8)
+    {
+        packed_b.assign(static_cast<std::size_t>(options.group_count) * options.n * packed_k,
+                        static_cast<std::uint8_t>(0xffu));
+        for(int group = 0; group < options.group_count; ++group)
+        {
+            const std::size_t src_base = static_cast<std::size_t>(group) * options.k * options.n;
+            const std::size_t dst_base = static_cast<std::size_t>(group) * options.n * packed_k;
+            for(int col = 0; col < options.n; ++col)
+                for(int kp = 0; kp < packed_k; ++kp)
+                {
+                    const int k0 = 2 * kp;
+                    const int k1 = k0 + 1;
+                    const auto n0 =
+                        static_cast<std::uint8_t>(host_b[src_base + static_cast<std::size_t>(col) * options.k + k0]) &
+                        0x0Fu;
+                    const auto n1 =
+                        k1 < options.k
+                            ? static_cast<std::uint8_t>(
+                                  host_b[src_base + static_cast<std::size_t>(col) * options.k + k1]) &
+                                  0x0Fu
+                            : 0x0Fu;
+                    packed_b[dst_base + static_cast<std::size_t>(col) * packed_k + kp] =
+                        static_cast<std::uint8_t>((n0 << 4) | n1);
+                }
+        }
+    }
     // Dyadic and nonuniform scales exercise both token and channel indexing.
     std::vector<float> a_scales(plan.effective_length);
     std::vector<float> b_scales(static_cast<std::size_t>(options.group_count) * options.n);
@@ -1817,7 +1854,7 @@ int run_int8(const Options& options)
                                       ? sizeof(ck_tile_hcu_grouped_gemm_int8_scale_v2)
                                       : sizeof(ck_tile_hcu_grouped_gemm_scales_v2);
     ck_tile::DeviceMem device_a(host_a.size());
-    ck_tile::DeviceMem device_b(host_b.size());
+    ck_tile::DeviceMem device_b(IsW4a8 ? packed_b.size() : host_b.size());
     ck_tile::DeviceMem device_ck(host_ck.size() * sizeof(Output));
     ck_tile::DeviceMem device_args(groups * sizeof(ck_tile::GemmTransKernelArg));
     ck_tile::DeviceMem device_scales(groups * scale_entry_size);
@@ -1829,7 +1866,8 @@ int run_int8(const Options& options)
                                ? std::make_unique<ck_tile::DeviceMem>(workspace_bytes)
                                : nullptr;
     device_a.ToDevice(host_a.data());
-    device_b.ToDevice(host_b.data());
+    device_b.ToDevice(IsW4a8 ? static_cast<const void*>(packed_b.data())
+                             : static_cast<const void*>(host_b.data()));
     device_a_scales.ToDevice(a_scales.data());
     device_b_scales.ToDevice(b_scales.data());
     device_lengths.ToDevice(plan.lengths.data());
@@ -1842,7 +1880,7 @@ int run_int8(const Options& options)
     auto build_args = [&] {
         constexpr int threads = 256;
         const int blocks      = (options.group_count + threads - 1) / threads;
-        build_device_args<std::int8_t, Output><<<blocks, threads, 0, stream>>>(
+        build_device_args<std::int8_t, Output, IsW4a8><<<blocks, threads, 0, stream>>>(
             static_cast<ck_tile::GemmTransKernelArg*>(device_args.GetDeviceBuffer()),
             static_cast<const std::int8_t*>(device_a.GetDeviceBuffer()),
             static_cast<const std::int8_t*>(device_b.GetDeviceBuffer()),
@@ -1881,7 +1919,8 @@ int run_int8(const Options& options)
         build_args();
 
     std::cout << "CONFIG arch=" << ck_tile::get_device_name()
-              << " dtype=int8 layout=" << options.layout << " output_dtype=" << options.output_dtype
+              << " dtype=" << (IsW4a8 ? "w4a8" : "int8")
+              << " layout=" << options.layout << " output_dtype=" << options.output_dtype
               << " scale=rowcol groups=" << options.group_count << " m=" << options.m
               << " n=" << options.n << " k=" << options.k
               << " variable_axis=" << (plan.variable_m ? "M" : "none")
@@ -1955,8 +1994,11 @@ int main(int argc, char* argv[])
     {
         const Options options = parse_options(argc, argv);
         if(options.dtype == "int8")
-            return options.output_dtype == "fp16" ? run_int8<ck_tile::half_t>(options)
-                                                  : run_int8<ck_tile::bf16_t>(options);
+            return options.output_dtype == "fp16" ? run_int8<ck_tile::half_t, false>(options)
+                                                  : run_int8<ck_tile::bf16_t, false>(options);
+        if(options.dtype == "w4a8")
+            return options.output_dtype == "fp16" ? run_int8<ck_tile::half_t, true>(options)
+                                                  : run_int8<ck_tile::bf16_t, true>(options);
         if(options.dtype == "fp16")
             return run<ck_tile::half_t>(options);
         return run<ck_tile::bf16_t>(options);

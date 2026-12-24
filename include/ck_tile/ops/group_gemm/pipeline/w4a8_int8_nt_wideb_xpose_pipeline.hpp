@@ -1,0 +1,1141 @@
+// Copyright (c) 2026 Hygon Info Technologies Ltd.
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "ck_tile/ops/group_gemm/epilogue/w4a8_int8_nt_epilogue.hpp"
+
+namespace ck_tile {
+
+/// Wide raw-NT B pipeline (4r x 256B at BK=512 or 8r x 128B at BK=256) with
+/// per-warp in-place LDS transpose into MMAC B operand layout.
+///
+/// BOverlapMode:
+///   0 = unbuffered B
+///   1 = double-buffered PingPongB
+///   2 = race-free FullOverlapB (A[1..] in VGPRs before B[next])
+///   3 = InPlaceB_g (reuse dead b_buf[*][0..3] slots during sub=1..3)
+///   4 = AliasA1-compatible overlap for KSub == 2 (and FullOverlap-style for KSub > 2)
+///   5 = single A LDS stage reused for wave-local B transpose
+///
+/// XposeOpt bits:
+///   bit 0 (1)  = HalfXpose
+///   bit 1 (2)  = AliasA1
+///   bit 3 (8)  = RevG
+///   bit 4 (16) = HighPrioCompute
+///   bit 5 (32) = BatchN16Xpose
+template <typename C,
+          int BM,
+          int WavesN,
+          int KParts,
+          int N16Tiles,
+          int BK,
+          int SubK,
+          bool MaskRows,
+          bool AllowPackedTail,
+          bool MaskNTail,
+          int BOverlapMode,
+          int XposeOpt       = 0,
+          int SchedMode      = 0,
+          int EarlyBChunks   = 0,
+          bool SwizzleABytes = false>
+CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
+                                         const W4a8ScaleArgs* scales,
+                                         int n,
+                                         int k)
+{
+    using namespace grouped_int8_nt_wasp_core_detail;
+    const auto& arg = args[blockIdx.z].group_karg;
+    if(arg.M <= 0 || arg.N != n || arg.K != k)
+        return;
+
+    constexpr int BlockWaves    = WavesN * KParts;
+    constexpr int BN            = WavesN * 16 * N16Tiles;
+    constexpr int MIters        = BM / 16;
+    constexpr int KSub          = BK / SubK;
+    constexpr int SubK128       = SubK / 128;
+    constexpr int K128Steps     = BK / 128;
+    constexpr int PackedBK      = BK / 2;
+    constexpr int BColsPerLoad  = PackedBK / 16;
+    constexpr int BRowsPerLoad  = 64 / BColsPerLoad;
+    constexpr int ChunksPerN16  = K128Steps;
+    constexpr int AColsPerLoad  = SubK / 16;
+    constexpr int ARowsPerLoad  = 64 / AColsPerLoad;
+    constexpr int ALoadsTotal   = (BM * SubK) / 1024;
+    constexpr int ALoadsPerWave = ALoadsTotal >= WavesN ? ALoadsTotal / WavesN : 1;
+
+    static_assert(BM % 16 == 0 && N16Tiles >= 1);
+    static_assert(BK == 256 || BK == 512);
+    static_assert(SubK == 128 || SubK == 256);
+    static_assert(BK % SubK == 0 && KSub >= 2 && (KSub % 2 == 0));
+    static_assert((BM * SubK) % 1024 == 0 && (ALoadsTotal < WavesN || ALoadsTotal % WavesN == 0));
+    static_assert(BOverlapMode != 3 || (BK == 512 && SubK == 128 && ChunksPerN16 == 4));
+
+    const int mb      = int(blockIdx.y) * BM;
+    const int n_tiles = (n - 1) / BN + 1;
+    const int nb_idx  = ((XposeOpt & 8) != 0 && (blockIdx.z & 1) != 0) ? (n_tiles - 1 - int(blockIdx.x))
+                                                                       : int(blockIdx.x);
+    const int nb      = nb_idx * BN;
+    if(mb >= arg.M || nb >= n)
+        return;
+
+    const auto a_alignment = reinterpret_cast<uintptr_t>(arg.as_ptr[0]) | uint32_t(arg.stride_As[0]);
+    const auto b_alignment = reinterpret_cast<uintptr_t>(arg.bs_ptr[0]) | uint32_t(arg.stride_Bs[0]);
+    const auto c_alignment =
+        reinterpret_cast<uintptr_t>(arg.e_ptr) | (uint64_t{uint32_t(arg.stride_E)} * 2);
+    if((a_alignment & 15u) != 0 || (b_alignment & 7u) != 0 || (c_alignment & 7u) != 0 ||
+       (!MaskRows && arg.M % BM != 0) || (!MaskNTail && n % BN != 0) ||
+       (!AllowPackedTail && k % BK != 0) || (AllowPackedTail && k % 16 != 0))
+    {
+        constexpr int FallbackM = W4a8Mmac::kM;
+        constexpr int FallbackN = 2 * W4a8Mmac::kN;
+        const int tiles_m       = (min(BM, arg.M - mb) - 1) / FallbackM + 1;
+        const int tiles_n       = (min(BN, n - nb) - 1) / FallbackN + 1;
+        const int lane          = threadIdx.x & 63;
+        const auto& scale       = scales[blockIdx.z];
+        for(int t = threadIdx.x / 64; t < tiles_m * tiles_n; t += BlockWaves)
+            w4a8_compute_tile<C, 1, 2, false, true>(
+                arg, scale, mb + (t / tiles_n) * FallbackM, nb + (t % tiles_n) * FallbackN, lane);
+        return;
+    }
+
+    constexpr int StageBytesA   = BM * SubK;
+    constexpr bool BatchXpose   = (XposeOpt & 32) != 0 && N16Tiles > 1;
+    constexpr int XposeWarpBytes = (BatchXpose ? N16Tiles : 1) * ChunksPerN16 * 1024;
+    constexpr bool HalfXpose    = (XposeOpt & 1) != 0 && (WavesN >= 2) && (WavesN % 2 == 0);
+    constexpr bool AliasA1 =
+        (XposeOpt & 2) != 0 &&
+        (BOverlapMode == 0 || BOverlapMode == 1 || (BOverlapMode == 4 && KSub == 2) ||
+         BOverlapMode == 5);
+    constexpr int TeamABytes     = 2 * StageBytesA;
+    constexpr int XposeSlots     = HalfXpose ? (WavesN / 2) : WavesN;
+    constexpr int TeamXposeBytes = XposeSlots * XposeWarpBytes;
+    static_assert(BOverlapMode != 5 || (KParts == 1 && AliasA1 && !AllowPackedTail && !MaskNTail));
+    static_assert(BOverlapMode != 5 || EarlyBChunks == 0 ||
+                  (SubK == 128 && EarlyBChunks < ChunksPerN16));
+    static_assert(!SwizzleABytes ||
+                  (BOverlapMode == 5 && SchedMode == 2 && MIters >= 4 && MIters % 2 == 0));
+    constexpr int AliasBytes   = TeamXposeBytes > StageBytesA ? TeamXposeBytes : StageBytesA;
+    constexpr int TeamLdsBytes = BOverlapMode == 5
+                                     ? AliasBytes
+                                     : (AliasA1 ? StageBytesA + AliasBytes : TeamABytes + TeamXposeBytes);
+    constexpr int TotalBytes = KParts * TeamLdsBytes;
+    constexpr int ReduceInts =
+        KParts > 1 ? (KParts - 1) * MIters * N16Tiles * WavesN * W4a8WaveSize * 4 : 1;
+    constexpr int TotalLdsBytes = TotalBytes > ReduceInts * 4 ? TotalBytes : ReduceInts * 4;
+    __shared__ __align__(16) int8_t smem[TotalLdsBytes];
+
+    const int tid    = threadIdx.x;
+    const int wave   = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int lane   = tid & 63;
+    const int k_part = KParts == 1 ? 0 : wave / WavesN;
+    const int n_wave = KParts == 1 ? wave : wave % WavesN;
+
+    const int valid_m          = MaskRows ? min(BM, arg.M - mb) : BM;
+    const uint32_t a_pitch     = uint32_t(arg.stride_As[0]);
+    const auto* a_base         = static_cast<const int8_t*>(arg.as_ptr[0]) + int64_t(mb) * a_pitch;
+    const buffer_rsrc_t a_rsrc = wasp_make_buffer_rsrc(a_base, a_pitch, uint32_t(valid_m) * a_pitch, false);
+
+    uint32_t a_voff[ALoadsPerWave];
+    const uint32_t a_r_local = uint32_t(lane) / uint32_t(AColsPerLoad);
+    const uint32_t a_c_local = uint32_t(lane) % uint32_t(AColsPerLoad);
+    uint32_t a_kbyte[ALoadsPerWave];
+    #pragma unroll
+    for(int i = 0; i < ALoadsPerWave; ++i)
+    {
+        const int row         = (n_wave * ALoadsPerWave + i) * ARowsPerLoad + int(a_r_local);
+        const uint32_t c_swiz = a_c_local ^ uint32_t(row & 7);
+        a_kbyte[i]            = c_swiz * 16u;
+        const uint32_t v      = uint32_t(row) * a_pitch + c_swiz * 16u;
+        a_voff[i]             = row < valid_m ? v : (v | kBufferOutOfBounds);
+    }
+
+    const uint32_t b_pitch = uint32_t(arg.stride_Bs[0]);
+    const auto* b_base     = static_cast<const uint8_t*>(arg.bs_ptr[0]);
+    const uint32_t b_size  = uint32_t(n) * b_pitch;
+    uint32_t b_stride      = 0x3fffu;
+    {
+        uint32_t lb = b_pitch & (~b_pitch + 1u);
+        while(lb > 8192u)
+            lb >>= 1;
+        if(lb >= kBufferSwizzleGranuleBytes)
+            b_stride = lb;
+    }
+    const buffer_rsrc_t b_rsrc = wasp_make_buffer_rsrc(b_base, b_stride, b_size);
+
+    const uint32_t b_r_local   = uint32_t(lane) / uint32_t(BColsPerLoad);
+    const uint32_t b_c_local   = uint32_t(lane) % uint32_t(BColsPerLoad);
+    const uint32_t b_kbyte     = b_c_local * 16u;
+    uint32_t b_voff_0[ChunksPerN16];
+    const int b_row_base_0     = nb + n_wave * N16Tiles * 16 + int(b_r_local);
+    #pragma unroll
+    for(int g = 0; g < ChunksPerN16; ++g)
+        b_voff_0[g] = uint32_t(b_row_base_0 + g * BRowsPerLoad) * b_pitch + b_kbyte;
+    const uint32_t b_nt_stride = __builtin_amdgcn_readfirstlane(uint32_t(16) * b_pitch);
+
+    const int num_stages = AllowPackedTail ? (k + BK - 1) / BK : k / BK;
+    const int tail_bytes = AllowPackedTail && (k % BK != 0) ? (k % BK) / 2 : 0;
+    const int tail_stage = tail_bytes > 0 ? num_stages - 1 : -1;
+    const int loop_iters = KParts == 1 ? num_stages : (num_stages + KParts - 1) / KParts;
+    if(loop_iters == 0)
+        return;
+
+    const uint32_t lds_team_base =
+        uint32_t(reinterpret_cast<uintptr_t>(smem)) + uint32_t(k_part * TeamLdsBytes);
+    const uint32_t lds_xpose_base =
+        lds_team_base + uint32_t(BOverlapMode == 5 ? 0 : (AliasA1 ? StageBytesA : TeamABytes));
+    const uint32_t lds_xpose_warp =
+        lds_xpose_base + uint32_t((HalfXpose ? (n_wave % XposeSlots) : n_wave) * XposeWarpBytes);
+
+    const uint32_t b_xpose_w0 =
+        lds_xpose_warp + b_r_local * uint32_t(PackedBK) + (b_c_local ^ (b_r_local & 7u)) * 16u;
+    const uint32_t b_cons_row    = lane & 15u;
+    const uint32_t b_cons_sw     = b_cons_row & 7u;
+    const uint32_t b_cons_kgroup = lane >> 4;
+    const uint32_t b_xpose_rbase = lds_xpose_warp + b_cons_row * uint32_t(PackedBK);
+
+    const uint32_t a_read_row  = lane & 15u;
+    const uint32_t a_read_colg = lane >> 4;
+    const uint32_t a_read_sw   = a_read_row & 7u;
+    uint32_t a_read_base[SubK128][2];
+    #pragma unroll
+    for(int s128 = 0; s128 < SubK128; ++s128)
+    {
+        const uint32_t c0      = uint32_t(s128 * 8) + a_read_colg * 2u;
+        const uint32_t c1      = c0 + 1u;
+        a_read_base[s128][0]   = lds_team_base + a_read_row * uint32_t(SubK) + (c0 ^ a_read_sw) * 16u;
+        a_read_base[s128][1]   = lds_team_base + a_read_row * uint32_t(SubK) + (c1 ^ a_read_sw) * 16u;
+    }
+
+    const auto issue_a_sub = [&](int k_sub_offset, int a_slot) {
+        if(ALoadsTotal < WavesN && n_wave >= ALoadsTotal)
+            return;
+        const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(k_sub_offset));
+        const uint32_t m0_base = __builtin_amdgcn_readfirstlane(
+            lds_team_base + uint32_t(a_slot * StageBytesA + n_wave * ALoadsPerWave * 1024));
+        const bool is_tail_k = AllowPackedTail && (k_sub_offset + SubK > k);
+        const int rem        = k - k_sub_offset;
+        #pragma unroll
+        for(int i = 0; i < ALoadsPerWave; ++i)
+        {
+            const bool oob    = is_tail_k && (int(a_kbyte[i]) >= rem);
+            const uint32_t vo = !oob ? a_voff[i] : kBufferOutOfBounds;
+            const uint32_t m0 = __builtin_amdgcn_readfirstlane(m0_base + uint32_t(i * 1024));
+            asm volatile("s_mov_b32 m0, %0\n\tbuffer_load_dwordx4 %1, %2, %3 offen lds\n" ::"s"(m0),
+                         "v"(vo), "s"(a_rsrc), "s"(soff)
+                         : "memory");
+        }
+    };
+
+    const auto issue_a_sub_vgpr = [&](int k_sub_offset, dword4_t (&dst)[ALoadsPerWave]) {
+        if(ALoadsTotal < WavesN && n_wave >= ALoadsTotal)
+            return;
+        const uint32_t soff  = __builtin_amdgcn_readfirstlane(uint32_t(k_sub_offset));
+        const bool is_tail_k = AllowPackedTail && (k_sub_offset + SubK > k);
+        const int rem        = k - k_sub_offset;
+        #pragma unroll
+        for(int i = 0; i < ALoadsPerWave; ++i)
+        {
+            const bool oob    = is_tail_k && (int(a_kbyte[i]) >= rem);
+            const uint32_t vo = !oob ? a_voff[i] : kBufferOutOfBounds;
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                         : "=&v"(dst[i])
+                         : "v"(vo), "s"(a_rsrc), "s"(soff)
+                         : "memory");
+        }
+    };
+
+    const auto write_a_vgpr_to_lds = [&](const dword4_t (&src)[ALoadsPerWave], int a_slot) {
+        if(ALoadsTotal < WavesN && n_wave >= ALoadsTotal)
+            return;
+        const uint32_t base =
+            lds_team_base + uint32_t(a_slot * StageBytesA + n_wave * ALoadsPerWave * 1024) +
+            uint32_t(lane) * 16u;
+        #pragma unroll
+        for(int i = 0; i < ALoadsPerWave; ++i)
+        {
+            if constexpr(SwizzleABytes)
+            {
+                const dword4_t ordered{
+                    int32_t(__builtin_amdgcn_perm(src[i][1], src[i][0], 0x06040200u)),
+                    int32_t(__builtin_amdgcn_perm(src[i][1], src[i][0], 0x07050301u)),
+                    int32_t(__builtin_amdgcn_perm(src[i][3], src[i][2], 0x06040200u)),
+                    int32_t(__builtin_amdgcn_perm(src[i][3], src[i][2], 0x07050301u))};
+                asm volatile("ds_write_b128 %0, %1\n" ::"v"(base + uint32_t(i * 1024)),
+                             "v"(ordered)
+                             : "memory");
+            }
+            else
+                asm volatile("ds_write_b128 %0, %1\n" ::"v"(base + uint32_t(i * 1024)),
+                             "v"(src[i])
+                             : "memory");
+        }
+    };
+
+    const auto issue_b_stage = [&](int stage_idx, dword4_t (&b_dst)[N16Tiles][ChunksPerN16]) {
+        const bool valid_stage = KParts == 1 || stage_idx < num_stages;
+        if(!valid_stage)
+        {
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+                #pragma unroll
+                for(int g = 0; g < ChunksPerN16; ++g)
+                    b_dst[nt][g] = dword4_t{0, 0, 0, 0};
+            return;
+        }
+        const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(stage_idx * PackedBK));
+        const bool is_tail  = AllowPackedTail && tail_bytes > 0 && stage_idx == tail_stage;
+        if(is_tail)
+        {
+            const int kb      = int(b_kbyte);
+            const bool full16 = (kb + 16 <= tail_bytes);
+            const bool half8  = !full16 && (kb + 8 <= tail_bytes);
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+                #pragma unroll
+                for(int g = 0; g < ChunksPerN16; ++g)
+                {
+                    const int row     = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+                    const uint32_t vo = (full16 && (!MaskNTail || row < n))
+                                            ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
+                                            : kBufferOutOfBounds;
+                    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                                 : "=&v"(b_dst[nt][g])
+                                 : "v"(vo), "s"(b_rsrc), "s"(soff)
+                                 : "memory");
+                }
+            if((tail_bytes & 8) != 0 && half8)
+            {
+                frag_a_t tmp[N16Tiles][ChunksPerN16]{};
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                    #pragma unroll
+                    for(int g = 0; g < ChunksPerN16; ++g)
+                    {
+                        const int row = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+                        if(!MaskNTail || row < n)
+                        {
+                            const uint32_t vo = b_voff_0[g] + uint32_t(nt) * b_nt_stride;
+                            asm volatile("buffer_load_dwordx2 %0, %1, %2, %3 offen\n"
+                                         : "=&v"(tmp[nt][g])
+                                         : "v"(vo), "s"(b_rsrc), "s"(soff)
+                                         : "memory");
+                        }
+                    }
+                wasp_wait_vmcnt0();
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                    #pragma unroll
+                    for(int g = 0; g < ChunksPerN16; ++g)
+                    {
+                        b_dst[nt][g][0] = tmp[nt][g][0];
+                        b_dst[nt][g][1] = tmp[nt][g][1];
+                    }
+            }
+            return;
+        }
+        #pragma unroll
+        for(int nt = 0; nt < N16Tiles; ++nt)
+            #pragma unroll
+            for(int g = 0; g < ChunksPerN16; ++g)
+            {
+                const int row     = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+                const uint32_t vo = (!MaskNTail || row < n)
+                                        ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
+                                        : kBufferOutOfBounds;
+                asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                             : "=&v"(b_dst[nt][g])
+                             : "v"(vo), "s"(b_rsrc), "s"(soff)
+                             : "memory");
+            }
+    };
+
+    const auto issue_b_chunk_g = [&](int stage_idx, int g, dword4_t (&b_dst)[N16Tiles][ChunksPerN16]) {
+        const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(stage_idx * PackedBK));
+        #pragma unroll
+        for(int nt = 0; nt < N16Tiles; ++nt)
+        {
+            const int row     = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+            const uint32_t vo = (!MaskNTail || row < n)
+                                    ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
+                                    : kBufferOutOfBounds;
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                         : "=&v"(b_dst[nt][g])
+                         : "v"(vo), "s"(b_rsrc), "s"(soff)
+                         : "memory");
+        }
+    };
+
+    const auto xpose_b_one = [&](dword4_t (&b_arr)[N16Tiles][ChunksPerN16]) {
+        if constexpr(BatchXpose)
+        {
+            constexpr uint32_t kNtLds = uint32_t(ChunksPerN16 * 1024);
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+            {
+                const uint32_t nt_off = uint32_t(nt) * kNtLds;
+                #pragma unroll
+                for(int g = 0; g < ChunksPerN16; ++g)
+                {
+                    const uint32_t row_w = uint32_t(g * BRowsPerLoad) + b_r_local;
+                    const uint32_t waddr =
+                        nt_off + ((g == 0) ? b_xpose_w0
+                                           : (lds_xpose_warp + row_w * uint32_t(PackedBK) +
+                                              (b_c_local ^ (row_w & 7u)) * 16u));
+                    asm volatile("ds_write_b128 %0, %1\n" ::"v"(waddr), "v"(b_arr[nt][g])
+                                 : "memory");
+                }
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+            {
+                const uint32_t nt_off = uint32_t(nt) * kNtLds;
+                #pragma unroll
+                for(int ks = 0; ks < K128Steps; ++ks)
+                {
+                    const uint32_t c_r   = uint32_t(ks * 4) + b_cons_kgroup;
+                    const uint32_t raddr = nt_off + b_xpose_rbase + (c_r ^ b_cons_sw) * 16u;
+                    asm volatile("ds_read_b128 %0, %1\n" : "=&v"(b_arr[nt][ks]) : "v"(raddr)
+                                 : "memory");
+                }
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+        }
+        else
+        {
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+            {
+                #pragma unroll
+                for(int g = 0; g < ChunksPerN16; ++g)
+                {
+                    const uint32_t row_w = uint32_t(g * BRowsPerLoad) + b_r_local;
+                    const uint32_t waddr =
+                        (g == 0) ? b_xpose_w0
+                                 : (lds_xpose_warp + row_w * uint32_t(PackedBK) +
+                                    (b_c_local ^ (row_w & 7u)) * 16u);
+                    asm volatile("ds_write_b128 %0, %1\n" ::"v"(waddr), "v"(b_arr[nt][g])
+                                 : "memory");
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                #pragma unroll
+                for(int ks = 0; ks < K128Steps; ++ks)
+                {
+                    const uint32_t c_r   = uint32_t(ks * 4) + b_cons_kgroup;
+                    const uint32_t raddr = b_xpose_rbase + (c_r ^ b_cons_sw) * 16u;
+                    asm volatile("ds_read_b128 %0, %1\n" : "=&v"(b_arr[nt][ks]) : "v"(raddr)
+                                 : "memory");
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+            }
+        }
+    };
+
+    const auto xpose_b = [&](dword4_t (&b_arr)[N16Tiles][ChunksPerN16], bool active = true) {
+        if constexpr(HalfXpose)
+        {
+            if(active && n_wave < XposeSlots)
+                xpose_b_one(b_arr);
+            __syncthreads();
+            if(active && n_wave >= XposeSlots)
+                xpose_b_one(b_arr);
+            if constexpr(AliasA1)
+                __syncthreads();
+        }
+        else
+        {
+            if(active)
+                xpose_b_one(b_arr);
+            if constexpr(AliasA1 && WavesN > 1)
+                __syncthreads();
+        }
+    };
+
+    const auto compute_sub = [&](int a_slot,
+                                 int sub,
+                                 int k_sub_off,
+                                 const dword4_t (&b_ready)[N16Tiles][K128Steps],
+                                 frag_c_t (&acc)[MIters][N16Tiles]) {
+        if constexpr((XposeOpt & 16) != 0)
+            wasp_set_prio<1>();
+        const uint32_t a_off = uint32_t(a_slot * StageBytesA);
+        if constexpr(SchedMode == 2 && MIters == 2)
+        {
+            #pragma unroll
+            for(int s128 = 0; s128 < SubK128; ++s128)
+            {
+                if(AllowPackedTail && (k_sub_off + s128 * 128 >= k))
+                    continue;
+                const int ks = sub * SubK128 + s128;
+                #pragma unroll
+                for(int h = 0; h < 2; ++h)
+                {
+                    const uint32_t base_h = a_read_base[s128][h] + a_off;
+                    stage16_t ah[2];
+                    asm volatile("ds_read_b128 %0, %1\n" : "=&v"(ah[0].d4) : "v"(base_h) : "memory");
+                    frag_a_t b_frag[2][N16Tiles];
+                    #pragma unroll
+                    for(int kw = 0; kw < 2; ++kw)
+                    {
+                        const int d_idx = h * 2 + kw;
+                        #pragma unroll
+                        for(int nt = 0; nt < N16Tiles; ++nt)
+                            b_frag[kw][nt] =
+                                w4a8_unpack_b_frag<false>(uint32_t(b_ready[nt][ks][d_idx]));
+                    }
+                    asm volatile("ds_read_b128 %0, %1\n"
+                                 : "=&v"(ah[1].d4)
+                                 : "v"(base_h + uint32_t(16 * SubK))
+                                 : "memory");
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("s_waitcnt lgkmcnt(1)\n" ::: "memory");
+                    __builtin_amdgcn_sched_barrier(0);
+                    #pragma unroll
+                    for(int kw = 0; kw < 2; ++kw)
+                        #pragma unroll
+                        for(int nt = 0; nt < N16Tiles; ++nt)
+                            acc[0][nt] = mmac_i8(ah[0].frag[kw], b_frag[kw][nt], acc[0][nt]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                    __builtin_amdgcn_sched_barrier(0);
+                    #pragma unroll
+                    for(int kw = 0; kw < 2; ++kw)
+                        #pragma unroll
+                        for(int nt = 0; nt < N16Tiles; ++nt)
+                            acc[1][nt] = mmac_i8(ah[1].frag[kw], b_frag[kw][nt], acc[1][nt]);
+                }
+            }
+        }
+        else if constexpr(SchedMode == 2 && MIters >= 4 && (MIters % 2 == 0))
+        {
+            #pragma unroll
+            for(int s128 = 0; s128 < SubK128; ++s128)
+            {
+                if(AllowPackedTail && (k_sub_off + s128 * 128 >= k))
+                    continue;
+                const int ks = sub * SubK128 + s128;
+                #pragma unroll
+                for(int h = 0; h < 2; ++h)
+                {
+                    const uint32_t base_h = a_read_base[s128][h] + a_off;
+                    stage16_t ah[2][2];
+                    asm volatile("ds_read_b128 %0, %1\n" : "=&v"(ah[0][0].d4) : "v"(base_h) : "memory");
+                    asm volatile("ds_read_b128 %0, %1\n"
+                                 : "=&v"(ah[0][1].d4)
+                                 : "v"(base_h + uint32_t(16 * SubK))
+                                 : "memory");
+                    frag_a_t b_frag[2][N16Tiles];
+                    #pragma unroll
+                    for(int kw = 0; kw < 2; ++kw)
+                    {
+                        const int d_idx = h * 2 + kw;
+                        #pragma unroll
+                        for(int nt = 0; nt < N16Tiles; ++nt)
+                            b_frag[kw][nt] =
+                                w4a8_unpack_b_frag<SwizzleABytes>(uint32_t(b_ready[nt][ks][d_idx]));
+                    }
+                    #pragma unroll
+                    for(int pair_idx = 0; pair_idx < MIters / 2; ++pair_idx)
+                    {
+                        const int c_buf = pair_idx & 1;
+                        const int n_buf = c_buf ^ 1;
+                        if(pair_idx + 1 < MIters / 2)
+                        {
+                            const int r2 = (pair_idx + 1) * 2;
+                            asm volatile("ds_read_b128 %0, %1\n"
+                                         : "=&v"(ah[n_buf][0].d4)
+                                         : "v"(base_h + uint32_t(r2 * 16 * SubK))
+                                         : "memory");
+                            asm volatile("ds_read_b128 %0, %1\n"
+                                         : "=&v"(ah[n_buf][1].d4)
+                                         : "v"(base_h + uint32_t((r2 + 1) * 16 * SubK))
+                                         : "memory");
+                            __builtin_amdgcn_sched_barrier(0);
+                            asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
+                        else
+                        {
+                            __builtin_amdgcn_sched_barrier(0);
+                            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
+                        const int r0 = pair_idx * 2;
+                        #pragma unroll
+                        for(int kw = 0; kw < 2; ++kw)
+                        {
+                            #pragma unroll
+                            for(int nt = 0; nt < N16Tiles; ++nt)
+                                acc[r0][nt] = mmac_i8(ah[c_buf][0].frag[kw], b_frag[kw][nt], acc[r0][nt]);
+                            #pragma unroll
+                            for(int nt = 0; nt < N16Tiles; ++nt)
+                                acc[r0 + 1][nt] =
+                                    mmac_i8(ah[c_buf][1].frag[kw], b_frag[kw][nt], acc[r0 + 1][nt]);
+                        }
+                    }
+                }
+            }
+        }
+        else if constexpr(SchedMode == 1)
+        {
+            #pragma unroll
+            for(int s128 = 0; s128 < SubK128; ++s128)
+            {
+                if(AllowPackedTail && (k_sub_off + s128 * 128 >= k))
+                    continue;
+                const int ks = sub * SubK128 + s128;
+                #pragma unroll
+                for(int h = 0; h < 2; ++h)
+                {
+                    stage16_t ah[MIters];
+                    const uint32_t base_h = a_read_base[s128][h] + a_off;
+                    #pragma unroll
+                    for(int m = 0; m < MIters; ++m)
+                        asm volatile("ds_read_b128 %0, %1\n"
+                                     : "=&v"(ah[m].d4)
+                                     : "v"(base_h + uint32_t(m * 16 * SubK))
+                                     : "memory");
+                    frag_a_t b_frag[2][N16Tiles];
+                    #pragma unroll
+                    for(int kw = 0; kw < 2; ++kw)
+                    {
+                        const int d_idx = h * 2 + kw;
+                        #pragma unroll
+                        for(int nt = 0; nt < N16Tiles; ++nt)
+                            b_frag[kw][nt] =
+                                w4a8_unpack_b_frag<false>(uint32_t(b_ready[nt][ks][d_idx]));
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                    __builtin_amdgcn_sched_barrier(0);
+                    #pragma unroll
+                    for(int kw = 0; kw < 2; ++kw)
+                        #pragma unroll
+                        for(int m = 0; m < MIters; ++m)
+                            #pragma unroll
+                            for(int nt = 0; nt < N16Tiles; ++nt)
+                                acc[m][nt] = mmac_i8(ah[m].frag[kw], b_frag[kw][nt], acc[m][nt]);
+                }
+            }
+        }
+        else
+        {
+            #pragma unroll
+            for(int s128 = 0; s128 < SubK128; ++s128)
+            {
+                if(AllowPackedTail && (k_sub_off + s128 * 128 >= k))
+                    continue;
+                const int ks = sub * SubK128 + s128;
+                #pragma unroll
+                for(int h = 0; h < 2; ++h)
+                {
+                    stage16_t ah[MIters];
+                    const uint32_t base_h = a_read_base[s128][h] + a_off;
+                    #pragma unroll
+                    for(int m = 0; m < MIters; ++m)
+                        asm volatile("ds_read_b128 %0, %1\n"
+                                     : "=&v"(ah[m].d4)
+                                     : "v"(base_h + uint32_t(m * 16 * SubK))
+                                     : "memory");
+                    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                    #pragma unroll
+                    for(int kw = 0; kw < 2; ++kw)
+                    {
+                        const int d_idx = h * 2 + kw;
+                        frag_a_t b_frag[N16Tiles];
+                        #pragma unroll
+                        for(int nt = 0; nt < N16Tiles; ++nt)
+                            b_frag[nt] = w4a8_unpack_b_frag<false>(uint32_t(b_ready[nt][ks][d_idx]));
+                        #pragma unroll
+                        for(int m = 0; m < MIters; ++m)
+                            #pragma unroll
+                            for(int nt = 0; nt < N16Tiles; ++nt)
+                                acc[m][nt] = mmac_i8(ah[m].frag[kw], b_frag[nt], acc[m][nt]);
+                    }
+                }
+            }
+        }
+        if constexpr((XposeOpt & 16) != 0)
+            wasp_set_prio<0>();
+    };
+
+    frag_c_t acc[MIters][N16Tiles]{};
+    if constexpr(BOverlapMode == 3)
+    {
+        (void)issue_b_stage;
+        dword4_t b_buf[N16Tiles][ChunksPerN16];
+        dword4_t a_vgpr[2][ALoadsPerWave];
+
+        issue_b_stage(k_part, b_buf);
+        issue_a_sub(k_part * BK, 0);
+        wasp_wait_vmcnt0();
+        if constexpr(WavesN > 1)
+            __syncthreads();
+        xpose_b(b_buf);
+
+        for(int iter = 0; iter < loop_iters; ++iter)
+        {
+            const int stage_idx   = k_part + iter * KParts;
+            const int next_stage  = stage_idx + KParts;
+            const bool has_next   = iter + 1 < loop_iters;
+            const bool next_valid = has_next && (KParts == 1 || next_stage < num_stages);
+            const bool do_comp    = KParts == 1 || stage_idx < num_stages;
+
+            const int k0 = stage_idx * BK;
+            const int k1 = k0 + 128;
+            const int k2 = k0 + 256;
+            const int k3 = k0 + 384;
+            const bool v0 = do_comp && (!AllowPackedTail || k0 < k);
+            const bool v1 = do_comp && (!AllowPackedTail || k1 < k);
+            const bool v2 = do_comp && (!AllowPackedTail || k2 < k);
+            const bool v3 = do_comp && (!AllowPackedTail || k3 < k);
+
+            if(v1)
+                issue_a_sub(k1, 1);
+            if(v2)
+                issue_a_sub_vgpr(k2, a_vgpr[0]);
+            if(v3)
+                issue_a_sub_vgpr(k3, a_vgpr[1]);
+            if(v0)
+                compute_sub(0, 0, k0, b_buf, acc);
+            if(v1 || v2 || v3)
+            {
+                wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+            }
+
+            if(next_valid)
+                issue_b_chunk_g(next_stage, 0, b_buf);
+            if(v2)
+                write_a_vgpr_to_lds(a_vgpr[0], 0);
+            if(v1)
+                compute_sub(1, 1, k1, b_buf, acc);
+            if(next_valid)
+                issue_b_chunk_g(next_stage, 1, b_buf);
+            if(v2)
+            {
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+            }
+
+            if(v3)
+                write_a_vgpr_to_lds(a_vgpr[1], 1);
+            if(v2)
+                compute_sub(0, 2, k2, b_buf, acc);
+            if(next_valid)
+                issue_b_chunk_g(next_stage, 2, b_buf);
+            if(v3)
+            {
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+            }
+
+            if(next_valid)
+                issue_a_sub(next_stage * BK, 0);
+            if(v3)
+                compute_sub(1, 3, k3, b_buf, acc);
+            if(next_valid)
+                issue_b_chunk_g(next_stage, 3, b_buf);
+            if(has_next)
+            {
+                if(next_valid)
+                    wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+                if(next_valid)
+                    xpose_b(b_buf);
+            }
+        }
+    }
+    else if constexpr(BOverlapMode == 2)
+    {
+        (void)issue_b_chunk_g;
+        dword4_t b_buf[2][N16Tiles][ChunksPerN16];
+        dword4_t a_vgpr[KSub - 1][ALoadsPerWave];
+
+        issue_b_stage(k_part, b_buf[0]);
+        issue_a_sub(k_part * BK, 0);
+        wasp_wait_vmcnt0();
+        if constexpr(WavesN > 1)
+            __syncthreads();
+        xpose_b(b_buf[0]);
+
+        const auto run_stage = [&](int b_slot, int iter) {
+            const int stage_idx   = k_part + iter * KParts;
+            const int next_stage  = stage_idx + KParts;
+            const bool has_next   = iter + 1 < loop_iters;
+            const bool next_valid = has_next && (KParts == 1 || next_stage < num_stages);
+            const bool do_comp    = KParts == 1 || stage_idx < num_stages;
+            auto& b_cur           = b_slot == 0 ? b_buf[0] : b_buf[1];
+            auto& b_nxt           = b_slot == 0 ? b_buf[1] : b_buf[0];
+
+            if(do_comp)
+            {
+                #pragma unroll
+                for(int s = 1; s < KSub; ++s)
+                {
+                    const int ks_off = stage_idx * BK + s * SubK;
+                    if(!AllowPackedTail || ks_off < k)
+                        issue_a_sub_vgpr(ks_off, a_vgpr[s - 1]);
+                }
+                wasp_wait_vmcnt0();
+            }
+            if(next_valid)
+                issue_b_stage(next_stage, b_nxt);
+
+            #pragma unroll
+            for(int s = 0; s < KSub; ++s)
+            {
+                const int cur_a  = s & 1;
+                const int nxt_a  = cur_a ^ 1;
+                const int k_off  = stage_idx * BK + s * SubK;
+                const bool v_cur = do_comp && (!AllowPackedTail || k_off < k);
+                if(s + 1 < KSub)
+                {
+                    const int nk_off = stage_idx * BK + (s + 1) * SubK;
+                    if(do_comp && (!AllowPackedTail || nk_off < k))
+                        write_a_vgpr_to_lds(a_vgpr[s], nxt_a);
+                }
+                if(v_cur)
+                    compute_sub(cur_a, s, k_off, b_cur, acc);
+                if(s + 1 < KSub)
+                {
+                    const int nk_off = stage_idx * BK + (s + 1) * SubK;
+                    if(do_comp && (!AllowPackedTail || nk_off < k))
+                        asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                    if constexpr(WavesN > 1)
+                        __syncthreads();
+                }
+            }
+
+            if(has_next)
+            {
+                if(next_valid)
+                    issue_a_sub(next_stage * BK, 0);
+                if(next_valid)
+                    wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+                if(next_valid)
+                    xpose_b(b_nxt);
+            }
+        };
+
+        int iter = 0;
+        for(; iter + 1 < loop_iters; iter += 2)
+        {
+            run_stage(0, iter);
+            run_stage(1, iter + 1);
+        }
+        if(iter < loop_iters)
+            run_stage(0, iter);
+    }
+    else if constexpr(BOverlapMode == 4)
+    {
+        (void)issue_a_sub_vgpr;
+        (void)write_a_vgpr_to_lds;
+        (void)issue_b_chunk_g;
+        dword4_t b_buf[2][N16Tiles][ChunksPerN16];
+        dword4_t a_vgpr[KSub > 2 ? (KSub - 2) : 1][ALoadsPerWave];
+
+        issue_b_stage(k_part, b_buf[0]);
+        issue_a_sub(k_part * BK, 0);
+        wasp_wait_vmcnt0();
+        if constexpr(WavesN > 1)
+            __syncthreads();
+        xpose_b(b_buf[0]);
+
+        const auto run_stage = [&](int b_slot, int iter) {
+            const int stage_idx   = k_part + iter * KParts;
+            const int next_stage  = stage_idx + KParts;
+            const bool has_next   = iter + 1 < loop_iters;
+            const bool next_valid = has_next && (KParts == 1 || next_stage < num_stages);
+            const bool do_comp    = KParts == 1 || stage_idx < num_stages;
+            auto& b_cur           = b_slot == 0 ? b_buf[0] : b_buf[1];
+            auto& b_nxt           = b_slot == 0 ? b_buf[1] : b_buf[0];
+
+            if(do_comp)
+            {
+                const int k1_off = stage_idx * BK + SubK;
+                if(!AllowPackedTail || k1_off < k)
+                    issue_a_sub(k1_off, 1);
+                if constexpr(KSub > 2)
+                {
+                    #pragma unroll
+                    for(int s = 2; s < KSub; ++s)
+                    {
+                        const int ks_off = stage_idx * BK + s * SubK;
+                        if(!AllowPackedTail || ks_off < k)
+                            issue_a_sub_vgpr(ks_off, a_vgpr[s - 2]);
+                    }
+                }
+                const int k0_off = stage_idx * BK;
+                if(!AllowPackedTail || k0_off < k)
+                    compute_sub(0, 0, k0_off, b_cur, acc);
+                wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+            }
+            else if constexpr(WavesN > 1)
+                __syncthreads();
+
+            if(next_valid)
+                issue_b_stage(next_stage, b_nxt);
+
+            #pragma unroll
+            for(int s = 1; s < KSub; ++s)
+            {
+                const int cur_a  = s & 1;
+                const int nxt_a  = cur_a ^ 1;
+                const int k_off  = stage_idx * BK + s * SubK;
+                const bool v_cur = do_comp && (!AllowPackedTail || k_off < k);
+                if constexpr(KSub > 2)
+                {
+                    if(s + 1 < KSub)
+                    {
+                        const int nk_off = stage_idx * BK + (s + 1) * SubK;
+                        if(do_comp && (!AllowPackedTail || nk_off < k))
+                            write_a_vgpr_to_lds(a_vgpr[s - 1], nxt_a);
+                    }
+                }
+                if(s + 1 == KSub && next_valid)
+                    issue_a_sub(next_stage * BK, 0);
+                if(v_cur)
+                    compute_sub(cur_a, s, k_off, b_cur, acc);
+                if constexpr(KSub > 2)
+                {
+                    if(s + 1 < KSub)
+                    {
+                        const int nk_off = stage_idx * BK + (s + 1) * SubK;
+                        if(do_comp && (!AllowPackedTail || nk_off < k))
+                            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                        if constexpr(WavesN > 1)
+                            __syncthreads();
+                    }
+                }
+            }
+
+            if(has_next)
+            {
+                if(next_valid)
+                    wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+                xpose_b(b_nxt, next_valid);
+            }
+        };
+
+        int iter = 0;
+        for(; iter + 1 < loop_iters; iter += 2)
+        {
+            run_stage(0, iter);
+            run_stage(1, iter + 1);
+        }
+        if(iter < loop_iters)
+            run_stage(0, iter);
+    }
+    else if constexpr(BOverlapMode == 5)
+    {
+        (void)issue_a_sub;
+        dword4_t packed[N16Tiles][ChunksPerN16];
+        dword4_t next_a[ALoadsPerWave];
+        issue_b_stage(0, packed);
+        issue_a_sub_vgpr(0, next_a);
+        for(int stage = 0; stage < loop_iters; ++stage)
+        {
+            wasp_wait_vmcnt0();
+            __syncthreads();
+            xpose_b(packed);
+            const bool has_next = stage + 1 < loop_iters;
+            #pragma unroll
+            for(int sub = 0; sub < KSub; ++sub)
+            {
+                const int offset = stage * BK + sub * SubK;
+                write_a_vgpr_to_lds(next_a, 0);
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                __syncthreads();
+                if(sub + 1 < KSub || has_next)
+                    issue_a_sub_vgpr(offset + SubK, next_a);
+                compute_sub(0, sub, offset, packed, acc);
+                const bool prefetch_b = has_next && sub < EarlyBChunks;
+                if(prefetch_b)
+                    issue_b_chunk_g(stage + 1, sub, packed);
+                if(sub + 1 < KSub)
+                {
+                    if(prefetch_b)
+                    {
+                        __builtin_amdgcn_sched_barrier(0);
+                        asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(N16Tiles) : "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                    else
+                        wasp_wait_vmcnt0();
+                    __syncthreads();
+                }
+                else if(has_next)
+                {
+                    if constexpr(EarlyBChunks == 0)
+                        issue_b_stage(stage + 1, packed);
+                    else
+                    {
+                        #pragma unroll
+                        for(int g = EarlyBChunks; g < ChunksPerN16; ++g)
+                            issue_b_chunk_g(stage + 1, g, packed);
+                    }
+                }
+            }
+        }
+    }
+    else if constexpr(BOverlapMode == 1)
+    {
+        (void)issue_a_sub_vgpr;
+        (void)write_a_vgpr_to_lds;
+        static_assert(EarlyBChunks == 0 ||
+                      (KParts == 1 && EarlyBChunks < ChunksPerN16 && !AllowPackedTail && !MaskNTail));
+        dword4_t b_buf[2][N16Tiles][ChunksPerN16];
+        issue_b_stage(k_part, b_buf[0]);
+        issue_a_sub(k_part * BK, 0);
+        wasp_wait_vmcnt0();
+        if constexpr(WavesN > 1)
+            __syncthreads();
+        xpose_b(b_buf[0]);
+
+        const auto run_stage = [&](int b_slot, int iter) {
+            const int stage_idx   = k_part + iter * KParts;
+            const int next_stage  = stage_idx + KParts;
+            const bool has_next   = iter + 1 < loop_iters;
+            const bool next_valid = has_next && (KParts == 1 || next_stage < num_stages);
+            const bool do_comp    = KParts == 1 || stage_idx < num_stages;
+            auto& b_cur           = b_slot == 0 ? b_buf[0] : b_buf[1];
+            auto& b_nxt           = b_slot == 0 ? b_buf[1] : b_buf[0];
+
+            #pragma unroll
+            for(int sub = 0; sub < KSub; ++sub)
+            {
+                const int cur_a      = sub & 1;
+                const int nxt_a      = cur_a ^ 1;
+                const int k_off      = stage_idx * BK + sub * SubK;
+                const bool sub_valid = do_comp && (!AllowPackedTail || k_off < k);
+                if(sub + 1 < KSub)
+                {
+                    const int nk_off = k_off + SubK;
+                    if(do_comp && (!AllowPackedTail || nk_off < k))
+                        issue_a_sub(nk_off, nxt_a);
+                    if(EarlyBChunks > 0 && sub == KSub - 2 && next_valid)
+                    {
+                        #pragma unroll
+                        for(int g = 0; g < EarlyBChunks; ++g)
+                            issue_b_chunk_g(next_stage, g, b_nxt);
+                    }
+                }
+                else if(next_valid)
+                {
+                    if constexpr(EarlyBChunks > 0)
+                    {
+                        #pragma unroll
+                        for(int g = EarlyBChunks; g < ChunksPerN16; ++g)
+                            issue_b_chunk_g(next_stage, g, b_nxt);
+                    }
+                    else
+                        issue_b_stage(next_stage, b_nxt);
+                    issue_a_sub(next_stage * BK, 0);
+                }
+
+                if(sub_valid)
+                    compute_sub(cur_a, sub, k_off, b_cur, acc);
+
+                if(sub + 1 < KSub)
+                {
+                    if(EarlyBChunks > 0 && sub == KSub - 2 && next_valid)
+                        asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(EarlyBChunks * N16Tiles)
+                                     : "memory");
+                    else
+                        wasp_wait_vmcnt0();
+                    if constexpr(WavesN > 1)
+                        __syncthreads();
+                }
+            }
+            if(has_next)
+            {
+                if(next_valid)
+                    wasp_wait_vmcnt0();
+                if constexpr(WavesN > 1)
+                    __syncthreads();
+                xpose_b(b_nxt, next_valid);
+            }
+        };
+
+        int iter = 0;
+        for(; iter + 1 < loop_iters; iter += 2)
+        {
+            run_stage(0, iter);
+            run_stage(1, iter + 1);
+        }
+        if(iter < loop_iters)
+            run_stage(0, iter);
+    }
+    else
+    {
+        (void)issue_a_sub_vgpr;
+        (void)write_a_vgpr_to_lds;
+        (void)issue_b_chunk_g;
+        dword4_t b_buf[N16Tiles][ChunksPerN16];
+        for(int iter = 0; iter < loop_iters; ++iter)
+        {
+            const int stage_idx = k_part + iter * KParts;
+            const bool do_comp  = KParts == 1 || stage_idx < num_stages;
+            issue_b_stage(stage_idx, b_buf);
+            if(do_comp)
+                issue_a_sub(stage_idx * BK, 0);
+            wasp_wait_vmcnt0();
+            if constexpr(WavesN > 1)
+                __syncthreads();
+            if constexpr(HalfXpose || AliasA1)
+                xpose_b(b_buf, do_comp);
+            if(do_comp)
+            {
+                if constexpr(!(HalfXpose || AliasA1))
+                    xpose_b(b_buf);
+                #pragma unroll
+                for(int sub = 0; sub < KSub; ++sub)
+                {
+                    const int cur_a      = sub & 1;
+                    const int nxt_a      = cur_a ^ 1;
+                    const int k_off      = stage_idx * BK + sub * SubK;
+                    const bool sub_valid = !AllowPackedTail || k_off < k;
+                    if(sub + 1 < KSub)
+                    {
+                        const int nk_off = k_off + SubK;
+                        if(!AllowPackedTail || nk_off < k)
+                            issue_a_sub(nk_off, nxt_a);
+                    }
+                    if(sub_valid)
+                        compute_sub(cur_a, sub, k_off, b_buf, acc);
+                    if(sub + 1 < KSub)
+                    {
+                        wasp_wait_vmcnt0();
+                        if constexpr(WavesN > 1)
+                            __syncthreads();
+                    }
+                }
+            }
+            else if constexpr(WavesN > 1)
+            {
+                #pragma unroll
+                for(int sub = 0; sub + 1 < KSub; ++sub)
+                    __syncthreads();
+            }
+        }
+    }
+
+    if(w4a8_reduce_kparts_smem<MIters, N16Tiles, WavesN, KParts>(smem, k_part, n_wave, lane, acc))
+        return;
+
+    w4a8_store_mmac_tile<C, MIters, N16Tiles, MaskRows, MaskNTail>(
+        arg, scales[blockIdx.z], acc, mb, nb, n_wave, lane, n);
+}
+
+} // namespace ck_tile

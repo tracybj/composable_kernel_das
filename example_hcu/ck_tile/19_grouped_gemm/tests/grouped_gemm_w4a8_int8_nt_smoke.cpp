@@ -57,8 +57,6 @@ void run_case(int n, int k, const std::vector<int>& lengths, bool padded, bool e
     constexpr bool Fp16 = std::is_same_v<C, ck_tile::half_t>;
     constexpr auto Output = Fp16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2
                                  : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V2;
-    constexpr auto Instance = Fp16 ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_FP16_V2
-                                   : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_BF16_V2;
     const int packed_k = (k + 1) / 2;
     const int stride_a = k + (padded ? 3 : 0);
     const int stride_b = packed_k + (padded ? 5 : 0);
@@ -173,22 +171,32 @@ void run_case(int n, int k, const std::vector<int>& lengths, bool padded, bool e
     problem.max_stride_c = stride_c;
     problem.quant_flags = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
 
+    const auto compat_id = Fp16 ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_FP16_V2
+                                : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_BF16_V2;
     auto selection = abi_record<ck_tile_hcu_grouped_gemm_selection_v2>();
     require(ck_tile_hcu_grouped_gemm_select_device_args_v2(&problem, &selection) == 0 &&
-            selection.instance_id == Instance &&
+            selection.instance_id != 0 && selection.instance_id != compat_id &&
             selection.reason == CK_TILE_HCU_GROUPED_GEMM_SELECTION_W4A8_INT8_NT_V2,
             "W4A8 selection failed");
+    const uint32_t selected_id = selection.instance_id;
 
     auto info = abi_record<ck_tile_hcu_grouped_gemm_candidate_info_v2>();
-    require(ck_tile_hcu_grouped_gemm_query_instance_v2(Instance, &info) == 0 &&
+    require(ck_tile_hcu_grouped_gemm_query_instance_v2(selected_id, &info) == 0 &&
             info.b_data_type_mask == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT4_V2 &&
             (info.contract_flags & CK_TILE_HCU_GROUPED_GEMM_CONTRACT_INT4_NIBBLE_K_PACKED_V2),
             "W4A8 candidate metadata failed");
+    auto compat_info = abi_record<ck_tile_hcu_grouped_gemm_candidate_info_v2>();
+    require(ck_tile_hcu_grouped_gemm_query_instance_v2(compat_id, &compat_info) == 0 &&
+            compat_info.b_data_type_mask == CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_INT4_V2,
+            "W4A8 compat candidate metadata failed");
 
     auto probe = abi_record<ck_tile_hcu_grouped_gemm_candidate_probe_v2>();
-    require(ck_tile_hcu_grouped_gemm_probe_instance_v2(&problem, Instance, &probe) == 0 &&
+    require(ck_tile_hcu_grouped_gemm_probe_instance_v2(&problem, selected_id, &probe) == 0 &&
             probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1,
             "W4A8 candidate probe failed");
+    require(ck_tile_hcu_grouped_gemm_probe_instance_v2(&problem, compat_id, &probe) == 0 &&
+            probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1,
+            "W4A8 compat candidate probe failed");
     const auto other = Fp16 ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_BF16_V2
                             : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_W4A8_NT_FP16_V2;
     require(ck_tile_hcu_grouped_gemm_probe_instance_v2(&problem, other, &probe) == 0 &&
@@ -202,9 +210,9 @@ void run_case(int n, int k, const std::vector<int>& lengths, bool padded, bool e
     auto launch = abi_record<ck_tile_hcu_grouped_gemm_launch_v2>();
     launch.device_args = dargs.GetDeviceBuffer();
     launch.device_scales = dscales.GetDeviceBuffer();
-    launch.expected_instance_id = Instance;
+    launch.expected_instance_id = selected_id;
     const auto status = padded
-        ? ck_tile_hcu_grouped_gemm_run_instance_v2(&problem, Instance, &launch, &selection)
+        ? ck_tile_hcu_grouped_gemm_run_instance_v2(&problem, selected_id, &launch, &selection)
         : ck_tile_hcu_grouped_gemm_run_device_args_v2(&problem, &launch, &selection);
     require(status == 0, "W4A8 launch failed");
     HIP_CHECK_ERROR(hipDeviceSynchronize());

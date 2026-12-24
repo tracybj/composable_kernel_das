@@ -127,7 +127,8 @@ def positive(row: dict[str, str], name: str, default: int) -> int:
 
 
 def requested_backend(args: argparse.Namespace, row: dict[str, str]) -> str:
-    return row.get("backend") or args.backend or ("ck" if row["dtype"].lower() == "int8" else "both")
+    default = "ck" if row["dtype"].lower() in ("int8", "w4a8") else "both"
+    return row.get("backend") or args.backend or default
 
 
 def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
@@ -149,8 +150,8 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         f"--num-cu={args.num_cu}",
         f"--blas-streams={positive(row, 'blas_streams', args.blas_streams)}",
     ]
-    is_int8 = row["dtype"].lower() == "int8"
-    if is_int8:
+    is_quant = row["dtype"].lower() in ("int8", "w4a8")
+    if is_quant:
         command.extend(
             (
                 f"--output-dtype={row.get('output_dtype') or 'bf16'}",
@@ -167,7 +168,7 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         )
     else:
         command.append(f"--groups={positive(row, 'groups', 1)}")
-    if not is_int8:
+    if not is_quant:
         if args.blas_lib:
             command.append(f"--blas-lib={args.blas_lib}")
         elif args.blas_root:
