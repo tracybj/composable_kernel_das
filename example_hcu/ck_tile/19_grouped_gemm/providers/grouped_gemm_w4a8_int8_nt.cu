@@ -1356,14 +1356,15 @@ void launch_w4a8_team_decode(const Args* args, const Scales* scales, int groups,
 // Wide raw-NT B kernel (4r x 256B at BK=512 or 8r x 128B at BK=256) with
 // per-warp in-place LDS transpose into MMAC B operand layout. Keeps total LDS
 // <= 32 KiB for high occupancy while amortizing contiguous B loads.
-// BOverlapMode: 0 = unbuffered B, 1 = safe double-buffered PingPongB,
+// BOverlapMode: 0 = unbuffered B, 1 = double-buffered PingPongB,
 //               2 = race-free FullOverlapB (A[1..] in VGPRs before B[next]),
 //               3 = InPlaceB_g (reuse dead b_buf[*][0..3] slots during sub=1..3),
-//               4 = AliasA1-compatible overlap for KSub == 2 (and FullOverlap-style for KSub > 2).
+//               4 = AliasA1-compatible overlap for KSub == 2 (and FullOverlap-style for KSub > 2),
+//               5 = one A LDS stage, reused for the wave-local B transpose.
 // XposeOpt: bit 0 = HalfXpose, bit 1 = AliasA1, bit 3 = RevG, bit 4 = HighPrioCompute, bit 5 = BatchN16Xpose.
 template <typename C, int BM, int WavesN, int KParts, int N16Tiles, int BK, int SubK,
           bool MaskRows, bool AllowPackedTail, bool MaskNTail, int BOverlapMode, int XposeOpt = 0,
-          int SchedMode = 0>
+          int SchedMode = 0, int EarlyBChunks = 0, bool SwizzleABytes = false>
 __global__ __launch_bounds__(WavesN * KParts * WaveSize)
 void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, int k)
 {
@@ -1426,13 +1427,19 @@ void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, 
     constexpr int XposeWarpBytes = (BatchXpose ? N16Tiles : 1) * ChunksPerN16 * 1024;
     constexpr bool HalfXpose = (XposeOpt & 1) != 0 && (WavesN >= 2) && (WavesN % 2 == 0);
     constexpr bool AliasA1 =
-        (XposeOpt & 2) != 0 && (BOverlapMode == 0 || BOverlapMode == 1 || (BOverlapMode == 4 && KSub == 2));
+        (XposeOpt & 2) != 0 && (BOverlapMode == 0 || BOverlapMode == 1 || (BOverlapMode == 4 && KSub == 2) || BOverlapMode == 5);
     constexpr int TeamABytes = 2 * StageBytesA;
     constexpr int XposeSlots = HalfXpose ? (WavesN / 2) : WavesN;
     constexpr int TeamXposeBytes = XposeSlots * XposeWarpBytes;
-    constexpr int TeamLdsBytes = AliasA1
-        ? (StageBytesA + (TeamXposeBytes > StageBytesA ? TeamXposeBytes : StageBytesA))
-        : (TeamABytes + TeamXposeBytes);
+    static_assert(BOverlapMode != 5 || (KParts == 1 && AliasA1 && !AllowPackedTail &&
+                                       !MaskNTail));
+    static_assert(BOverlapMode != 5 || EarlyBChunks == 0 ||
+                  (SubK == 128 && EarlyBChunks < ChunksPerN16));
+    static_assert(!SwizzleABytes || (BOverlapMode == 5 && SchedMode == 2 &&
+                                    MIters >= 4 && MIters % 2 == 0));
+    constexpr int AliasBytes = TeamXposeBytes > StageBytesA ? TeamXposeBytes : StageBytesA;
+    constexpr int TeamLdsBytes = BOverlapMode == 5 ? AliasBytes :
+                               (AliasA1 ? StageBytesA + AliasBytes : TeamABytes + TeamXposeBytes);
     constexpr int TotalBytes = KParts * TeamLdsBytes;
     constexpr int ReduceInts = KParts > 1 ? (KParts - 1) * MIters * N16Tiles * WavesN * WaveSize * 4 : 1;
     constexpr int TotalLdsBytes = TotalBytes > ReduceInts * 4 ? TotalBytes : ReduceInts * 4;
@@ -1492,7 +1499,7 @@ void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, 
         return;
 
     const uint32_t lds_team_base = uint32_t(reinterpret_cast<uintptr_t>(smem)) + uint32_t(k_part * TeamLdsBytes);
-    const uint32_t lds_xpose_base = lds_team_base + uint32_t(AliasA1 ? StageBytesA : TeamABytes);
+    const uint32_t lds_xpose_base = lds_team_base + uint32_t(BOverlapMode == 5 ? 0 : (AliasA1 ? StageBytesA : TeamABytes));
     const uint32_t lds_xpose_warp = lds_xpose_base + uint32_t((HalfXpose ? (n_wave % XposeSlots) : n_wave) * XposeWarpBytes);
 
     const uint32_t b_xpose_w0 = lds_xpose_warp + b_r_local * uint32_t(PackedBK) + (b_c_local ^ (b_r_local & 7u)) * 16u;
@@ -1555,7 +1562,22 @@ void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, 
         const uint32_t base = lds_team_base + uint32_t(a_slot * StageBytesA + n_wave * ALoadsPerWave * 1024) + uint32_t(lane) * 16u;
         #pragma unroll
         for(int i = 0; i < ALoadsPerWave; ++i)
-            asm volatile("ds_write_b128 %0, %1\n" :: "v"(base + uint32_t(i * 1024)), "v"(src[i]) : "memory");
+        {
+            if constexpr(SwizzleABytes)
+            {
+                // Group even and odd K bytes so the MMAC can consume the two B nibble planes.
+                const dword4_t ordered{
+                    int32_t(__builtin_amdgcn_perm(src[i][1], src[i][0], 0x06040200u)),
+                    int32_t(__builtin_amdgcn_perm(src[i][1], src[i][0], 0x07050301u)),
+                    int32_t(__builtin_amdgcn_perm(src[i][3], src[i][2], 0x06040200u)),
+                    int32_t(__builtin_amdgcn_perm(src[i][3], src[i][2], 0x07050301u))};
+                asm volatile("ds_write_b128 %0, %1\n"
+                             :: "v"(base + uint32_t(i * 1024)), "v"(ordered) : "memory");
+            }
+            else
+                asm volatile("ds_write_b128 %0, %1\n"
+                             :: "v"(base + uint32_t(i * 1024)), "v"(src[i]) : "memory");
+        }
     };
 
     const auto issue_b_stage = [&](int stage_idx, dword4_t (&b_dst)[N16Tiles][ChunksPerN16]) {
@@ -1801,9 +1823,12 @@ void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, 
                             const uint32_t raw = uint32_t(b_ready[nt][ks][d_idx]);
                             const uint32_t evens = raw & 0xf0f0f0f0u;
                             const uint32_t odds = (raw << 4) & 0xf0f0f0f0u;
-                            b_frag[kw][nt] = frag_a_t{
-                                int32_t(__builtin_amdgcn_perm(odds, evens, 0x05010400u)),
-                                int32_t(__builtin_amdgcn_perm(odds, evens, 0x07030602u))};
+                            if constexpr(SwizzleABytes)
+                                b_frag[kw][nt] = frag_a_t{int32_t(evens), int32_t(odds)};
+                            else
+                                b_frag[kw][nt] = frag_a_t{
+                                    int32_t(__builtin_amdgcn_perm(odds, evens, 0x05010400u)),
+                                    int32_t(__builtin_amdgcn_perm(odds, evens, 0x07030602u))};
                         }
                     }
                     #pragma unroll
@@ -2198,11 +2223,70 @@ void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, 
         if(iter < loop_iters)
             run_stage(0, iter);
     }
+    else if constexpr(BOverlapMode == 5)
+    {
+        (void)issue_a_sub;
+        dword4_t packed[N16Tiles][ChunksPerN16];
+        dword4_t next_a[ALoadsPerWave];
+        issue_b_stage(0, packed);
+        issue_a_sub_vgpr(0, next_a);
+        for(int stage = 0; stage < loop_iters; ++stage)
+        {
+            wasp_wait_vmcnt0();
+            __syncthreads();
+            // The transpose releases the shared LDS slot before A is stored.
+            xpose_b(packed);
+            const bool has_next = stage + 1 < loop_iters;
+            #pragma unroll
+            for(int sub = 0; sub < KSub; ++sub)
+            {
+                const int offset = stage * BK + sub * SubK;
+                write_a_vgpr_to_lds(next_a, 0);
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                __syncthreads();
+                if(sub + 1 < KSub || has_next)
+                    issue_a_sub_vgpr(offset + SubK, next_a);
+                compute_sub(0, sub, offset, packed, acc);
+                // Later substeps no longer read this chunk's registers.
+                const bool prefetch_b = has_next && sub < EarlyBChunks;
+                if(prefetch_b)
+                    issue_b_chunk_g(stage + 1, sub, packed);
+                if(sub + 1 < KSub)
+                {
+                    if(prefetch_b)
+                    {
+                        // The A load was issued before these N16Tiles B loads.
+                        __builtin_amdgcn_sched_barrier(0);
+                        asm volatile("s_waitcnt vmcnt(%0)\n" :: "n"(N16Tiles) : "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                    else
+                        wasp_wait_vmcnt0();
+                    // All readers must finish before the single slot is reused.
+                    __syncthreads();
+                }
+                else if(has_next)
+                {
+                    if constexpr(EarlyBChunks == 0)
+                        issue_b_stage(stage + 1, packed);
+                    else
+                    {
+                        #pragma unroll
+                        for(int g = EarlyBChunks; g < ChunksPerN16; ++g)
+                            issue_b_chunk_g(stage + 1, g, packed);
+                    }
+                }
+            }
+        }
+    }
     else if constexpr(BOverlapMode == 1)
     {
         (void)issue_a_sub_vgpr;
         (void)write_a_vgpr_to_lds;
-        (void)issue_b_chunk_g;
+        // Start part of the next packed B tile before the penultimate
+        // compute step. A still arrives directly in LDS.
+        static_assert(EarlyBChunks == 0 || (KParts == 1 && EarlyBChunks < ChunksPerN16 &&
+                                            !AllowPackedTail && !MaskNTail));
         dword4_t b_buf[2][N16Tiles][ChunksPerN16];
         issue_b_stage(k_part, b_buf[0]);
         issue_a_sub(k_part * BK, 0);
@@ -2232,10 +2316,23 @@ void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, 
                     const int nk_off = k_off + SubK;
                     if(do_comp && (!AllowPackedTail || nk_off < k))
                         issue_a_sub(nk_off, nxt_a);
+                    if(EarlyBChunks > 0 && sub == KSub - 2 && next_valid)
+                    {
+                        #pragma unroll
+                        for(int g = 0; g < EarlyBChunks; ++g)
+                            issue_b_chunk_g(next_stage, g, b_nxt);
+                    }
                 }
                 else if(next_valid)
                 {
-                    issue_b_stage(next_stage, b_nxt);
+                    if constexpr(EarlyBChunks > 0)
+                    {
+                        #pragma unroll
+                        for(int g = EarlyBChunks; g < ChunksPerN16; ++g)
+                            issue_b_chunk_g(next_stage, g, b_nxt);
+                    }
+                    else
+                        issue_b_stage(next_stage, b_nxt);
                     issue_a_sub(next_stage * BK, 0);
                 }
 
@@ -2244,7 +2341,12 @@ void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, 
 
                 if(sub + 1 < KSub)
                 {
-                    wasp_wait_vmcnt0();
+                    // The newer B loads may remain outstanding while
+                    // the block synchronizes on the preceding A transfer.
+                    if(EarlyBChunks > 0 && sub == KSub - 2 && next_valid)
+                        asm volatile("s_waitcnt vmcnt(%0)\n" :: "n"(EarlyBChunks * N16Tiles) : "memory");
+                    else
+                        wasp_wait_vmcnt0();
                     if constexpr(WavesN > 1)
                         __syncthreads();
                 }
@@ -2423,14 +2525,38 @@ void grouped_w4a8_nt_wideb_xpose(const Args* args, const Scales* scales, int n, 
 
 template <typename C, int BM, int WavesN, int KParts, int N16Tiles, int BK, int SubK,
           bool MaskRows, bool AllowPackedTail, bool MaskNTail, int BOverlapMode, int XposeOpt = 0,
-          int SchedMode = 0>
+          int SchedMode = 0, int EarlyBChunks = 0, bool SwizzleABytes = false>
 void launch_w4a8_wideb_xpose(const Args* args, const Scales* scales, int groups, int m, int n, int k,
                              hipStream_t stream)
 {
     constexpr int BN = WavesN * 16 * N16Tiles;
     const dim3 grid((n - 1) / BN + 1, (m - 1) / BM + 1, groups);
+    if constexpr(BM == 64 && WavesN == 4 && KParts == 1 && N16Tiles == 2 &&
+                 BK == 512 && SubK == 128 && !MaskRows && !AllowPackedTail && !MaskNTail &&
+                 BOverlapMode == 1 && XposeOpt == 19 && SchedMode == 2 &&
+                 std::is_same_v<C, ck_tile::bf16_t>)
+    {
+        if(k == 2048 && (n == 6144 || n == 7168))
+        {
+            if((n == 6144 && groups == 8) ||
+               (n == 7168 && (groups == 8 || groups == 12 || groups == 16 || groups == 24)))
+            {
+                grouped_w4a8_nt_wideb_xpose<C, BM, WavesN, KParts, N16Tiles, BK, SubK,
+                                            MaskRows, AllowPackedTail, MaskNTail, 5, XposeOpt,
+                                            SchedMode>
+                    <<<grid, WavesN * KParts * WaveSize, 0, stream>>>(args, scales, n, k);
+                return;
+            }
+            grouped_w4a8_nt_wideb_xpose<C, BM, WavesN, KParts, N16Tiles, BK, SubK,
+                                        MaskRows, AllowPackedTail, MaskNTail, BOverlapMode,
+                                        XposeOpt, SchedMode, 2>
+                <<<grid, WavesN * KParts * WaveSize, 0, stream>>>(args, scales, n, k);
+            return;
+        }
+    }
     grouped_w4a8_nt_wideb_xpose<C, BM, WavesN, KParts, N16Tiles, BK, SubK,
-                                MaskRows, AllowPackedTail, MaskNTail, BOverlapMode, XposeOpt, SchedMode>
+                                MaskRows, AllowPackedTail, MaskNTail, BOverlapMode, XposeOpt,
+                                SchedMode, EarlyBChunks, SwizzleABytes>
         <<<grid, WavesN * KParts * WaveSize, 0, stream>>>(args, scales, n, k);
 }
 
@@ -2957,6 +3083,72 @@ void launch_w4a8_nt(const Args* args, const Scales* scales, int groups, int m, i
     if(k % SharedK == 0 && n >= 128 && n % 32 == 0)
     {
         const int64_t columns = int64_t{groups} * n;
+        // Single-stage A shares LDS with the packed B transpose. For BM128
+        // all four waves fit in the A slot, so they can transpose concurrently.
+        // For smaller BM, half-wave groups keep the footprint at 8 KiB.
+        if constexpr(std::is_same_v<C, ck_tile::bf16_t>)
+        {
+            if(m == 128)
+            {
+                // Wider N tiles amortize A staging on selected deep-K shapes.
+                const bool wide_stage =
+                    (n == 4096 && ((k == 6144 && (groups == 8 || groups == 64)) ||
+                                   (k == 7168 && (groups == 8 || groups == 24 || groups >= 48)) ||
+                                   (k == 4096 && groups == 8))) ||
+                    (k == 4096 && ((n == 2048 && groups == 16) ||
+                                   (n == 3072 && groups == 12))) ||
+                    (n == 6144 && k == 7168 && groups == 12);
+                if(wide_stage)
+                    return launch_w4a8_wideb_xpose<C, 128, 8, 1, 2, 512, 128, false, false, false, 5, 19, 2, 2, true>(
+                        args, scales, groups, m, n, k, stream);
+
+                const bool swizzled_stage =
+                    (k == 2048 && ((n == 1536 && groups == 32) || (n == 4096 && groups == 64) ||
+                                   (n == 6144 && (groups == 8 || groups == 64)) ||
+                                   (n == 7168 && (groups == 12 || groups >= 24)))) ||
+                    (k == 3072 && ((n == 3072 && groups == 16) || (n == 7168 && groups == 12))) ||
+                    (k == 4096 && ((n == 3072 && (groups == 16 || groups == 24)) ||
+                                   (n == 4096 && groups == 64))) ||
+                    (n == 4096 && ((k == 6144 && (groups == 16 || groups == 32)) ||
+                                   (k == 7168 && (groups == 12 || groups == 16))));
+                if(swizzled_stage)
+                    return launch_w4a8_wideb_xpose<C, 128, 4, 1, 2, 512, 128, false, false, false, 5, 18, 2, 2, true>(
+                        args, scales, groups, m, n, k, stream);
+
+                const bool deep_k =
+                    (k == 4096 && ((n == 2048 && groups == 16) ||
+                                   (n == 3072 && groups >= 12) || (n == 4096 && groups >= 8))) ||
+                    (n == 4096 && ((k == 6144 && groups >= 16) ||
+                                   (k == 7168 && groups >= 12)));
+                const bool short_grid =
+                    (k == 2048 && ((n == 1024 && groups == 64) || (n == 1536 && groups == 32))) ||
+                    (k == 3072 && n == 3072 && groups == 16) ||
+                    (k == 3584 && n == 6144 && groups == 28);
+                if(deep_k || short_grid)
+                    return launch_w4a8_wideb_xpose<C, 128, 4, 1, 2, 512, 128, false, false, false, 5, 18, 2>(
+                        args, scales, groups, m, n, k, stream);
+            }
+            if(m == 64 &&
+               ((k == 1024 && n == 4096 && groups >= 64) ||
+                (k == 1536 && (n == 3072 || n == 4096) && columns >= 49152) ||
+                (k == 2048 && (n == 1536 || n == 4096) && groups == 32)))
+                return launch_w4a8_wideb_xpose<C, 64, 4, 1, 2, 512, 128, false, false, false, 5, 19, 2>(
+                    args, scales, groups, m, n, k, stream);
+            if(m == 32)
+            {
+                if((k == 512 && n == 2048 && groups >= 32) ||
+                   (k == 1024 && n == 4096 && groups >= 32) ||
+                   (k == 2048 && n == 7168 && (groups == 8 || groups == 12)))
+                    return launch_w4a8_wideb_xpose<C, 32, 4, 1, 2, 512, 256, false, false, false, 5, 19, 2>(
+                        args, scales, groups, m, n, k, stream);
+                if(n == 4096 && groups == 16 && (k == 1536 || k == 2048))
+                    return launch_w4a8_wideb_xpose<C, 32, 2, 1, 2, 512, 128, false, false, false, 5, 19, 2>(
+                        args, scales, groups, m, n, k, stream);
+            }
+            if(m == 16 && n == 4096 && k == 1024 && (groups == 16 || groups == 32))
+                return launch_w4a8_wideb_xpose<C, 16, 4, 1, 2, 512, 256, false, false, false, 5, 19, 1>(
+                    args, scales, groups, m, n, k, stream);
+        }
         if(m == 256 && k == 512 && n == 256 && groups == 64)
         {
             using P4_8_SP = W4WaspPackedOutput<
