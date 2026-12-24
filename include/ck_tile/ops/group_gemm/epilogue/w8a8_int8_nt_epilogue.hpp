@@ -1343,4 +1343,111 @@ struct GroupedInt8NtPairedStoreEpilogue
         });
     }
 };
+// The host probe requires complete 32-column consumer stripes and
+// whole producer panels. A wave needs 32 scales along its stripe and
+// BM along the panel. Keep only 1 + BM/64 floats per lane across the K
+// loop and gather the required values after the last stage.
+template <class P>
+struct GroupedFp8NtPrefetchedEpilogue
+{
+    static_assert(P::Transpose ? P::BM == 256 : (P::BM == 128 || P::BM == 256));
+    float stripe_scale;
+    float panel_scale[P::BM / 64];
+
+    template <class Args>
+    CK_TILE_DEVICE void prefetch(const Args& o, index_t mb, index_t nb, const Int8NtScaleArgs& scale)
+    {
+        const int wave   = static_cast<int>(get_warp_id()) - P::ProducerWaves;
+        const int stripe = nb + wave * 32;
+        if(wave < 0 || stripe >= (P::Transpose ? o.M : o.N))
+            return;
+
+        const int lane     = get_thread_id() % 64;
+        const auto* panel  = P::Transpose ? scale.b : scale.a;
+        const auto* column = P::Transpose ? scale.a : scale.b;
+        const auto dp      = P::Transpose ? scale.b_stride : scale.a_stride;
+        const auto dc      = P::Transpose ? scale.a_stride : scale.b_stride;
+        stripe_scale = column ? column[static_cast<long long>(stripe + lane % 32) * dc] : 1.0f;
+#pragma unroll
+        for(int i = 0; i < P::BM / 64; ++i)
+        {
+            const int row  = mb + lane + 64 * i;
+            panel_scale[i] = panel ? panel[static_cast<long long>(row) * dp] : 1.0f;
+        }
+    }
+
+    CK_TILE_DEVICE static float gather(float value, int lane)
+    {
+        return bit_cast<float>(__builtin_amdgcn_ds_bpermute(lane * 4, bit_cast<int>(value)));
+    }
+
+    template <class Args, class Tile>
+    CK_TILE_DEVICE void operator()(const Args& o,
+                                   index_t mb,
+                                   index_t nb,
+                                   const Tile& acc,
+                                   const Int8NtScaleArgs& scale) const
+    {
+        const int lane   = get_thread_id() % 64;
+        const int stripe = nb + (get_warp_id() - P::ProducerWaves) * 32;
+        if constexpr(P::Transpose)
+        {
+            float sa[8], sb[16];
+#pragma unroll
+            for(int i = 0; i < 8; ++i)
+                sa[i] = gather(stripe_scale, lane / 16 + 4 * i);
+#pragma unroll
+            for(int i = 0; i < 16; ++i)
+                sb[i] = gather(panel_scale[i / 4], lane % 16 + 16 * (i % 4));
+
+            auto* out = static_cast<uint16_t*>(o.e_ptr) +
+                        static_cast<long long>(stripe) * o.stride_E + mb + lane % 16;
+#pragma unroll
+            for(int j = 0; j < 8; ++j)
+#pragma unroll
+                for(int i = 0; i < 16; ++i)
+                    out[(lane / 16 + 4 * j) * o.stride_E + 16 * i] =
+                        Int8NtDequantConvert<true>::run(acc.v[i * 2 + j / 4][j % 4], sa[j] * sb[i]);
+        }
+        else
+        {
+            // Gather four packed pairs into each 16-byte output vector.
+            namespace fast = int8_nt_paired_fast;
+            using F2       = fast::FloatPair;
+            if((reinterpret_cast<uintptr_t>(o.e_ptr) & 15u) || (o.stride_E & 7))
+            {
+                GroupedInt8NtPairedStoreEpilogue<P, true>{}(o, mb, nb, acc, scale);
+                return;
+            }
+            auto* out = static_cast<uint16_t*>(o.e_ptr) +
+                        static_cast<long long>(mb) * o.stride_E + stripe;
+            const uint32_t stride = static_cast<uint32_t>(o.stride_E) * 2;
+            const auto cr = fast::make_e_rsrc(out, (P::BM - 1) * stride + 64);
+            const uint32_t off = (lane % 16) * stride + (lane / 16) * 16;
+            float sb[8];
+#pragma unroll
+            for(int j = 0; j < 8; ++j)
+                sb[j] = gather(stripe_scale, lane / 16 + j * 4);
+#pragma unroll
+            for(int i = 0; i < P::BM / 16; ++i)
+            {
+                const float sa = gather(panel_scale[i / 4], lane % 16 + (i % 4) * 16);
+                F2 factors[4];
+#pragma unroll
+                for(int j = 0; j < 4; ++j)
+                    factors[j] = fast::pk_mul(F2{sa, sa}, F2{sb[2 * j], sb[2 * j + 1]});
+                uint32_t a, b, c, d;
+                fast::scale_quad<true>(acc.v[2 * i], acc.v[2 * i + 1], factors, a, b, c, d);
+                const auto row = fast::permute_quad_to_row(
+                    (lane & 16) != 0, (lane ^ 16) * 4, (lane & 32) != 0, (lane ^ 32) * 4, a, b, c, d);
+                const uint32_t offset = __builtin_amdgcn_readfirstlane(i * 16 * stride);
+                asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen slc"
+                             :
+                             : "v"(row), "v"(off), "s"(cr), "s"(offset)
+                             : "memory");
+            }
+        }
+    }
+};
+
 } // namespace ck_tile

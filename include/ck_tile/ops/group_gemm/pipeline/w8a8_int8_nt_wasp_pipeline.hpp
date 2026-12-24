@@ -378,9 +378,13 @@ template <typename Problem,
           bool CrossHalfPrefetch = false,
           bool OverlapA1         = false,
           bool SlcProducer       = false,
-          bool SlcConsumer       = false>
+          bool SlcConsumer       = false,
+          bool ReleaseAfterRead  = false,
+          bool SwizzleProducer   = false>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
+    static_assert(!ReleaseAfterRead || (OneBarrier && CrossHalfPrefetch),
+                  "Early retirement requires one publication barrier per K stage");
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
 
     using BlockGemmShape = remove_cvref_t<typename Problem::BlockGemmShape>;
@@ -463,7 +467,10 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             static_cast<uint32_t>((m_valid > 0 ? m_valid : 0)) * pitch_bytes;
 
         AProdSrc s;
-        s.rsrc = wasp_make_buffer_rsrc(a_base, pitch_bytes, size_bytes, false);
+        // Transposed E4M3 panels with power-of-two pitches can spread
+        // adjacent rows across cache partitions with a swizzled descriptor.
+        const bool swizzle = SwizzleProducer && (pitch_bytes == 2048 || pitch_bytes == 4096);
+        s.rsrc = wasp_make_buffer_rsrc(a_base, pitch_bytes, size_bytes, swizzle);
 
         const uint32_t k_in_panel = static_cast<uint32_t>((chunk ^ row_group) * 16);
 #pragma unroll
@@ -828,6 +835,11 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                     wasp_mark_stage_ready(a[slot]);
                 }
+                // The final LDS read has completed (lgkmcnt(0)). The
+                // remaining MMACs use only registers, so the producers may
+                // start reusing this slot. Keep one epoch per K128 stage.
+                if constexpr(ReleaseAfterRead && H == 1 && G + 1 == Groups)
+                    wasp_barrier_maybe();
                 static_for<0, 2, 1>{}([&](auto kk) {
                     constexpr int K = decltype(kk)::value;
                     static_for<0, AReadBatch, 1>{}([&](auto rr) {
@@ -862,12 +874,14 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
             {
                 consume_k_stage_with_cross_half_prefetch<0>(
                     k, num_loop, b_rsrc, b_pairs, a_rb, b_regs, vmem_diag, acc, last_partial_stage, k_rem);
-                grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                if constexpr(!ReleaseAfterRead)
+                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
                 if(k + 1 < num_loop)
                 {
                     consume_k_stage_with_cross_half_prefetch<1>(
                         k + 1, num_loop, b_rsrc, b_pairs, a_rb, b_regs, vmem_diag, acc, last_partial_stage, k_rem);
-                    grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
+                    if constexpr(!ReleaseAfterRead)
+                        grouped_int8_nt_wasp_core_detail::wasp_barrier_maybe();
                 }
             }
         }

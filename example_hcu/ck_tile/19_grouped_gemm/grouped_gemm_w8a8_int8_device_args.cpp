@@ -812,6 +812,11 @@ int probe_nt_core(const Problem* p, uint32_t req_id, SelectedPlan& plan)
     if(inst.id == 0 || inst.c_data_type != p->c_data_type ||
        inst.dtype != to_w8a8_dtype(p->a_data_type))
         return Unsupported;
+    if(ck_tile::is_gfx938_e4m3_nt_key(inst.key) &&
+       (to_grouped_gemm_arch(shape.target) != ck_tile::GroupedGemmArch::gfx938 ||
+        ck_tile::get_num_cu() != 64 || !shape.uniform || shape.dense ||
+        p->max_stride_a != shape.k || p->max_stride_b != shape.k || p->max_stride_c != shape.n))
+        return Unsupported;
     if(!has_nt_provider(inst.dtype))
         return UnsupportedArch;
     const int ok = call_nt_probe(inst.dtype,
@@ -942,7 +947,9 @@ bool fill_candidate_metadata(uint32_t id, MetadataOut* out, int& missing_arch_st
         out->struct_size        = out_size;
         out->abi_version        = V2Abi;
         out->instance_id        = id;
-        out->architecture_mask  = arch_mask_for_dtype(info_inst.dtype);
+        out->architecture_mask  = ck_tile::is_gfx938_e4m3_nt_key(info_inst.key)
+                                      ? CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX938_V1
+                                      : arch_mask_for_dtype(info_inst.dtype);
         out->a_data_type_mask   = dtype_mask_for_dtype(info_inst.dtype);
         out->b_data_type_mask   = dtype_mask_for_dtype(info_inst.dtype);
         out->c_data_type_mask =
@@ -1102,8 +1109,9 @@ extern "C" int ck_tile_hcu_grouped_gemm_list_candidates_v2(
                 continue;
             for(auto key : ck_tile::int8_nt_instance_keys)
             {
-                emit_id(ck_tile::w8a8_nt_public_id(key, dt, false));
-                emit_id(ck_tile::w8a8_nt_public_id(key, dt, true));
+                for(const bool fp16 : {false, true})
+                    if(const auto id = ck_tile::w8a8_nt_public_id(key, dt, fp16))
+                        emit_id(id);
             }
         }
         *count = total;

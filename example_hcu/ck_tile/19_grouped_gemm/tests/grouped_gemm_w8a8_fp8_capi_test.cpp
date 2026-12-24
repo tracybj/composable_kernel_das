@@ -107,6 +107,59 @@ int main()
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_W8A8_FP8_NT)
             CHECK_CAPI(rc == CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1);
             CHECK_CAPI(sel.reason == CK_TILE_HCU_GROUPED_GEMM_SELECTION_W8A8_FP8_NT_V2);
+
+            // A fixed E4M3-only ID must be usable exactly on the target
+            // device and must reject incompatible calls via the public API.
+            const auto mixed_id = ck_tile::w8a8_nt_public_id(
+                ck_tile::Int8NtInstanceKey::Fp8MixedM128N256K256W8,
+                ck_tile::W8a8NtDataType::fp8_e4m3,
+                false);
+            CHECK_CAPI(mixed_id != 0);
+            CHECK_CAPI(ck_tile_hcu_grouped_gemm_query_instance_v2(mixed_id, &info) ==
+                       CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1);
+            CHECK_CAPI(info.architecture_mask ==
+                       CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX938_V1);
+            CHECK_CAPI(info.a_data_type_mask ==
+                       CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP8_E4M3_V2);
+            CHECK_CAPI(info.c_data_type_mask ==
+                       CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V2);
+            auto supported = [&](const ck_tile_hcu_grouped_gemm_problem_v2& p) {
+                ck_tile_hcu_grouped_gemm_candidate_probe_v2 probe{};
+                probe.struct_size = sizeof(probe);
+                probe.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION_V2;
+                CHECK_CAPI(ck_tile_hcu_grouped_gemm_probe_instance_v2(&p, mixed_id, &probe) ==
+                           CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1);
+                return probe.support_status == CK_TILE_HCU_GROUPED_GEMM_SUPPORT_SUPPORTED_V1;
+            };
+            prob.quant_flags = CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_SCALE_DTYPE_FP32_V2;
+            prob.group_count = 16;
+            prob.max_m = prob.m.extent = 128;
+            prob.max_stride_a = prob.max_stride_b = prob.k.extent = 2048;
+            prob.max_stride_c = prob.n.extent = 4096;
+            const bool applicable =
+                target == ck_tile::hcu_target_enum::gfx938 && ck_tile::get_num_cu() == 64;
+            CHECK_CAPI(supported(prob) == applicable);
+            CHECK_CAPI(ck_tile_hcu_grouped_gemm_select_device_args_v2(&prob, &sel) ==
+                       CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1);
+            CHECK_CAPI((sel.instance_id == mixed_id) == applicable);
+            auto bad = prob;
+            bad.max_stride_c += 16;
+            CHECK_CAPI(!supported(bad));
+            bad = prob;
+            bad.k_batch = 2;
+            CHECK_CAPI(!supported(bad));
+            bad = prob;
+            bad.quant_flags |= CK_TILE_HCU_GROUPED_GEMM_QUANT_FLAG_DENSE_CHANNEL_SCALE_V2;
+            CHECK_CAPI(!supported(bad));
+            bad = prob;
+            bad.max_stride_a = bad.max_stride_b = bad.k.extent = 2176;
+            CHECK_CAPI(!supported(bad));
+            bad = prob;
+            bad.c_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V2;
+            CHECK_CAPI(!supported(bad));
+            bad = prob;
+            bad.a_data_type = bad.b_data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP8_E5M2_V2;
+            CHECK_CAPI(!supported(bad));
 #else
             CHECK_CAPI(rc == CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_ARCH_V1);
 #endif

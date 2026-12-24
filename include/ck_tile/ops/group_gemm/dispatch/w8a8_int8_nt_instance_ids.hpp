@@ -39,8 +39,17 @@ constexpr std::uint32_t w8a8_nt_dtype_base(W8a8NtDataType dtype)
     }
 }
 
+// Reserve 0x10100..0x101ff for gfx938 E4M3/BF16-only NT instances.
+constexpr bool is_gfx938_e4m3_nt_key(std::uint32_t key)
+{
+    return key >= 0x10100 && key < 0x10200;
+}
+
 constexpr std::uint32_t w8a8_nt_public_id(Int8NtInstanceKey key, W8a8NtDataType dtype, bool fp16)
 {
+    if(is_gfx938_e4m3_nt_key(static_cast<std::uint32_t>(key)) &&
+       (dtype != W8a8NtDataType::fp8_e4m3 || fp16))
+        return 0;
     return key == Int8NtInstanceKey::none
                ? 0
                : w8a8_nt_dtype_base(dtype) | (fp16 ? Int8NtFp16Bit : 0) |
@@ -68,6 +77,9 @@ constexpr Int8NtInstanceKey w8a8_nt_instance_key(std::uint32_t id)
     if((base != Int8NtInstanceBase && base != Fp8E4m3NtInstanceBase &&
         base != Fp8E5m2NtInstanceBase) ||
        (id & ~valid_bits) != 0)
+        return Int8NtInstanceKey::none;
+    if(is_gfx938_e4m3_nt_key(id & Int8NtKeyMask) &&
+       (base != Fp8E4m3NtInstanceBase || (id & Int8NtFp16Bit)))
         return Int8NtInstanceKey::none;
     return static_cast<Int8NtInstanceKey>(id & Int8NtKeyMask);
 }

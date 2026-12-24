@@ -126,6 +126,28 @@ struct W8a8NtInstances
                                                          MaskInactiveN_,
                                                          SlcOriginalB_>;
 
+
+    // Grouped E4M3. Producer waves share an A panel and each consumer owns
+    // 32 columns. Prefetch the first high-K fragment during the low half.
+    template <int Rows, int Waves, bool Transpose_ = false, int Cluster = 1,
+              bool SlcA = false, bool SlcB = false, bool Release = (Rows == 256)>
+    struct Fp8Wasp : ck_tile::GroupedInt8NtWaspCoreProblem<
+                         Rows, Transpose_, Waves, Cluster, 2, true, true, 0, false,
+                         int8_nt_b_address::ByteOffset, Waves, true, InDataType_>
+    {
+        using Base = ck_tile::GroupedInt8NtWaspCoreProblem<
+            Rows, Transpose_, Waves, Cluster, 2, true, true, 0, false,
+            int8_nt_b_address::ByteOffset, Waves, true, InDataType_>;
+        static constexpr bool TransposedSnake = Transpose_;
+        static constexpr bool DisableSnake    = !Transpose_ && Rows != 256;
+        using Pipeline = GroupedInt8NtWaspPipeline<typename Base::PipelineProblem,
+                                                   GemmPipelineAgBgCrCompV4DefaultPolicy,
+                                                   Waves, 2, true, true, 0, false,
+                                                   int8_nt_b_address::ByteOffset, true,
+                                                   false, true, true, SlcA, SlcB,
+                                                   Release, Transpose_>;
+    };
+
     using RawAlignedM16N32K512 =
         TileProblem<16, 32, 512, 1, 2, false, true, true, true, 2, true, 0, false, false, true>;
     using RawM32N64K256W4 =

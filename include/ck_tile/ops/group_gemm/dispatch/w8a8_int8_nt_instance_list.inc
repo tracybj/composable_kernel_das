@@ -352,6 +352,85 @@ CK_INT8_NT_INSTANCE(int8_nt_wasp_m128_record1024_a2, 19007, WASP,
                         /* BAddress = */ int8_nt_b_address::IndexedRecord,
                         /* ConsumerWaves = */ 8,
                         /* MaskInactiveN = */ true>))
+
+// gfx938, 64 CU, E4M3 inputs with BF16 output and row/column scales.
+CK_INT8_NT_INSTANCE(Fp8DirectM16N64K256Slc, 0x10101, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<true>)
+CK_INT8_NT_INSTANCE(Fp8VPrefM16N64K256Masked, 0x10102, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<false, true, 1>)
+CK_INT8_NT_INSTANCE(Fp8VPref3M32N64K256Masked, 0x10103, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<true, true, 3, 32>)
+CK_INT8_NT_INSTANCE(Fp8VPrefM16N64K256Slc, 0x10104, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<true, false, 1>)
+CK_INT8_NT_INSTANCE(Fp8VPrefM32N96K256, 0x10105, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<false, false, 1, 32>)
+CK_INT8_NT_INSTANCE(Fp8MixedM64N128K256, 0x10107, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<64, 128, 256, true, false>)
+CK_INT8_NT_INSTANCE(Fp8MixedM32N64K256Slc, 0x10108, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<32, 64, 256, true, true>)
+CK_INT8_NT_INSTANCE(Fp8MixedM64N128K256Slc, 0x10109, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<64, 128, 256, true, true>)
+CK_INT8_NT_INSTANCE(Fp8MixedM32N128K512Slc, 0x1010a, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<32, 128, 512, false, true>)
+CK_INT8_NT_INSTANCE(Fp8MixedM32N128K512, 0x1010b, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<32, 128, 512, false, false>)
+CK_INT8_NT_INSTANCE(Fp8MixedM32N128K512DeferA, 0x1010c, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<32, 128, 512, true, false>)
+CK_INT8_NT_INSTANCE(Fp8VPref2M16N64K256Slc, 0x1010d, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<true, false, 2>)
+CK_INT8_NT_INSTANCE(Fp8VPref2M32N96K256, 0x1010e, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<false, false, 2, 32>)
+CK_INT8_NT_INSTANCE(Fp8VPref4M16N64K256Masked, 0x1010f, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<false, true, 4>)
+CK_INT8_NT_INSTANCE(Fp8VPref5M16N64K256Masked, 0x10110, E4M3_SMALL,
+                    GroupedFp8NtSmallMKernel<false, true, 5>)
+CK_INT8_NT_INSTANCE(Fp8MixedM128N256K256W8, 0x10124, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<128, 256, 256, true, true, 32, 4>)
+CK_INT8_NT_INSTANCE(Fp8MixedM128N256K256W16, 0x10125, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<128, 256, 256, true, true, 16, 4>)
+CK_INT8_NT_INSTANCE(Fp8MixedM64N128K256Batch2, 0x10126, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<64, 128, 256, true, true, 16, 2>)
+CK_INT8_NT_INSTANCE(Fp8MixedM32N64K256MaskedN, 0x10127, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<32, 64, 256, true, false, 16, 2, 2, 6, false, true>)
+CK_INT8_NT_INSTANCE(Fp8MixedM64N128K256MaskedN, 0x10128, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<64, 128, 256, true, false, 16, 4, 2, 6, false, true>)
+CK_INT8_NT_INSTANCE(Fp8MixedM64N128K256MaskedK, 0x10131, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<64, 128, 256, true, false, 16, 4, 2, 5, true>)
+CK_INT8_NT_INSTANCE(Fp8MixedM128N256K256MaskedN, 0x10129, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<128, 256, 256, true, true, 32, 4, 2, 6, false, true>)
+CK_INT8_NT_INSTANCE(Fp8MixedM128N256K256MaskedK, 0x10132, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<128, 256, 256, true, true, 32, 4, 2, 5, true>)
+CK_INT8_NT_INSTANCE(Fp8MixedM32N64K256Triple, 0x1012a, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<32, 64, 256, true, true, 16, 2, 3>)
+CK_INT8_NT_INSTANCE(Fp8MixedM64N128K256Triple, 0x1012c, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<64, 128, 256, true, true, 16, 2, 3>)
+CK_INT8_NT_INSTANCE(Fp8MixedM64N256K256Triple, 0x1012d, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<64, 256, 256, true, true, 16, 2, 3>)
+CK_INT8_NT_INSTANCE(Fp8MixedM32N64K256x6, 0x1012e, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<32, 64, 256, true, true, 16, 2, 3, 6>)
+CK_INT8_NT_INSTANCE(Fp8MixedM64N128K256x4, 0x1012f, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<64, 128, 256, true, true, 16, 4, 2, 4>)
+CK_INT8_NT_INSTANCE(Fp8MixedM32N128K512x2, 0x10130, E4M3_SMALL,
+                    GroupedFp8NtMixedKernel<32, 128, 512, true, true, 16, 1, 2, 2>)
+CK_INT8_NT_INSTANCE(Fp8PairedM64N384Slc, 0x10113, E4M3_PAIRED_WASP,
+                    CK_NT_TMPL(Fp8Wasp<64, 12, false, 1, false, true>))
+CK_INT8_NT_INSTANCE(Fp8PairedM128N192Slc, 0x10114, E4M3_PAIRED_WASP,
+                    CK_NT_TMPL(Fp8Wasp<128, 6, false, 1, false, true>))
+CK_INT8_NT_INSTANCE(Fp8PairedM128N256, 0x10115, E4M3_PAIRED_WASP,
+                    CK_NT_TMPL(Fp8Wasp<128, 8>))
+CK_INT8_NT_INSTANCE(Fp8PairedM128N384, 0x10116, E4M3_PAIRED_WASP,
+                    CK_NT_TMPL(Fp8Wasp<128, 12>))
+CK_INT8_NT_INSTANCE(Fp8PairedM128N256Prefetch, 0x10117, E4M3_WASP,
+                    CK_NT_TMPL(Fp8Wasp<128, 8, false, 1, false, false, true>))
+CK_INT8_NT_INSTANCE(Fp8TransM384N256SnakeG4, 0x10120, E4M3_WASP,
+                    CK_NT_TMPL(Fp8Wasp<256, 12, true, 4>))
+CK_INT8_NT_INSTANCE(Fp8TransM384N256SnakeSlcA, 0x10121, E4M3_WASP,
+                    CK_NT_TMPL(Fp8Wasp<256, 12, true, 8, true>))
+CK_INT8_NT_INSTANCE(Fp8PairedM256N384G1, 0x10122, E4M3_WASP,
+                    CK_NT_TMPL(Fp8Wasp<256, 12>))
+CK_INT8_NT_INSTANCE(Fp8PairedM256N256Prefetch, 0x10123, E4M3_WASP,
+                    CK_NT_TMPL(Fp8Wasp<256, 8>))
+
 #ifdef CK_NT_TYPE_DEFINED_LOCALLY
 #undef CK_NT_TYPE
 #undef CK_NT_TYPE_DEFINED_LOCALLY

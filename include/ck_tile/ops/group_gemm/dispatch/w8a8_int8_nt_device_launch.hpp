@@ -33,11 +33,10 @@ int launch_w8a8_int8_nt_wasp(
                                            : CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INTERNAL_ERROR_V1;
 }
 
-template <bool BF, class P>
+template <bool BF, class P, class Kernel = GroupedInt8NtScaledTileKernel<P, BF>>
 int launch_w8a8_int8_nt_cooperative(
     const void* args, const void* scales, int groups, int m, int n, hipStream_t stream)
 {
-    using Kernel = GroupedInt8NtScaledTileKernel<P, BF>;
     dim3 grid(P::MFirst ? (m + P::BM - 1) / P::BM : (n + P::BN - 1) / P::BN,
               P::MFirst ? (n + P::BN - 1) / P::BN : (m + P::BM - 1) / P::BM,
               groups);

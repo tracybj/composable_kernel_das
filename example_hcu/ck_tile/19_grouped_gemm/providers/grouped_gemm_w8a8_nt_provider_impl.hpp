@@ -100,9 +100,21 @@ inline int w8a8_nt_probe_private_impl(unsigned instance,
 #define CK_INT8_NT_PROBE_WASP(name, ...)     case Int8NtInstanceKey::name:                return probe_nt_wasp<__VA_ARGS__>(g, m, n, k, max_stride_a, max_stride_b, uniform);
 #define CK_INT8_NT_PROBE_PAIRED_WASP(name, ...) CK_INT8_NT_PROBE_WASP(name, __VA_ARGS__)
 #define CK_INT8_NT_PROBE_K_PARALLEL(name, rows)     case Int8NtInstanceKey::name:                       return probe_nt_k_parallel<rows>(g, m, n, k, uniform, dense_or_contig);
+#define CK_INT8_NT_PROBE_E4M3_PAIRED_WASP(name, ...) CK_INT8_NT_PROBE_PAIRED_WASP(name, __VA_ARGS__)
+#define CK_INT8_NT_PROBE_E4M3_SMALL(name, ...)                                                    \
+    case Int8NtInstanceKey::name:                                                                 \
+        return uniform && !dense && dense_or_contig && g > 0 && g <= 65535 &&                     \
+               __VA_ARGS__::supports(m, n, k);
+#define CK_INT8_NT_PROBE_E4M3_WASP(name, ...)                                                     \
+    case Int8NtInstanceKey::name:                                                                 \
+        return n % 256 == 0 && k % 128 == 0 &&                                                    \
+               probe_nt_wasp<__VA_ARGS__>(g, m, n, k, max_stride_a, max_stride_b, uniform);
 #define CK_INT8_NT_INSTANCE(name, value, kind, ...) CK_INT8_NT_PROBE_##kind(name, __VA_ARGS__)
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_list.inc"
 #undef CK_INT8_NT_INSTANCE
+#undef CK_INT8_NT_PROBE_E4M3_PAIRED_WASP
+#undef CK_INT8_NT_PROBE_E4M3_SMALL
+#undef CK_INT8_NT_PROBE_E4M3_WASP
 #undef CK_INT8_NT_PROBE_K_PARALLEL
 #undef CK_INT8_NT_PROBE_PAIRED_WASP
 #undef CK_INT8_NT_PROBE_WASP

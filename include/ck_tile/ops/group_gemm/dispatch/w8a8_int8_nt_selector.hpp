@@ -366,11 +366,194 @@ constexpr Int8NtInstanceKey select_int8_nt_base_instance(const GroupedGemmProble
 
 namespace int8_selector_detail {
 
+// Measured on 64-CU gfx938 with uniform E4M3 row/column-scaled inputs.
+// The v2 NT entry point has already checked k_batch == 1.
+constexpr Instance select_gfx938_e4m3_nt(const GroupedGemmProblem& problem,
+                                          int m,
+                                          int compute_units,
+                                          const Int8NtSelectionDomain& domain,
+                                          W8a8NtDataType dtype)
+{
+    if(dtype != W8a8NtDataType::fp8_e4m3 || problem.arch != GroupedGemmArch::gfx938 ||
+       compute_units != 64 || !domain.is_fp8_arch || domain.fp16_output ||
+       domain.dense_scalar_a || !domain.uniform_nonempty || !domain.contiguous_operands ||
+       !domain.raw_transposed || problem.m.kind != GroupedGemmDimensionKind::common ||
+       problem.m.extent != m || problem.may_have_empty_groups || problem.group_lengths_are_ragged ||
+       !is_valid_w8a8_nt_problem(problem, dtype))
+        return Instance::none;
+
+    const int n = problem.n.extent;
+    const int k = problem.k.extent;
+    const int g = problem.group_count;
+    if(n < 256 || n > 8192 || k < 512 || k > 8192)
+        return Instance::none;
+
+    const int columns = n * g;
+    if(m <= 16 && m > 0 && n % 16 == 0 && k % 16 == 0)
+    {
+        if(m == 1 && k >= 7168 && int8_nt_vector_domain(n, k))
+            return Instance::KParallelDecode_m1;
+        if(k > 1024 && k < 1280)
+            return m > 4 ? Instance::Fp8VPref5M16N64K256Masked
+                         : Instance::Fp8VPref4M16N64K256Masked;
+        if(k % 256 != 0)
+            return Instance::Fp8VPrefM16N64K256Masked;
+        // Keep the old small-grid paths when extra LDS barriers cost more
+        // than the transposed store saves.
+        const int blocks = columns / 64;
+        if((m > 8 && blocks <= 4 * compute_units) ||
+           (m > 4 && blocks == 4 * compute_units && k >= 2048))
+            return Instance::none;
+        // With a long grid, keeping two groups of vector loads in
+        // flight hides more of the short K-loop startup cost.
+        if(m >= 8 && n % 64 == 0 && (k % 512 == 0 || k >= 1536) && blocks >= 8 * compute_units &&
+           (blocks <= 32 * compute_units || k <= 2048 ||
+            (k <= 4096 && blocks <= 256 * compute_units)))
+            return Instance::Fp8VPref2M16N64K256Slc;
+        if(n % 64 != 0 || blocks >= 8 * compute_units)
+            return Instance::Fp8VPrefM16N64K256Slc;
+        return Instance::Fp8DirectM16N64K256Slc;
+    }
+
+    // Partial N tiles need masked scales and stores. On a short K
+    // tail the mixed kernel can also mask the last A and B vectors.
+    const bool short_tail = k > 1024 && k < 1280 && k % 128 != 0 && n % 256 == 0;
+    const bool narrow_n   = n % 16 == 0 && n % 256 != 0 && k == 1536;
+    if(short_tail || narrow_n)
+    {
+        if(m == 32)
+            return short_tail ? Instance::Fp8VPref3M32N64K256Masked
+                              : Instance::Fp8MixedM32N64K256MaskedN;
+        if(m == 64)
+            return short_tail ? Instance::Fp8MixedM64N128K256MaskedK
+                              : Instance::Fp8MixedM64N128K256MaskedN;
+        if(m == 128)
+            return short_tail ? Instance::Fp8MixedM128N256K256MaskedK
+                              : Instance::Fp8MixedM128N256K256MaskedN;
+    }
+    if(!int8_nt_vector_domain(n, k))
+        return Instance::none;
+
+    if(!domain.native_wasp)
+        return Instance::none;
+    if(m == 32)
+    {
+        // With 16 columns per wave, double-buffer the shared A panel
+        // while each wave keeps its B fragments in registers.
+        if(k == 512 || k == 768)
+            return Instance::Fp8MixedM32N64K256Slc;
+        // Short, fixed K loops avoid the generic drain on long grids.
+        // For K2048 the third stage only pays off at intermediate sizes.
+        if(k == 1024 && columns >= 4096 * compute_units)
+            return Instance::Fp8MixedM32N128K512x2;
+        if(k == 1536 && columns >= 512 * compute_units)
+            return Instance::Fp8MixedM32N64K256x6;
+        if(k == 2048 && columns >= 896 * compute_units && columns <= 3072 * compute_units)
+            return Instance::Fp8MixedM32N64K256Triple;
+        if(k == 1536 || (k == 2048 && columns < 512 * compute_units))
+            return Instance::Fp8MixedM32N64K256Slc;
+        if(k == 1024 || k == 2048)
+        {
+            if(k == 1024 || columns < 1536 * compute_units)
+                return Instance::Fp8MixedM32N128K512Slc;
+            return columns <= 4096 * compute_units ? Instance::Fp8MixedM32N128K512
+                                                  : Instance::Fp8MixedM32N128K512DeferA;
+        }
+        // A 96-column block can amortize the second prefetch slot on
+        // long grids. For shorter grids prefer complete consumer stripes.
+        if(k >= 3072 && k % 256 == 0 &&
+           (columns >= 1024 * compute_units || (n % 96 == 0 && k <= 4096)))
+        {
+            if(k % 512 == 0 && columns <= 16384 * compute_units)
+                return Instance::Fp8VPref2M32N96K256;
+            return Instance::Fp8VPrefM32N96K256;
+        }
+    }
+    if(m == 64)
+    {
+        if(k == 1024 && columns >= 1024 * compute_units)
+            return Instance::Fp8MixedM64N128K256x4;
+        if(k <= 2048 && (k % 512 == 0 || k == 768))
+        {
+            if(k <= 1024 || columns <= 2048 * compute_units)
+                return Instance::Fp8MixedM64N128K256Slc;
+            return Instance::Fp8MixedM64N128K256;
+        }
+        // Keep the old partial-wave path when the wide tile leaves
+        // a short tail. On long K, use narrower stripes to hide latency.
+        const int grid = columns / 256;
+        if(k == 3072 && grid == 3 * compute_units / 2)
+            return Instance::Fp8MixedM64N128K256Batch2;
+        if(k == 4096 && grid >= 2 * compute_units && grid <= 4 * compute_units &&
+           grid % compute_units == 0)
+            return Instance::Fp8MixedM64N256K256Triple;
+        if(k % 256 == 0 &&
+           ((k >= 3072 && k <= 3584 && grid >= 3 * compute_units) ||
+            (k >= 6144 && grid >= 2 * compute_units && grid <= 4 * compute_units)))
+            return Instance::Fp8MixedM64N128K256Triple;
+        if(k >= 3072 && n % 384 == 0 && columns > 256 * compute_units &&
+           columns < 384 * compute_units)
+            return Instance::Fp8PairedM64N384Slc;
+    }
+    if(m == 128)
+    {
+        const int tiles = g * (n / 256);
+        // Limit the number of live A fragments by reading four at
+        // a time. Use more waves per block for long K loops.
+        if(k >= 6144 && k % 256 == 0 && tiles >= 2 * compute_units)
+            return Instance::Fp8MixedM128N256K256W16;
+        if((k == 2048 && tiles >= 4 * compute_units) ||
+           (k >= 3072 && k <= 4096 && k % 256 == 0 &&
+            (tiles >= 3 * compute_units || tiles == 2 * compute_units)))
+            return Instance::Fp8MixedM128N256K256W8;
+        // Use one CTA wave for the short 384-column grid. For an
+        // underfilled grid of 192-column blocks, retain the narrow tile.
+        if(k >= 1024 && n % 384 == 0)
+        {
+            if(columns > 256 * compute_units && columns <= 384 * compute_units)
+                return Instance::Fp8PairedM128N384;
+            if(columns < 768 * compute_units && (columns / 192) % compute_units == 0 &&
+               tiles % compute_units != 0)
+                return Instance::Fp8PairedM128N192Slc;
+        }
+        if(k <= 1024 || (k <= 2048 && tiles >= compute_units))
+            return Instance::Fp8PairedM128N256Prefetch;
+        if(k >= 6144 && tiles >= compute_units && tiles % compute_units == 0)
+            return Instance::Fp8PairedM128N256;
+        if(k == 2048 && tiles * 4 == 3 * compute_units)
+            return Instance::PairedM128N256Decode;
+        if(((k >= 3072 && k <= 3584) || k >= 6144) && tiles >= 2 * compute_units)
+            return Instance::PairedM128N256;
+    }
+    if(m >= 2048 && m % 256 == 0 && n >= 1024 && g >= 4)
+    {
+        // Pair columns in the original orientation when a short grid
+        // would leave the last 384-row tile mostly empty.
+        if(k <= 2048 && ((n == 1024 && (m == 2048 || (m == 4096 && g <= 8))) ||
+                         (m == 2048 && n >= 4096 && n % 384 != 0 && g <= 6)))
+            return Instance::Fp8PairedM256N256Prefetch;
+        if(n % 384 == 0 && (m == 2048 || m == 8192 || k >= 3072 ||
+                           (n <= 1536 && g <= 32) || (n <= 3072 && g <= 6)))
+            return Instance::Fp8PairedM256N384G1;
+        if(m == 2048 && n >= 4096 && k >= 4096 && g <= 16)
+            return Instance::Fp8PairedM256N384G1;
+        if(m >= 8192 && k <= 2048 && (n % 384 != 0 || m >= 16384))
+            return Instance::Fp8TransM384N256SnakeSlcA;
+        return Instance::Fp8TransM384N256SnakeG4;
+    }
+    return Instance::none;
+}
+
 constexpr Instance select_fp8_nt_instance(const GroupedGemmProblem& problem,
                                           int m,
                                           int compute_units,
-                                          const Int8NtSelectionDomain& domain)
+                                          const Int8NtSelectionDomain& domain,
+                                          W8a8NtDataType dtype = W8a8NtDataType::int8)
 {
+    const auto tuned = select_gfx938_e4m3_nt(problem, m, compute_units, domain, dtype);
+    if(tuned != Instance::none)
+        return tuned;
+
     const int n      = problem.n.extent;
     const int k      = problem.k.extent;
     const int groups = problem.group_count;
@@ -652,7 +835,7 @@ inline std::uint32_t select_w8a8_nt_instance(const GroupedGemmProblem& problem,
     if(domain.is_fp8_arch || dtype != W8a8NtDataType::int8)
     {
         const auto selected =
-            int8_selector_detail::select_fp8_nt_instance(problem, max_m, compute_units, domain);
+            int8_selector_detail::select_fp8_nt_instance(problem, max_m, compute_units, domain, dtype);
         return w8a8_nt_public_id(selected, dtype, domain.fp16_output);
     }
     const int n         = problem.n.extent;
