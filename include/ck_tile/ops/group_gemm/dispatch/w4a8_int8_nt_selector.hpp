@@ -106,6 +106,10 @@ constexpr Instance select_prefill(const Selection& s)
         return Instance::WaspM256N256Narrow;
     }
 
+    if(s.m == 256 && !fp16 && s.n == 256 && s.k <= 1024 && s.k % 256 == 0 &&
+       s.ctas_for_tile(128, 128) >= 3 * cus)
+        return Instance::WideB_M128W8_BK256_DirectB;
+
     if(s.m == 256 && s.n >= 512)
     {
         if(s.k <= 2048)
@@ -120,7 +124,8 @@ constexpr Instance select_prefill(const Selection& s)
         {
             const std::int64_t ctas256   = s.ctas_for_tile(256, 384);
             const std::int64_t rounds256 = ceil_div(ctas256, cus);
-            if(ctas256 * 10 >= 9 * rounds256 * cus)
+            if(ctas256 * 10 >= 9 * rounds256 * cus ||
+               (rounds256 == 1 && ctas256 * 5 >= 4 * cus))
                 return Instance::WaspM256N384;
             const std::int64_t ctas128   = 2 * ctas256;
             const std::int64_t rounds128 = ceil_div(ctas128, cus);
@@ -155,7 +160,9 @@ constexpr Instance select_small_m_decode(const Selection& s)
                 return Instance::Reg_Narrow_K256;
             if((s.k >= 5120 || (s.k == 3584 && s.columns >= 65536)) && s.n % 128 == 0 &&
                s.columns >= 32768)
-                return s.k == 8192 ? Instance::Reg_Tile4_K1024 : Instance::CompactM2_N2_K512;
+                return s.k == 8192 ? Instance::Reg_Tile4_K1024
+                                   : (s.has_80_cu() && !s.domain.fp16_output && s.domain.dense_operands && s.domain.uniform_nonempty && s.k <= 6144 ? Instance::CompactM2_N2_K512_DirectB
+                                                            : Instance::CompactM2_N2_K512);
             if(s.k <= 768)
                 return Instance::OneRow_K8W2;
             if(s.k <= 1024)
@@ -174,8 +181,10 @@ constexpr Instance select_small_m_decode(const Selection& s)
     if(s.m == 2)
     {
         if(n128 && s.k >= 3072 && s.columns >= 32768)
-            return (s.k >= 6144 && s.groups >= 64) ? Instance::Reg_Wide_K512
-                                                   : Instance::CompactM2_N2_K512;
+            return (s.k >= 6144 && s.groups >= 64)
+                       ? Instance::Reg_Wide_K512
+                       : (s.has_80_cu() && !s.domain.fp16_output && s.domain.dense_operands && s.domain.uniform_nonempty && s.k <= 6144 ? Instance::CompactM2_N2_K512_DirectB
+                                                : Instance::CompactM2_N2_K512);
         if(n128 && s.k == 2048 && s.columns >= 32768)
             return Instance::Reg_Narrow_K256;
         if(n128 && s.k == 1536 && s.columns >= 65536)
