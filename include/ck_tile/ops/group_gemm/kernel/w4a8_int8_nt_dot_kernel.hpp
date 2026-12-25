@@ -193,7 +193,8 @@ template <typename C,
           bool ParallelReduce   = false,
           bool CoalescedWeight  = false,
           bool AllowPackedTail  = false,
-          int CompactM          = 0>
+          int CompactM          = 0,
+          bool AllowNTail       = false>
 __global__ void grouped_w4a8_nt_k_tile_kernel(const W4a8KernelArgs* args,
                                               const W4a8ScaleArgs* scales,
                                               int common_n,
@@ -259,9 +260,10 @@ __global__ void grouped_w4a8_nt_k_tile_kernel(const W4a8KernelArgs* args,
     const int stride_b  = arg.stride_Bs[0];
     const bool aligned  = ((reinterpret_cast<uintptr_t>(a) | unsigned(stride_a)) % AAlignment == 0) &&
                          ((reinterpret_cast<uintptr_t>(b) | unsigned(stride_b)) % BAlignment == 0);
+    constexpr bool CompactNTailFast = AllowNTail && CompactM > 0 && DirectWeight;
     if(!aligned || (DirectCompactB && uint64_t(common_n) * uint32_t(stride_b) > UINT32_MAX) ||
        (!DirectActivation && block_m + Tile::BlockM > arg.M) ||
-       block_n + Tile::BlockN > arg.N)
+       (block_n + Tile::BlockN > arg.N && !(CompactNTailFast && arg.N % W4a8Mmac::kN == 0)))
     {
         if(k_part == 0 && first_m < arg.M && first_n < arg.N)
         {
@@ -313,11 +315,16 @@ __global__ void grouped_w4a8_nt_k_tile_kernel(const W4a8KernelArgs* args,
             const auto* b_row    = b + int64_t{block_n + row_n} * stride_b + row_k / 2;
             #pragma unroll
             for(int j = 0; j < NTiles; ++j)
-                __builtin_memcpy(
-                    &packed_b[j],
-                    __builtin_assume_aligned(
-                        b_row + int64_t{j * W4a8Mmac::kN} * stride_b + kb / 2, BAlignment),
-                    sizeof(WeightVector));
+            {
+                if(!CompactNTailFast || block_n + row_n + j * W4a8Mmac::kN < common_n)
+                    __builtin_memcpy(
+                        &packed_b[j],
+                        __builtin_assume_aligned(
+                            b_row + int64_t{j * W4a8Mmac::kN} * stride_b + kb / 2, BAlignment),
+                        sizeof(WeightVector));
+                else
+                    packed_b[j] = {};
+            }
         }
         ActivationVector a_regs[MTiles]{};
         if constexpr(DirectActivation)
@@ -490,7 +497,7 @@ __global__ void grouped_w4a8_nt_k_tile_kernel(const W4a8KernelArgs* args,
             const int col     = element % Columns;
             const int m       = first_m + row;
             const int n       = block_n + col;
-            if(row < CompactM && m < arg.M)
+            if(row < CompactM && m < arg.M && (!CompactNTailFast || n < arg.N))
             {
                 int32_t acc_sum = 0;
                 #pragma unroll

@@ -262,12 +262,20 @@ constexpr Instance select_unaligned_decode(const Selection& s)
 {
     if(!s.domain.fp16_output && s.domain.dense_operands && s.has_80_cu() && s.groups >= 128)
     {
-        if(s.n % 32 == 16 && s.k == 1536)
+        if(s.n >= 128 && s.n % 32 == 16 && s.k >= 1024 && s.k % 512 == 0)
         {
-            if(s.m == 8)
-                return Instance::WaveKParts_M16N4_K4_BK256_MaskMN;
+            if(s.m <= 2)
+                return Instance::CompactM2_N2_K256_NTail;
+            if(s.m <= 4)
+                return Instance::CompactM4_N2_K256_NTail;
+            if(s.m <= 8)
+                return Instance::CompactM8_N2_K256_NTail;
+            if(s.m == 32)
+                return Instance::WideB_M32W4_NTail;
             if(s.m == 64)
                 return Instance::WideB_M64_NTail;
+            if(s.m == 128)
+                return Instance::WideB_M128_NTail;
         }
         if(s.m == 4 && s.n % 128 == 0 && s.k == 1232)
             return Instance::WaveKParts_M16N4_K2_BK256_MaskM;

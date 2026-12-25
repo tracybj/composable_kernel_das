@@ -91,8 +91,12 @@ int main()
     CHECK_POLICY(decode(16, 4096, 80, dense_fp16) == W4a8NtInstanceKey::WideB_M16W4_N1_BO1);
     CHECK_POLICY(decode(16, 4096, 80, {true, true, false, false}) ==
                  W4a8NtInstanceKey::WideB_M16W4_N1_BO1);
+    CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 2, 1232, 1536), 2, 80, dense)) ==
+                 W4a8NtInstanceKey::CompactM2_N2_K256_NTail);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 64, 1232, 1536), 64, 80, dense)) ==
                  W4a8NtInstanceKey::WideB_M64_NTail);
+    CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 128, 1232, 1536), 128, 80, dense)) ==
+                 W4a8NtInstanceKey::WideB_M128_NTail);
 
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(16, 32, 2048, 768), 32, 80, dense)) ==
                  W4a8NtInstanceKey::WideB_M32W4_BK256_DirectB_Slc);

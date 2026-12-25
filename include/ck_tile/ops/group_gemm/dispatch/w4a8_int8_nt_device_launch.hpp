@@ -124,7 +124,8 @@ int launch_register_decode(
                                   ParallelReduce,
                                   CoalescedWeight,
                                   AllowPackedTail,
-                                  CompactM>
+                                  CompactM,
+                                  AllowNTail>
         <<<grid, Tile::BlockWaves * W4a8WaveSize, 0, stream>>>(
             static_cast<const W4a8KernelArgs*>(args),
             static_cast<const W4a8ScaleArgs*>(scales),

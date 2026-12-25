@@ -105,7 +105,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     constexpr int StageBytesA   = BM * SubK;
     constexpr bool BatchXpose   = (XposeOpt & 32) != 0 && N16Tiles > 1;
     constexpr bool DirectB      = (XposeOpt & 64) != 0;
-    static_assert(!DirectB || (!AllowPackedTail && !MaskNTail &&
+    static_assert(!DirectB || (!AllowPackedTail &&
                                (BOverlapMode == 1 || (KParts == 1 && BOverlapMode == 5))));
     constexpr int XposeWarpBytes =
         DirectB ? 0 : (BatchXpose ? N16Tiles : 1) * ChunksPerN16 * 1024;
@@ -117,7 +117,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     constexpr int TeamABytes     = 2 * StageBytesA;
     constexpr int XposeSlots     = HalfXpose ? (WavesN / 2) : WavesN;
     constexpr int TeamXposeBytes = XposeSlots * XposeWarpBytes;
-    static_assert(BOverlapMode != 5 || (KParts == 1 && AliasA1 && !AllowPackedTail && !MaskNTail));
+    static_assert(BOverlapMode != 5 || (KParts == 1 && AliasA1 && !AllowPackedTail));
     static_assert(BOverlapMode != 5 || EarlyBChunks == 0 ||
                   (SubK == 128 && EarlyBChunks < ChunksPerN16));
     static_assert(!SwizzleABytes ||
@@ -374,7 +374,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         {
             const int nt      = InterleaveN ? i % N16Tiles : i / ChunksPerN16;
             const int g       = InterleaveN ? i / N16Tiles : i % ChunksPerN16;
-            const int row     = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+            const int row     = b_row_base_0 + nt * 16 + (DirectB ? 0 : g * BRowsPerLoad);
             const uint32_t vo = (!MaskNTail || row < n)
                                     ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
                                     : kBufferOutOfBounds;
@@ -387,7 +387,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         #pragma unroll
         for(int nt = 0; nt < N16Tiles; ++nt)
         {
-            const int row     = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+            const int row     = b_row_base_0 + nt * 16 + (DirectB ? 0 : g * BRowsPerLoad);
             const uint32_t vo = (!MaskNTail || row < n)
                                     ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
                                     : kBufferOutOfBounds;

@@ -125,6 +125,9 @@ int probe_w4a8_decode(ck_tile::W4a8NtInstanceKey key, int m, int n, int k)
     case Key::CompactM2_N2_K256_P9: return m <= 2 && n % 32 == 0 && k % 256 == 0;
     case Key::CompactM4_N2_K256_P9: return m <= 4 && n % 32 == 0 && k % 256 == 0;
     case Key::CompactM8_N4_K256_P9: return m <= 8 && n % 64 == 0 && k % 256 == 0;
+    case Key::CompactM2_N2_K256_NTail: return m <= 2 && n % 16 == 0 && k % 256 == 0;
+    case Key::CompactM4_N2_K256_NTail: return m <= 4 && n % 16 == 0 && k % 256 == 0;
+    case Key::CompactM8_N2_K256_NTail: return m <= 8 && n % 16 == 0 && k % 256 == 0;
     case Key::Fallback_Elem: return 1;
     case Key::OneRow_K8W2:
     case Key::OneRow_K16W4:
