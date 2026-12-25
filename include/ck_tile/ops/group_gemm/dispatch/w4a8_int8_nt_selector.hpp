@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #include "ck_tile/ops/gemm/grouped_gemm_selector.hpp"
-#include "ck_tile/ops/group_gemm/dispatch/w4a8_int8_nt_instance_ids.hpp"
+#include "ck_tile/ops/group_gemm/dispatch/w4a8_int8_nt_decode_tuning.hpp"
 
 namespace ck_tile {
 
@@ -251,6 +251,19 @@ constexpr Instance select_small_m_decode(const Selection& s)
 
 constexpr Instance select_unaligned_decode(const Selection& s)
 {
+    if(!s.domain.fp16_output && s.domain.dense_operands && s.has_80_cu() && s.groups >= 128)
+    {
+        if(s.n % 32 == 16 && s.k == 1536)
+        {
+            if(s.m == 8)
+                return Instance::WaveKParts_M16N4_K4_BK256_MaskMN;
+            if(s.m == 64)
+                return Instance::WideB_M64_NTail;
+        }
+        if(s.m == 4 && s.n % 128 == 0 && s.k == 1232)
+            return Instance::WaveKParts_M16N4_K2_BK256_MaskM;
+    }
+
     const bool k_non128_tail = (s.n >= 128 && s.n % 32 == 0 && s.k >= 1024 && s.k % 128 != 0 &&
                                 s.k % 16 == 0);
     if(k_non128_tail && s.k <= 2048 && s.groups >= 128)
@@ -369,7 +382,8 @@ constexpr Instance select_m16_decode(const Selection& s)
     }
     if(s.k == 2304)
         return Instance::WideB_M16W4_KTail_MaskM;
-    return s.k > 3072 ? Instance::WaspM16TeamK4 : Instance::WaspM16TeamK2;
+    // Four teams require a multiple of 512, already handled above.
+    return s.k % 256 == 0 ? Instance::WaspM16TeamK2 : Instance::WaspM16N64;
 }
 
 constexpr Instance select_m32_decode(const Selection& s)
@@ -413,7 +427,7 @@ constexpr Instance select_m32_decode(const Selection& s)
                                      : Instance::WideB_M32W4_Sub256_BO1;
         return s.columns < 32768 ? Instance::WideB_M32W4_N1_BO1 : Instance::WideB_M32W4_BO1_X3;
     }
-    return s.k >= 3584 && s.groups >= 8 ? Instance::WaspM32TeamK4 : Instance::WaspM32TeamK2;
+    return s.k % 256 == 0 ? Instance::WaspM32TeamK2 : Instance::WaspM32N128;
 }
 
 constexpr Instance select_m64_decode(const Selection& s)
@@ -546,6 +560,13 @@ constexpr Instance select_optimized_instance(const GroupedGemmProblem& problem,
     }
     if(k % 128 != 0 || n % 128 != 0 || n < 128)
         return select_unaligned_decode(s);
+
+    if(!domain.fp16_output && domain.dense_operands && s.has_80_cu() && m <= 128 && n % 256 == 0)
+    {
+        const Instance tuned = w4a8_nt_tuning::select_bf16_decode_grid(m, n, k, s.columns);
+        if(tuned != Instance::none)
+            return tuned;
+    }
 
     if(m <= 8)
         return select_small_m_decode(s);

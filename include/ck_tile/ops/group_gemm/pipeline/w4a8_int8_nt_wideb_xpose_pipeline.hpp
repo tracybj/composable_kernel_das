@@ -4,6 +4,8 @@
 
 #include "ck_tile/ops/group_gemm/epilogue/w4a8_int8_nt_epilogue.hpp"
 
+#include <type_traits>
+
 namespace ck_tile {
 
 /// Wide raw-NT B pipeline (4r x 256B at BK=512 or 8r x 128B at BK=256) with
@@ -23,6 +25,8 @@ namespace ck_tile {
 ///   bit 3 (8)  = RevG
 ///   bit 4 (16) = HighPrioCompute
 ///   bit 5 (32) = BatchN16Xpose
+///   bit 6 (64) = DirectB, load packed words directly into their MMAC lanes
+///   bit 7 (128) = StreamB, use the slc hint for one-pass packed B reads
 template <typename C,
           int BM,
           int WavesN,
@@ -100,7 +104,11 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
 
     constexpr int StageBytesA   = BM * SubK;
     constexpr bool BatchXpose   = (XposeOpt & 32) != 0 && N16Tiles > 1;
-    constexpr int XposeWarpBytes = (BatchXpose ? N16Tiles : 1) * ChunksPerN16 * 1024;
+    constexpr bool DirectB      = (XposeOpt & 64) != 0;
+    static_assert(!DirectB || (!AllowPackedTail && !MaskNTail &&
+                               (BOverlapMode == 1 || (KParts == 1 && BOverlapMode == 5))));
+    constexpr int XposeWarpBytes =
+        DirectB ? 0 : (BatchXpose ? N16Tiles : 1) * ChunksPerN16 * 1024;
     constexpr bool HalfXpose    = (XposeOpt & 1) != 0 && (WavesN >= 2) && (WavesN % 2 == 0);
     constexpr bool AliasA1 =
         (XposeOpt & 2) != 0 &&
@@ -113,7 +121,8 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     static_assert(BOverlapMode != 5 || EarlyBChunks == 0 ||
                   (SubK == 128 && EarlyBChunks < ChunksPerN16));
     static_assert(!SwizzleABytes ||
-                  (BOverlapMode == 5 && SchedMode == 2 && MIters >= 4 && MIters % 2 == 0));
+                  (BOverlapMode == 5 &&
+                   (SchedMode == 1 || (SchedMode == 2 && MIters >= 4 && MIters % 2 == 0))));
     constexpr int AliasBytes   = TeamXposeBytes > StageBytesA ? TeamXposeBytes : StageBytesA;
     constexpr int TeamLdsBytes = BOverlapMode == 5
                                      ? AliasBytes
@@ -160,16 +169,29 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         if(lb >= kBufferSwizzleGranuleBytes)
             b_stride = lb;
     }
-    const buffer_rsrc_t b_rsrc = wasp_make_buffer_rsrc(b_base, b_stride, b_size);
+    // Long, contiguous 256-byte B segments across multiple N tiles benefit
+    // from linear reads. Keep swizzling for narrow tiles and scattered DirectB.
+    constexpr bool WideLinearB =
+        !DirectB && BK == 512 && N16Tiles > 1 && std::is_same_v<C, bf16_t>;
+    const bool swizzle_b       = !WideLinearB || k < 2 * BK;
+    const buffer_rsrc_t b_rsrc = wasp_make_buffer_rsrc(b_base, b_stride, b_size, swizzle_b);
 
     const uint32_t b_r_local   = uint32_t(lane) / uint32_t(BColsPerLoad);
     const uint32_t b_c_local   = uint32_t(lane) % uint32_t(BColsPerLoad);
     const uint32_t b_kbyte     = b_c_local * 16u;
     uint32_t b_voff_0[ChunksPerN16];
-    const int b_row_base_0     = nb + n_wave * N16Tiles * 16 + int(b_r_local);
+    // Each group of 16 lanes consumes the same 16 rows at a different
+    // 16-byte K offset. Each successive chunk covers 128 unpacked K values.
+    const int b_row_base_0 =
+        nb + n_wave * N16Tiles * 16 + (DirectB ? lane % 16 : int(b_r_local));
     #pragma unroll
     for(int g = 0; g < ChunksPerN16; ++g)
-        b_voff_0[g] = uint32_t(b_row_base_0 + g * BRowsPerLoad) * b_pitch + b_kbyte;
+    {
+        if constexpr(DirectB)
+            b_voff_0[g] = uint32_t(b_row_base_0) * b_pitch + uint32_t((lane / 16) * 16 + g * 64);
+        else
+            b_voff_0[g] = uint32_t(b_row_base_0 + g * BRowsPerLoad) * b_pitch + b_kbyte;
+    }
     const uint32_t b_nt_stride = __builtin_amdgcn_readfirstlane(uint32_t(16) * b_pitch);
 
     const int num_stages = AllowPackedTail ? (k + BK - 1) / BK : k / BK;
@@ -271,6 +293,20 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         }
     };
 
+    // B is consumed once per column tile. Keep the A load policy unchanged.
+    const auto load_b_vector = [&](dword4_t& dst, uint32_t vo, uint32_t soff) {
+        if constexpr((XposeOpt & 128) != 0)
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen slc\n"
+                         : "=&v"(dst)
+                         : "v"(vo), "s"(b_rsrc), "s"(soff)
+                         : "memory");
+        else
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                         : "=&v"(dst)
+                         : "v"(vo), "s"(b_rsrc), "s"(soff)
+                         : "memory");
+    };
+
     const auto issue_b_stage = [&](int stage_idx, dword4_t (&b_dst)[N16Tiles][ChunksPerN16]) {
         const bool valid_stage = KParts == 1 || stage_idx < num_stages;
         if(!valid_stage)
@@ -298,10 +334,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
                     const uint32_t vo = (full16 && (!MaskNTail || row < n))
                                             ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
                                             : kBufferOutOfBounds;
-                    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
-                                 : "=&v"(b_dst[nt][g])
-                                 : "v"(vo), "s"(b_rsrc), "s"(soff)
-                                 : "memory");
+                    load_b_vector(b_dst[nt][g], vo, soff);
                 }
             if((tail_bytes & 8) != 0 && half8)
             {
@@ -333,20 +366,20 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
             }
             return;
         }
+        // BatchXpose consumes all N tiles together. Interleave their full
+        // B loads at each K offset without changing the destination layout.
+        constexpr bool InterleaveN = WideLinearB && BatchXpose;
         #pragma unroll
-        for(int nt = 0; nt < N16Tiles; ++nt)
-            #pragma unroll
-            for(int g = 0; g < ChunksPerN16; ++g)
-            {
-                const int row     = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
-                const uint32_t vo = (!MaskNTail || row < n)
-                                        ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
-                                        : kBufferOutOfBounds;
-                asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
-                             : "=&v"(b_dst[nt][g])
-                             : "v"(vo), "s"(b_rsrc), "s"(soff)
-                             : "memory");
-            }
+        for(int i = 0; i < N16Tiles * ChunksPerN16; ++i)
+        {
+            const int nt      = InterleaveN ? i % N16Tiles : i / ChunksPerN16;
+            const int g       = InterleaveN ? i / N16Tiles : i % ChunksPerN16;
+            const int row     = b_row_base_0 + nt * 16 + g * BRowsPerLoad;
+            const uint32_t vo = (!MaskNTail || row < n)
+                                    ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
+                                    : kBufferOutOfBounds;
+            load_b_vector(b_dst[nt][g], vo, soff);
+        }
     };
 
     const auto issue_b_chunk_g = [&](int stage_idx, int g, dword4_t (&b_dst)[N16Tiles][ChunksPerN16]) {
@@ -358,10 +391,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
             const uint32_t vo = (!MaskNTail || row < n)
                                     ? (b_voff_0[g] + uint32_t(nt) * b_nt_stride)
                                     : kBufferOutOfBounds;
-            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
-                         : "=&v"(b_dst[nt][g])
-                         : "v"(vo), "s"(b_rsrc), "s"(soff)
-                         : "memory");
+            load_b_vector(b_dst[nt][g], vo, soff);
         }
     };
 
@@ -432,7 +462,9 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     };
 
     const auto xpose_b = [&](dword4_t (&b_arr)[N16Tiles][ChunksPerN16], bool active = true) {
-        if constexpr(HalfXpose)
+        if constexpr(DirectB)
+            return;
+        else if constexpr(HalfXpose)
         {
             if(active && n_wave < XposeSlots)
                 xpose_b_one(b_arr);
@@ -603,7 +635,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
                         #pragma unroll
                         for(int nt = 0; nt < N16Tiles; ++nt)
                             b_frag[kw][nt] =
-                                w4a8_unpack_b_frag<false>(uint32_t(b_ready[nt][ks][d_idx]));
+                                w4a8_unpack_b_frag<SwizzleABytes>(uint32_t(b_ready[nt][ks][d_idx]));
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");

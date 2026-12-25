@@ -161,6 +161,30 @@ __global__ void grouped_w4a8_nt_tiled_kernel(const W4a8KernelArgs* args,
         w4a8_compute_tile<C, MTiles, NTiles, false, true>(arg, scale, first_m, first_n, lane);
 }
 
+// Load the packed K segment in its consuming MMAC lane. The Compact
+// reduction already assigns one wave per K partition, so no lane exchange
+// or extra storage is needed for these B fragments.
+template <int KTile>
+CK_TILE_DEVICE auto w4a8_load_compact_b(
+    grouped_int8_nt_wasp_core_detail::buffer_rsrc_t descriptor, uint32_t offset, uint32_t k_offset)
+{
+    static_assert(KTile % 128 == 0);
+    ext_vector_t<uint32_t, KTile / W4a8Mmac::kK> packed{};
+    #pragma unroll
+    for(int i = 0; i < KTile / 128; ++i)
+    {
+        ext_vector_t<uint32_t, 4> chunk;
+        asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen slc"
+                     : "=&v"(chunk)
+                     : "v"(offset + i * 16u), "s"(descriptor), "s"(k_offset)
+                     : "memory");
+        #pragma unroll
+        for(int j = 0; j < 4; ++j)
+            packed[i * 4 + j] = chunk[j];
+    }
+    return packed;
+}
+
 template <typename C,
           typename Tile,
           bool DirectWeight,
@@ -188,6 +212,7 @@ __global__ void grouped_w4a8_nt_k_tile_kernel(const W4a8KernelArgs* args,
                    (KTile == 2 * W4a8SharedK || KTile == 4 * W4a8SharedK || KTile == 8 * W4a8SharedK)));
     constexpr int AStride          = KTile;
     constexpr int BStride          = KTile / 2;
+    constexpr bool DirectCompactB  = CompactM > 0 && !CoalescedWeight;
     using Vec                      = ext_vector_t<uint32_t, 4>;
     using ActivationVector         = ext_vector_t<uint64_t, KTile / W4a8Mmac::kK>;
     using WeightVector             = ext_vector_t<uint32_t, KTile / W4a8Mmac::kK>;
@@ -234,7 +259,8 @@ __global__ void grouped_w4a8_nt_k_tile_kernel(const W4a8KernelArgs* args,
     const int stride_b  = arg.stride_Bs[0];
     const bool aligned  = ((reinterpret_cast<uintptr_t>(a) | unsigned(stride_a)) % AAlignment == 0) &&
                          ((reinterpret_cast<uintptr_t>(b) | unsigned(stride_b)) % BAlignment == 0);
-    if(!aligned || (!DirectActivation && block_m + Tile::BlockM > arg.M) ||
+    if(!aligned || (DirectCompactB && uint64_t(common_n) * uint32_t(stride_b) > UINT32_MAX) ||
+       (!DirectActivation && block_m + Tile::BlockM > arg.M) ||
        block_n + Tile::BlockN > arg.N)
     {
         if(k_part == 0 && first_m < arg.M && first_n < arg.N)
@@ -259,11 +285,27 @@ __global__ void grouped_w4a8_nt_k_tile_kernel(const W4a8KernelArgs* args,
     const int lane_k  = lane / W4a8Mmac::kAMLane *
                        (DirectWeight ? KTile / W4a8Mmac::kABKLane : W4a8Mmac::kABKPerLane);
     W4a8Mmac::CVecType acc[MTiles][NTiles]{};
+    grouped_int8_nt_wasp_core_detail::buffer_rsrc_t b_desc{};
+    if constexpr(DirectCompactB)
+    {
+        const uint32_t pitch = uint32_t(stride_b);
+        b_desc = grouped_int8_nt_wasp_core_detail::wasp_make_buffer_rsrc(
+            b, pitch & (0u - pitch), uint32_t(common_n) * pitch);
+    }
     const int full_k = AllowPackedTail ? common_k / KTile * KTile : common_k;
     for(int kb = k_part * KTile; kb < full_k; kb += KParts * KTile)
     {
         WeightVector packed_b[NTiles];
-        if constexpr(DirectWeight)
+        if constexpr(DirectCompactB)
+        {
+            const uint32_t start = uint32_t(block_n + input_n) * uint32_t(stride_b) + lane_k / 2;
+            const uint32_t ko    = __builtin_amdgcn_readfirstlane(uint32_t(kb / 2));
+            #pragma unroll
+            for(int j = 0; j < NTiles; ++j)
+                packed_b[j] = w4a8_load_compact_b<KTile>(
+                    b_desc, start + uint32_t(j * W4a8Mmac::kN) * uint32_t(stride_b), ko);
+        }
+        else if constexpr(DirectWeight)
         {
             constexpr int KLanes = W4a8Mmac::kABKLane;
             const int row_n      = CoalescedWeight ? local_n + lane / KLanes : input_n;

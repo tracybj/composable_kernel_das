@@ -66,6 +66,12 @@ int probe_w4a8_wasp_t(int g, int m, int n, int k, int sa, int sb, int sc, int un
 {
     if(g <= 0 || g > 65535 || m <= 0 || n <= 0 || k <= 0)
         return 0;
+    // Each team consumes an equal number of whole 128-element stages.
+    if constexpr(P::Pipeline::KTeamCount > 1)
+    {
+        if(k % (P::Pipeline::KTeamCount * P::Pipeline::kStageK) != 0)
+            return 0;
+    }
     if(!P::MaskNTail && n % P::BN != 0)
         return 0;
     return probe_w4a8_wasp(P::BM, k, sa, sb, sc, P::MaskRows, AllowPackedTail,
@@ -106,11 +112,19 @@ int probe_w4a8_wave_kparts(int bm, int n16_tiles, int bk, bool mask_rows, bool a
     return 1;
 }
 
-int probe_w4a8_decode(ck_tile::W4a8NtInstanceKey key, int m, int k)
+int probe_w4a8_decode(ck_tile::W4a8NtInstanceKey key, int m, int n, int k)
 {
     using Key = ck_tile::W4a8NtInstanceKey;
     switch(key)
     {
+    // Compact reduction allocates only the rows it writes. Require whole
+    // columns and complete K chunks for these unmasked register kernels.
+    case Key::CompactM2_N2_K256_P12: return m <= 2 && n % 32 == 0 && k % 256 == 0;
+    case Key::CompactM4_N2_K256_P12: return m <= 4 && n % 32 == 0 && k % 256 == 0;
+    case Key::CompactM8_N2_K256_P12: return m <= 8 && n % 32 == 0 && k % 256 == 0;
+    case Key::CompactM2_N2_K256_P9: return m <= 2 && n % 32 == 0 && k % 256 == 0;
+    case Key::CompactM4_N2_K256_P9: return m <= 4 && n % 32 == 0 && k % 256 == 0;
+    case Key::CompactM8_N4_K256_P9: return m <= 8 && n % 64 == 0 && k % 256 == 0;
     case Key::Fallback_Elem: return 1;
     case Key::OneRow_K8W2:
     case Key::OneRow_K16W4:
@@ -156,7 +170,7 @@ extern "C" int ck_tile_w4a8_int8_nt_probe_private(unsigned instance,
     case W4a8NtInstanceKey::name: \
         return probe_w4a8_wave_kparts(bm, n16, bk, mr, kt, nt, g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform);
 #define CK_W4A8_NT_PROBE_DECODE(name, ...) \
-    case W4a8NtInstanceKey::name: return probe_w4a8_decode(key, m, k);
+    case W4a8NtInstanceKey::name: return probe_w4a8_decode(key, m, n, k);
 #define CK_W4A8_NT_INSTANCE(name, value, kind, ...) CK_W4A8_NT_PROBE_##kind(name, __VA_ARGS__)
 #include "ck_tile/ops/group_gemm/dispatch/w4a8_int8_nt_instance_list.inc"
 #undef CK_W4A8_NT_INSTANCE
