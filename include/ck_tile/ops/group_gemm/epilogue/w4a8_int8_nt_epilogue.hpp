@@ -79,29 +79,42 @@ CK_TILE_DEVICE void w4a8_store_mmac_packed(void* dst_ptr,
                                            const float (&sb)[4])
 {
     auto* dst = __builtin_assume_aligned(dst_ptr, 8);
-    using int8_nt_paired_fast::FloatPair;
-    using int8_nt_paired_fast::pk_mul;
-    const FloatPair scale_a{sa, sa};
-    const auto low  = pk_mul(pk_mul(FloatPair{float(r0 >> 4), float(r1 >> 4)}, scale_a),
-                             FloatPair{sb[0], sb[1]});
-    const auto high = pk_mul(pk_mul(FloatPair{float(r2 >> 4), float(r3 >> 4)}, scale_a),
-                             FloatPair{sb[2], sb[3]});
     uint32_t out[2];
-    if constexpr(PackBf16 && std::is_same_v<C, bf16_t> &&
-                 CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
+    if constexpr(std::is_same_v<C, bf16_t>)
     {
-        using int8_nt_paired_fast::bf16_pack_halves;
-        out[0] = bf16_pack_halves(w4a8_round_bf16_high_bits(low[0]),
-                                  w4a8_round_bf16_high_bits(low[1]));
-        out[1] = bf16_pack_halves(w4a8_round_bf16_high_bits(high[0]),
-                                  w4a8_round_bf16_high_bits(high[1]));
+        using int8_nt_paired_fast::FloatPair;
+        using int8_nt_paired_fast::pk_mul;
+        const FloatPair scale_a{sa, sa};
+        const auto low  = pk_mul(pk_mul(FloatPair{float(r0 >> 4), float(r1 >> 4)}, scale_a),
+                                 FloatPair{sb[0], sb[1]});
+        const auto high = pk_mul(pk_mul(FloatPair{float(r2 >> 4), float(r3 >> 4)}, scale_a),
+                                 FloatPair{sb[2], sb[3]});
+        if constexpr(PackBf16 &&
+                     CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT == CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
+        {
+            using int8_nt_paired_fast::bf16_pack_halves;
+            out[0] = bf16_pack_halves(w4a8_round_bf16_high_bits(low[0]),
+                                      w4a8_round_bf16_high_bits(low[1]));
+            out[1] = bf16_pack_halves(w4a8_round_bf16_high_bits(high[0]),
+                                      w4a8_round_bf16_high_bits(high[1]));
+        }
+        else
+        {
+            const C vals[] = {type_convert<C>(low[0]),
+                              type_convert<C>(low[1]),
+                              type_convert<C>(high[0]),
+                              type_convert<C>(high[1])};
+            __builtin_memcpy(out, vals, sizeof(out));
+        }
     }
     else
     {
-        const C vals[] = {type_convert<C>(low[0]),
-                          type_convert<C>(low[1]),
-                          type_convert<C>(high[0]),
-                          type_convert<C>(high[1])};
+        // Use scalar FP32 multiplies for FP16 so rounding matches IEEE scalar reference
+        // (gfx936 v_pk_mul_f32 can differ by 1 ULP on random FP32 scales).
+        const C vals[] = {type_convert<C>((static_cast<float>(r0 >> 4) * sa) * sb[0]),
+                          type_convert<C>((static_cast<float>(r1 >> 4) * sa) * sb[1]),
+                          type_convert<C>((static_cast<float>(r2 >> 4) * sa) * sb[2]),
+                          type_convert<C>((static_cast<float>(r3 >> 4) * sa) * sb[3])};
         __builtin_memcpy(out, vals, sizeof(out));
     }
     if constexpr(GlobalStore)

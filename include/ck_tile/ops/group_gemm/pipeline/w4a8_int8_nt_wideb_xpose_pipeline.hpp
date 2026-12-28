@@ -187,7 +187,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     // Long, contiguous 256-byte B segments (BK=512, 4r x 256B) benefit from
     // linear reads across both N16Tiles == 1 and N16Tiles > 1. Keep swizzling
     // for BK=256 and scattered DirectB.
-    constexpr bool WideLinearB = !DirectB && BK == 512 && std::is_same_v<C, bf16_t>;
+    constexpr bool WideLinearB = !DirectB && BK == 512;
     const bool swizzle_b       = !WideLinearB || k < 2 * BK;
     const buffer_rsrc_t b_rsrc = wasp_make_buffer_rsrc(b_base, b_stride, b_size, swizzle_b);
 
@@ -503,7 +503,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
 
     // For full M tiles a B-first MMAC writes adjacent columns without a
     // lane transpose. Fetch both scales before entering the K loop.
-    constexpr bool ColumnStore = (XposeOpt & 256) != 0 && std::is_same_v<C, bf16_t>;
+    constexpr bool ColumnStore = (XposeOpt & 256) != 0;
     static_assert(!ColumnStore ||
                   (!MaskRows && KParts == 1 &&
                    (SchedMode == 1 || SchedMode == 3 ||
