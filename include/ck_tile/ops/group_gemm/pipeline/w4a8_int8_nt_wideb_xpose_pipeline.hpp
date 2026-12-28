@@ -136,7 +136,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
                   (SubK == 128 && EarlyBChunks < ChunksPerN16));
     static_assert(!SwizzleABytes ||
                   (SingleA &&
-                   (SchedMode == 1 || SchedMode == 3 ||
+                   (SchedMode == 1 || SchedMode == 3 || SchedMode == 4 ||
                     (SchedMode == 2 && MIters >= 4 && MIters % 2 == 0))));
     constexpr int AliasBytes   = TeamXposeBytes > StageBytesA ? TeamXposeBytes : StageBytesA;
     constexpr int TeamLdsBytes = SingleA
@@ -506,7 +506,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     constexpr bool ColumnStore = (XposeOpt & 256) != 0;
     static_assert(!ColumnStore ||
                   (!MaskRows && KParts == 1 &&
-                   (SchedMode == 1 || SchedMode == 3 ||
+                   (SchedMode == 1 || SchedMode == 3 || SchedMode == 4 ||
                     (SchedMode == 2 && MIters >= 2 && MIters % 2 == 0))));
     const int first_n = nb + n_wave * N16Tiles * 16;
     W4a8ColumnScales<MIters, N16Tiles> column_scales;
@@ -689,6 +689,78 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
                         for(int nt = 0; nt < N16Tiles; ++nt)
                             acc[m][nt] = accumulate(
                                 ah[step % 2][m].frag[kw], b_frag[kw][nt], acc[m][nt]);
+            }
+        }
+        else if constexpr(SchedMode == 4)
+        {
+            static_assert(!AllowPackedTail && MIters >= 2 && (MIters % 2 == 0));
+            constexpr int PairsPerHalf = MIters / 2;
+            constexpr int TotalSteps   = 2 * SubK128 * PairsPerHalf;
+            stage16_t ah[2][2];
+            const auto fetch_pair = [&](int step) {
+                const int half_idx    = step / PairsPerHalf;
+                const int pair_idx    = step % PairsPerHalf;
+                const int s128        = half_idx / 2;
+                const int h           = half_idx % 2;
+                const uint32_t base_h = a_read_base[s128][h] + a_off;
+                const int r0          = pair_idx * 2;
+                asm volatile("ds_read_b128 %0, %1\n"
+                             : "=&v"(ah[step & 1][0].d4)
+                             : "v"(base_h + uint32_t(r0 * 16 * SubK))
+                             : "memory");
+                asm volatile("ds_read_b128 %0, %1\n"
+                             : "=&v"(ah[step & 1][1].d4)
+                             : "v"(base_h + uint32_t((r0 + 1) * 16 * SubK))
+                             : "memory");
+            };
+            fetch_pair(0);
+            frag_a_t b_frag[2][N16Tiles];
+            #pragma unroll
+            for(int step = 0; step < TotalSteps; ++step)
+            {
+                const int half_idx = step / PairsPerHalf;
+                const int pair_idx = step % PairsPerHalf;
+                if(pair_idx == 0)
+                {
+                    const int s128 = half_idx / 2;
+                    const int h    = half_idx % 2;
+                    const int ks   = sub * SubK128 + s128;
+                    #pragma unroll
+                    for(int kw = 0; kw < 2; ++kw)
+                    {
+                        const int d_idx = h * 2 + kw;
+                        #pragma unroll
+                        for(int nt = 0; nt < N16Tiles; ++nt)
+                            b_frag[kw][nt] =
+                                w4a8_unpack_b_frag<SwizzleABytes>(uint32_t(b_ready[nt][ks][d_idx]));
+                    }
+                }
+                if(step + 1 < TotalSteps)
+                {
+                    fetch_pair(step + 1);
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+                else
+                {
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+                const int c_buf = step & 1;
+                const int r0    = pair_idx * 2;
+                #pragma unroll
+                for(int kw = 0; kw < 2; ++kw)
+                {
+                    #pragma unroll
+                    for(int nt = 0; nt < N16Tiles; ++nt)
+                        acc[r0][nt] = accumulate(ah[c_buf][0].frag[kw], b_frag[kw][nt], acc[r0][nt]);
+                    #pragma unroll
+                    for(int nt = 0; nt < N16Tiles; ++nt)
+                        acc[r0 + 1][nt] =
+                            accumulate(ah[c_buf][1].frag[kw], b_frag[kw][nt], acc[r0 + 1][nt]);
+                }
             }
         }
         else if constexpr(SchedMode == 1)

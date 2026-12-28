@@ -10,7 +10,7 @@ namespace ck_tile::w4a8_nt_tuning {
 
 using Instance = W4a8NtInstanceKey;
 
-// Dense BF16 on gfx936 with 80 CUs. Each K bucket contains disjoint
+// Dense BF16/FP16 on gfx936 with 80 CUs. Each K bucket contains disjoint
 // rectangles in (M, total 128-column tiles). A masked kernel can share
 // one row across multiple M values. Unmeasured gaps use the normal selector.
 struct DecodeGridRange
@@ -26,7 +26,7 @@ struct DecodeGridRange
     Instance narrow_instance = Instance::none;
 };
 
-inline constexpr DecodeGridRange bf16_decode_grids[] = {
+inline constexpr DecodeGridRange dense_decode_grids[] = {
     // K = 512
     { 512,   1,  16,  256,  512, Instance::WideB_M16W2_BK256_DirectB_Slc},
     { 512,  16,  16,   64,  255, Instance::WideB_M16W2_N1_BK256_DirectB},
@@ -49,9 +49,9 @@ inline constexpr DecodeGridRange bf16_decode_grids[] = {
     {1024,  64,  64,  512,  512, Instance::WideB_M64W4_BK256_DirectB_F4, 1024,
      Instance::WideB_M64W4_BK256_BO5_Swz},
     {1024,  64,  64,  513, 1919, Instance::WideB_M64W4_BK256_DirectB_F4, 1024,
-     Instance::WideB_M64W4_DirectB},
+     Instance::WideB_M64W4_Sub256_BO5_Swz},
     {1024,  64,  64, 2048, 4096, Instance::WideB_M64W4_Sub256_F2, 2048,
-     Instance::WideB_M64W4_BO5_Swz},
+     Instance::WideB_M64W4_Sub256_BO5_Swz},
     {1024, 128, 128,  512,  512, Instance::WideB_M64W4_BK256_BO5_Swz},
     // K = 1536
     {1536,   1,   1, 1536, 1536, Instance::CompactM2_N2_K256},
@@ -59,12 +59,12 @@ inline constexpr DecodeGridRange bf16_decode_grids[] = {
     {1536,  16,  16,  128,  640, Instance::WideB_M16W4_BK512_P3_Slc},
     {1536,  16,  16,  641, 3072, Instance::WideB_M16W4_BK512_P3},
     {1536,  32,  32,  128,  256, Instance::WideB_M32W4_N1_DirectB_Slc},
-    {1536,  32,  32,  512,  512, Instance::WideB_M32W2_BO5},
+    {1536,  32,  32,  512,  512, Instance::WideB_M32W4_N1_Sub256_Swz},
     {1536,  32,  32, 1024, 1536, Instance::WideB_M32W4_N1_Sub256_Swz},
-    {1536,  64,  64,  192,  192, Instance::WideB_M32W4_BK256_BO1},
+    {1536,  64,  64,  192,  192, Instance::WideB_M32W4_BK256_DirectB_Slc},
     {1536,  64,  64,  256,  256, Instance::WideB_M64W4_BK256_BO1},
     {1536,  64,  64,  384,  767, Instance::WideB_M64W4_BO5},
-    {1536,  64,  64,  768, 1024, Instance::WideB_M64W4_BO5_Swz},
+    {1536,  64,  64,  768, 1024, Instance::WideB_M64W4_Sub256_BO5_Swz},
     {1536,  64,  64, 1025, 2048, Instance::WideB_M64W4_Sub256_F3},
     {1536, 128, 128,  256,  256, Instance::WaspM128N256ShortFk1536},
     {1536, 128, 128,  384,  511, Instance::WideB_M128W4_BO5_EB2_Swz},
@@ -83,16 +83,16 @@ inline constexpr DecodeGridRange bf16_decode_grids[] = {
     {2048,  32,  32,   64,  256, Instance::WideB_M32W4_N1_DirectB_Slc},
     {2048,  32,  32,  368,  400, Instance::WideB_M32W4_BO1},
     {2048,  32,  32,  448, 2048, Instance::WideB_M32W4_N1_Sub256_Swz},
-    {2048,  32,  32, 8192, 8192, Instance::WideB_M32W4_BO1_EB2},
+    {2048,  32,  32, 8192, 8192, Instance::WideB_M32W4_BO1},
     {2048,  64,  64,   96,   96, Instance::WideB_M32W4_N1_BO1},
     {2048,  64,  64,  256,  256, Instance::WideB_M64W4_BO1_EB2},
     {2048,  64,  64,  384,  384, Instance::WideB_M64W4_BO5},
-    {2048,  64,  64,  896, 5376, Instance::WideB_M64W4_Sub256_F4, 2048,
+    {2048,  64,  64,  896, 5376, Instance::WideB_M64W4_Sub256_BO5_Swz, 2048,
      Instance::WideB_M64W4_Sub256_BO5_Swz},
     {2048, 128, 128,  192,  192, Instance::WideB_M64W4_BO5},
     {2048, 128, 128,  384,  384, Instance::WideB_M128W4_BO5_EB2_Swz},
     {2048, 128, 128,  448,  448, Instance::WaspM128N256ShortFk2048},
-    {2048, 128, 128, 2048, 2048, Instance::WideB_M128W4_BO5},
+    {2048, 128, 128, 2048, 2048, Instance::WideB_M128W4_BO5_EB2_Swz},
     // K = 2304
     {2304,   1,   8,  192,  640, Instance::WideB_M16W2K3_BK256_P3_Slc},
     {2304,   1,   2,  641, 3840, Instance::CompactM2_N2_K256_P9},
@@ -103,14 +103,14 @@ inline constexpr DecodeGridRange bf16_decode_grids[] = {
     {3072,   2,  15,  128,  192, Instance::WideB_M16W4_N1_Sub256_DirectB_Slc},
     {3072,   3,  15,  256,  384, Instance::WideB_M16W2K2_N1_DirectB_Slc},
     {3072,   3,   4,  385, 1024, Instance::WaveKParts_M16N2_K3_S2},
-    {3072,   4,   4, 1025, 1568, Instance::CompactM4_N2_K256_P12},
+    {3072,   4,   4, 1025, 1568, Instance::WaveKParts_M16N2_K3_S2},
     {3072,   8,   8,  385, 6272, Instance::CompactM8_N2_K256_P12},
-    {3072,  16,  16,  128,  512, Instance::WideB_M16W2K2_FullA_P3_Slc},
+    {3072,  16,  16,  128,  512, Instance::WideB_M16W2K2_N1_DirectB_Slc},
     {3072,  16,  16,  664,  680, Instance::WideB_M16W7_N1_Sub256, 2048,
      Instance::WideB_M16W4_N1_BO1},
     {3072,  32,  32,   96,  192, Instance::WideB_M32W4_N1_DirectB_Slc},
-    {3072,  32,  32,  288,  319, Instance::WideB_M32W4_Sub128_F6, 1024},
-    {3072,  32,  32,  320,  512, Instance::WideB_M32W4_Sub128_F6, 1024,
+    {3072,  32,  32,  288,  319, Instance::WideB_M32W4_BO1, 1024},
+    {3072,  32,  32,  320,  512, Instance::WideB_M32W4_BO1, 1024,
      Instance::WideB_M32W4_N1_BO1},
     {3072,  32,  32,  672,  672, Instance::WideB_M32W4_BatchXpose},
     {3072,  32,  32,  768,  784, Instance::WideB_M32W4_Sub256_BO1},
@@ -139,34 +139,34 @@ inline constexpr DecodeGridRange bf16_decode_grids[] = {
     {4096,  32,  32, 1024, 1024, Instance::WideB_M32W4_N1_Sub256},
     {4096,  64,  64,   96,   96, Instance::WideB_M32W4_N1_BO1},
     {4096,  64,  64,  144,  144, Instance::WideB_M64W4_Sub256_BO1},
-    {4096,  64,  64,  256,  256, Instance::WideB_M64W8_BO3},
+    {4096,  64,  64,  256,  256, Instance::WideB_M64W8_Sub256_BO5_Swz},
     {4096,  64,  64,  384,  384, Instance::WideB_M64W4_BO5},
     {4096,  64,  64, 1024, 1024, Instance::WideB_M64W4_Sub256_BO5_Swz},
     {4096,  64,  64, 1536, 3072, Instance::WideB_M64W4_Sub256_LdsPrefetch, 2048},
     {4096, 128, 128, 2048, 2048, Instance::WideB_M128W8_Sub256_DirectB},
     // K = 5120
     {5120,   1,   4,  192,  960, Instance::WaveKParts_M16N2_K5_S2},
-    {5120,   5,   8,  384,  448, Instance::WideB_M16W4_Sub256_Slc},
+    {5120,   5,   8,  384,  448, Instance::WaveKParts_M16N2_K5_S2},
     {5120,   5,   8,  768,  896, Instance::WideB_M16W2K2_Sub256_Slc},
-    {5120,   4,   4, 1728, 3456, Instance::Reg_Wide_K512},
+    {5120,   4,   4, 1728, 3456, Instance::WideB_M16W2K2_Sub256_Slc},
     {5120,   8,   8, 3456, 3456, Instance::CompactM8_N4_K512},
-    {5120,  16,  16,  848,  880, Instance::WideB_M16W5_N1_Sub256, 2048},
+    {5120,  16,  16,  848,  880, Instance::WideB_M16W4_Sub256_BO1, 2048},
     {5120,  16,  16,  881, 3455, Instance::WideB_M16W2K2_Sub256_BO1},
-    {5120,  16,  16, 3456, 3456, Instance::WideB_M16W8_Sub256_MaskM},
+    {5120,  16,  16, 3456, 3456, Instance::WideB_M16W4_Sub256_BO1},
     // K = 6144
     {6144,   1,   8,  192,  512, Instance::WaveKParts_M16N2_K4_S3},
     {6144,   1,   2,  513, 1024, Instance::WaveKParts_M16N2_K4_S3},
     {6144,   4,   4,  513, 2048, Instance::CompactM4_N4_K512},
-    {6144,   9,  15,  224,  288, Instance::WideB_M16W4_Sub256_Slc},
-    {6144,  16,  16,  224,  239, Instance::WideB_M16W4_Sub256_Slc},
-    {6144,  16,  16,  265,  288, Instance::WideB_M16W4_Sub256_Slc},
+    {6144,   9,  15,  224,  288, Instance::WideB_M16W2K2_Sub256_Slc},
+    {6144,  16,  16,  224,  239, Instance::WideB_M16W2K2_Sub256_Slc},
+    {6144,  16,  16,  265,  288, Instance::WideB_M16W2K2_Sub256_Slc},
     {6144,  16,  16,  240,  264, Instance::WideB_M16W7_N1_Sub256_Slc, 2048,
-     Instance::WideB_M16W4_Sub256_Slc},
+     Instance::WideB_M16W2K2_Sub256_Slc},
     {6144,  16,  16,  496,  520, Instance::WideB_M16W7_N1_Sub256, 2048},
-    {6144,  16,  16,  568,  584, Instance::WideB_M16W5_N1_Sub256, 2048},
+    {6144,  16,  16,  568,  584, Instance::WideB_M16W4_Sub256_BO1, 2048},
     {6144,  32,  32,  496,  520, Instance::WideB_M32W7_N2_Sub128, 2048},
     {6144,  32,  32, 1024, 1024, Instance::WideB_M32W4_N1_Sub256},
-    {6144,  32,  32, 2048, 2048, Instance::WideB_M32W8_Sub256},
+    {6144,  32,  32, 2048, 2048, Instance::WideB_M32W4_Sub256_BO1},
     {6144,  64,  64,  256,  256, Instance::WideB_M64W8_Sub256_BO5_Swz},
     {6144,  64,  64, 1024, 1024, Instance::WideB_M64W4_Sub256_BO1},
     {6144,  64,  64, 2048, 4096, Instance::WideB_M64W8_Sub256_BO5_Swz},
@@ -182,14 +182,15 @@ inline constexpr DecodeGridRange bf16_decode_grids[] = {
     {7168,  32,  32,  384,  384, Instance::WideB_M32W4_N1_BO1},
     {7168,  16,  16,  240,  264, Instance::WideB_M16W7_N1_Sub256_Slc, 2048},
     {7168,  16,  16,  496,  520, Instance::WideB_M16W7_N1_Sub256, 2048},
-    {7168,  16,  16,  568,  584, Instance::WideB_M16W5_N1_Sub256, 2048},
+    {7168,  16,  16,  568,  584, Instance::WideB_M16W4_Sub256_BO1, 2048},
     {7168,  32,  32,  496,  520, Instance::WideB_M32W7_N2_Sub128, 2048},
     {7168,  32,  32, 1152, 1152, Instance::WideB_M32W4_BatchXpose},
-    {7168,  64,  64,  256,  256, Instance::WideB_M64W8_Sub256_BO5_Swz},
+    {7168,  64,  64,  256,  256, Instance::WideB_M64W8_Sub256_LdsPrefetch},
     {7168,  64,  64,  384,  384, Instance::WideB_M64W4_Sub256_BO1},
-    {7168,  64,  64,  576,  576, Instance::WideB_M64W8_BO1},
+    {7168,  64,  64,  576,  576, Instance::WideB_M64W8_Sub256_LdsPrefetch},
     {7168,  64,  64, 1024, 1024, Instance::WideB_M64W4_Sub256_BO1},
-    {7168,  64,  64, 1152, 1536, Instance::WideB_M64W8_BO1},
+    {7168,  64,  64, 1152, 1152, Instance::WideB_M64W4_Sub256_LdsPrefetch},
+    {7168,  64,  64, 1153, 1536, Instance::WideB_M64W8_BO1},
     {7168, 128, 128,  576,  768, Instance::WideB_M128W8_Sub256_DirectB},
     {7168, 128, 128, 1024, 1024, Instance::WideB_M128W4_BO5_EB2_Swz},
     {7168, 128, 128, 1536, 3072, Instance::WideB_M128W8_Sub256_DirectB},
@@ -197,21 +198,21 @@ inline constexpr DecodeGridRange bf16_decode_grids[] = {
     {8192,   2,   2, 2048, 4096, Instance::Reg_Tile4_K1024},
 };
 
-inline constexpr int grid_count = sizeof(bf16_decode_grids) / sizeof(bf16_decode_grids[0]);
+inline constexpr int grid_count = sizeof(dense_decode_grids) / sizeof(dense_decode_grids[0]);
 
 constexpr bool valid_decode_grids()
 {
     for(int i = 0; i < grid_count; ++i)
     {
-        const auto& r = bf16_decode_grids[i];
+        const auto& r = dense_decode_grids[i];
         if(r.k <= 0 || r.min_m <= 0 || r.min_m > r.max_m || r.min_tiles <= 0 ||
            r.min_tiles > r.max_tiles || r.min_n < 0 || r.instance == Instance::none)
             return false;
-        if(i > 0 && bf16_decode_grids[i - 1].k > r.k)
+        if(i > 0 && dense_decode_grids[i - 1].k > r.k)
             return false;
-        for(int j = i - 1; j >= 0 && bf16_decode_grids[j].k == r.k; --j)
+        for(int j = i - 1; j >= 0 && dense_decode_grids[j].k == r.k; --j)
         {
-            const auto& prev = bf16_decode_grids[j];
+            const auto& prev = dense_decode_grids[j];
             if(prev.max_m >= r.min_m && prev.min_m <= r.max_m &&
                prev.max_tiles >= r.min_tiles && prev.min_tiles <= r.max_tiles)
                 return false;
@@ -222,7 +223,7 @@ constexpr bool valid_decode_grids()
 
 static_assert(valid_decode_grids(), "Sort by K and keep M/grid ranges disjoint");
 
-constexpr Instance select_bf16_decode_grid(int m, int n, int k, std::int64_t columns)
+constexpr Instance select_dense_decode_grid(int m, int n, int k, std::int64_t columns)
 {
     const auto tiles = columns / 128;
     int first        = 0;
@@ -230,14 +231,14 @@ constexpr Instance select_bf16_decode_grid(int m, int n, int k, std::int64_t col
     while(first < end)
     {
         const int mid = first + (end - first) / 2;
-        if(bf16_decode_grids[mid].k < k)
+        if(dense_decode_grids[mid].k < k)
             first = mid + 1;
         else
             end = mid;
     }
-    for(int i = first; i < grid_count && bf16_decode_grids[i].k == k; ++i)
+    for(int i = first; i < grid_count && dense_decode_grids[i].k == k; ++i)
     {
-        const auto& r = bf16_decode_grids[i];
+        const auto& r = dense_decode_grids[i];
         if(m >= r.min_m && m <= r.max_m && tiles >= r.min_tiles && tiles <= r.max_tiles)
             return n >= r.min_n ? r.instance : r.narrow_instance;
     }

@@ -108,7 +108,7 @@ constexpr Instance select_prefill(const Selection& s)
 
     if(s.m == 256 && s.n == 256 && s.k <= 1024 && s.k % 256 == 0 &&
        s.ctas_for_tile(128, 128) >= 3 * cus)
-        return Instance::WideB_M128W8_BK256_DirectB;
+        return Instance::WideB_M64W4_BK256_BO5_Swz;
 
     if(s.m == 256 && s.n >= 512)
     {
@@ -130,7 +130,7 @@ constexpr Instance select_prefill(const Selection& s)
             const std::int64_t ctas128   = 2 * ctas256;
             const std::int64_t rounds128 = ceil_div(ctas128, cus);
             if(ctas128 <= 512 && ctas128 * 20 >= 19 * rounds128 * cus)
-                return Instance::WaspM128N384;
+                return Instance::WaspM128N256P4;
             // Split-M to BM=128 BN=256 when BN=384 underfills CUs on deep K.
             if(s.n % 256 == 0)
             {
@@ -169,7 +169,7 @@ constexpr Instance select_small_m_decode(const Selection& s)
                 return Instance::OneRow_K16W4;
             if(s.k <= 2048)
                 return Instance::OneRow_K16W2;
-            return Instance::OneRow_K32W2;
+            return Instance::OneRow_K16W2;
         }
         if(s.k >= 1024 && s.k <= 2048)
             return Instance::OneRowStep16_K16W2U4;
@@ -182,7 +182,7 @@ constexpr Instance select_small_m_decode(const Selection& s)
     {
         if(n128 && s.k >= 3072 && s.columns >= 32768)
             return (s.k >= 6144 && s.groups >= 64)
-                       ? Instance::Reg_Wide_K512
+                       ? Instance::WideB_M16W2K2_Sub256_Slc
                        : (s.has_80_cu() && s.domain.dense_operands && s.domain.uniform_nonempty && s.k <= 6144 ? Instance::CompactM2_N2_K512_DirectB
                                                 : Instance::CompactM2_N2_K512);
         if(n128 && s.k == 2048 && s.columns >= 32768)
@@ -205,7 +205,7 @@ constexpr Instance select_small_m_decode(const Selection& s)
             if(s.columns >= 65536)
                 return Instance::CompactM4_N4_K512;
             if(s.columns >= 24576)
-                return Instance::CompactM4_N2_K512;
+                return Instance::CompactM4_N4_K512;
         }
         if(n128 && s.k == 2304)
             return s.columns >= 49152 ? Instance::CompactM4_N2_K256 : Instance::Reg_Narrow_K256;
@@ -217,7 +217,7 @@ constexpr Instance select_small_m_decode(const Selection& s)
             return Instance::Reg_Tile4_K128;
         if(s.k >= 1024 && s.k <= 2048)
             return Instance::Reg_Tile4_K256;
-        return s.k % 256 == 0 ? Instance::Reg_Narrow_K256 : Instance::Reg_Tile4_K128_NoPar;
+        return s.k % 256 == 0 ? Instance::Reg_Narrow_K256 : Instance::Reg_Tile4_K128;
     }
 
     // M == 8
@@ -231,9 +231,9 @@ constexpr Instance select_small_m_decode(const Selection& s)
         if(s.ctas_for_tile(16, 128) <= cus && s.n < 4096)
             return Instance::CompactM8_N4_K512;
         if(s.ctas_for_tile(16, 128) <= 3 * cus && s.n < 4096)
-            return Instance::WideB_M16W4_N1_MaskM;
+            return Instance::WideB_M16W2K2_Sub256_MaskM;
         if(s.columns >= 32768 || s.n >= 4096)
-            return Instance::WideB_M16W4_Sub256_MaskM;
+            return Instance::WideB_M16W2K2_Sub256_MaskM;
     }
     if(n128 && s.k >= 3072)
     {
@@ -242,12 +242,12 @@ constexpr Instance select_small_m_decode(const Selection& s)
         if(s.k == 3072)
         {
             if(s.columns >= 98304 && s.n < 7168)
-                return Instance::WideB_M16W4_Sub256_MaskM;
+                return Instance::WideB_M16W2K2_Sub256_MaskM;
             return (s.n >= 7168 || s.columns >= 49152) ? Instance::CompactM8_N2_K256
-                                                       : Instance::CompactM8_N4_K256;
+                                                       : Instance::CompactM8_N2_K256;
         }
         if(s.columns >= 65536)
-            return Instance::Reg_Wide_K512;
+            return Instance::WideB_M16W2K2_Sub256_Slc;
         if(s.columns >= 24576)
             return Instance::CompactM8_N4_K512;
     }
@@ -289,9 +289,9 @@ constexpr Instance select_unaligned_decode(const Selection& s)
                s.has_80_cu())
                 return Instance::WaveKParts_M16N2_K4_Tail;
             if(s.m == 2)
-                return Instance::WaveKParts_M16N4_K2_BK256_MaskM;
+                return Instance::WaveKParts_M16N2_K4_Tail;
             if(s.m == 4 || s.m == 8)
-                return Instance::WaveKParts_M16N4_K4_BK128_MaskM;
+                return Instance::WaveKParts_M16N2_K4_Tail;
             if(s.m == 16)
                 return Instance::WaveKParts_M16N4_K4_BK128;
             if(s.m == 32)
@@ -313,9 +313,9 @@ constexpr Instance select_unaligned_decode(const Selection& s)
         if(s.m == 2 || s.m == 4 || s.m == 8)
         {
             if((s.m == 2 || s.m == 4) && s.n % 32 != 0 && s.k == 1536 && s.groups >= 128)
-                return Instance::WaveKParts_M16N4_K4_BK256_MaskMN;
+                return Instance::WaspM16MaskedNTail;
             if(s.n % 32 != 0 && s.k % 512 == 0 && s.k <= 2048 && s.groups >= 128)
-                return Instance::WideB_M16W4_MaskMN_NTail;
+                return Instance::WaspM16MaskedNTail;
             return Instance::Reg_Tile4_K128_Safe;
         }
         if(s.m == 16)
@@ -326,12 +326,12 @@ constexpr Instance select_unaligned_decode(const Selection& s)
         {
             if(s.n % 32 != 0 && s.k % 512 == 0 && s.groups >= 128)
                 return Instance::WideB_M32W4_NTail;
-            return s.k % 128 != 0 ? Instance::WaspM32KTail : Instance::WaspM32MaskedNTail;
+            return s.k % 128 != 0 ? Instance::WaspM32KTailW2 : Instance::WaspM32MaskedNTail;
         }
         if(s.m == 64)
         {
             if(s.n % 32 != 0 && s.groups >= 128 && s.k >= 1536)
-                return s.k % 512 == 0 ? Instance::WaspM64BatchedANMask : Instance::WideB_M64_NTail;
+                return s.k % 512 == 0 ? Instance::WaspM64MaskedNTail : Instance::WideB_M64_NTail;
             return s.k % 128 != 0 ? Instance::WaspM64KTail : Instance::WaspM64MaskedNTail;
         }
         if(s.m >= 128)
@@ -345,11 +345,11 @@ constexpr Instance select_unaligned_decode(const Selection& s)
     if(s.k % 32 != 0)
         return Instance::Fallback_Elem;
     if(s.m <= 16)
-        return s.ctas_for_tile(16, 32) >= 128 ? Instance::Tiled_1x2W4 : Instance::Tiled_1x1W4;
+        return s.ctas_for_tile(16, 32) >= 128 ? Instance::Tiled_1x2W4 : Instance::Tiled_1x2W4;
     if(s.k % 128 == 0 && s.m >= 32 && s.n >= 128)
         return (s.m >= 128 && s.n % 256 == 0 && s.ctas_for_tile(64, 256) >= 256)
-                   ? Instance::KTile_Direct
-                   : Instance::KTile_Shared;
+                   ? Instance::Tiled_2x4W2
+                   : Instance::Tiled_2x4W2;
     return Instance::Tiled_2x4W2;
 }
 
@@ -361,20 +361,20 @@ constexpr Instance select_m16_decode(const Selection& s)
     {
         if(s.k == 1024 && s.n >= 4096 && s.columns >= 65536 &&
            s.columns <= 131072)
-            return Instance::WideB_M16W4_Sub256_BO5;
+            return Instance::WideB_M16W4_Sub256_BO1;
         if(s.k == 1024 && tiles16 >= 2048)
-            return Instance::WaspM16BatchedA4;
+            return Instance::WideB_M16W4_Sub256_BO1;
         if(s.k == 1024 && tiles16 >= 1024)
             return Instance::Reg_Tile4_K256;
-        return Instance::WaspM16N64;
+        return Instance::WideB_M16W4_Sub256_BO1;
     }
     if(s.k == 1536)
     {
         if(s.n >= 4096 && s.columns >= 65536 && s.columns < 131072)
             return Instance::WideB_M16W4_N1_BO1;
         if(s.columns >= 32768)
-            return Instance::WideB_M16W4_BO1;
-        return s.n >= 1536 ? Instance::WaspM16BatchedA2 : Instance::WaspM16N128;
+            return Instance::WideB_M16W4_Sub256_BO1;
+        return s.n >= 1536 ? Instance::WideB_M16W4_Sub256_BO1 : Instance::WideB_M16W4_Sub256_BO1;
     }
     if(s.k == 2048)
     {
@@ -383,8 +383,8 @@ constexpr Instance select_m16_decode(const Selection& s)
         if(s.n >= 4096 && s.columns >= 49152 && s.columns <= 65536)
             return Instance::WideB_M16W4_N1_BO1;
         if(s.columns >= 65536 && s.n >= 2048)
-            return Instance::WideB_M16W4_BO1;
-        return Instance::WaspM16BatchedA2;
+            return Instance::WideB_M16W4_Sub256_BO1;
+        return Instance::WideB_M16W4_Sub256_BO1;
     }
     if(s.k % 512 == 0)
     {
@@ -393,15 +393,15 @@ constexpr Instance select_m16_decode(const Selection& s)
         if(tiles16 < 3 * cus && s.n < 4096)
             return Instance::WideB_M16W4_N1_BO1;
         if(s.k == 4096 && s.columns >= 65536 && s.groups <= 16)
-            return Instance::WideB_M16W4_BO1;
+            return Instance::WideB_M16W4_Sub256_BO1;
         if(s.k >= 4096 || s.columns >= 32768)
             return Instance::WideB_M16W4_Sub256_BO1;
-        return s.columns < 24576 ? Instance::WideB_M16W4_N1_BO1 : Instance::WideB_M16W4_BO1;
+        return s.columns < 24576 ? Instance::WideB_M16W4_N1_BO1 : Instance::WideB_M16W4_Sub256_BO1;
     }
     if(s.k == 2304)
         return Instance::WideB_M16W4_KTail_MaskM;
     // Four teams require a multiple of 512, already handled above.
-    return s.k % 256 == 0 ? Instance::WaspM16TeamK2 : Instance::WaspM16N64;
+    return s.k % 256 == 0 ? Instance::WideB_M16W4_Sub256_BO1 : Instance::WideB_M16W4_Sub256_BO1;
 }
 
 constexpr Instance select_m32_decode(const Selection& s)
@@ -411,28 +411,28 @@ constexpr Instance select_m32_decode(const Selection& s)
         if((s.k == 512 || s.k == 1024) && s.columns >= 65536)
             return Instance::WideB_M32W4_Sub256_BO5;
         if(s.columns >= 65536)
-            return Instance::WideB_M32W4_BK256_BO1;
+            return Instance::WideB_M32W4_BK256_DirectB_Slc;
         if(s.columns == 32768)
-            return Instance::WaspM32BatchedA2;
-        return Instance::WaspM32KTail;
+            return Instance::WideB_M32W4_BO1;
+        return Instance::WaspM32KTailW2;
     }
     if(s.k == 1536)
     {
         if(s.columns < 32768)
-            return Instance::WaspM32N64Fk1536;
-        return s.columns >= 49152 ? Instance::WideB_M32W4_BO1 : Instance::WaspM32N128;
+            return Instance::WideB_M32W4_BO1;
+        return s.columns >= 49152 ? Instance::WideB_M32W4_BO1 : Instance::WideB_M32W4_BO1;
     }
     if(s.k == 2048)
     {
         if(s.columns < 32768)
-            return Instance::WaspM32N64Fk2048;
+            return Instance::WideB_M32W4_N1_DirectB_Slc;
         if(s.n >= 6144 && s.groups <= 16)
             return Instance::WideB_M32W4_Sub256_BO5;
         if(s.n >= 4096 && s.columns <= 98304)
             return Instance::WideB_M32W4_Sub256_BO5;
         if(s.columns >= 49152)
             return Instance::WideB_M32W4_BO1;
-        return Instance::WaspM32BatchedA2;
+        return Instance::WideB_M32W4_BO1;
     }
     if(s.k % 512 == 0)
     {
@@ -443,9 +443,9 @@ constexpr Instance select_m32_decode(const Selection& s)
         if(s.k >= 4096)
             return s.columns < 32768 ? Instance::WideB_M32W4_N1_BO1
                                      : Instance::WideB_M32W4_Sub256_BO1;
-        return s.columns < 32768 ? Instance::WideB_M32W4_N1_BO1 : Instance::WideB_M32W4_BO1_X3;
+        return s.columns < 32768 ? Instance::WideB_M32W4_N1_BO1 : Instance::WideB_M32W4_BO1;
     }
-    return s.k % 256 == 0 ? Instance::WaspM32TeamK2 : Instance::WaspM32N128;
+    return s.k % 256 == 0 ? Instance::WideB_M32W4_BO1 : Instance::WideB_M32W4_BO1;
 }
 
 constexpr Instance select_m64_decode(const Selection& s)
@@ -455,19 +455,19 @@ constexpr Instance select_m64_decode(const Selection& s)
         if(s.k == 1024 && s.columns >= 262144)
             return Instance::WideB_M64W4_BO5;
         if(s.groups <= 8 || s.columns >= 262144 || (s.k == 512 && s.groups >= 64))
-            return s.k == 512 ? Instance::WaspM64BatchedA4Fk512 : Instance::WaspM64BatchedA4;
+            return s.k == 512 ? Instance::WideB_M64W4_BK256_BO5_Swz : Instance::WideB_M64W8_N1_BK256_DirectB_Slc;
         if(s.k == 512)
-            return Instance::WaspM64P4W4Fk512;
-        return s.k == 1024 ? Instance::WaspM64P4W4Fk1024 : Instance::WaspM64P4W4;
+            return Instance::WideB_M64W4_BK256_BO5_Swz;
+        return s.k == 1024 ? Instance::WideB_M64W4_Sub256_BO5_Swz : Instance::WideB_M64W4_Sub256_BO5_Swz;
     }
     if(s.k == 1536)
     {
         if(s.n >= 3072 && s.columns >= 49152 && s.groups < 32)
             return Instance::WideB_M64W4_BO5;
         if(s.columns == 98304 && s.n >= 3072)
-            return Instance::WaspM64P4W8RevOdd;
+            return Instance::WideB_M64W8_Sub256_BO5_Swz;
         if(s.columns >= 65536)
-            return Instance::WideB_M64W4_BO1;
+            return Instance::WideB_M64W4_Sub256_BO5_Swz;
         return Instance::WaspM64P4W4Fk1536;
     }
     if(s.k == 2048)
@@ -475,7 +475,7 @@ constexpr Instance select_m64_decode(const Selection& s)
         if(s.n >= 6144 && s.groups <= 16)
             return Instance::WideB_M64W4_BO5;
         if(s.n >= 4096 && s.groups <= 8)
-            return Instance::WideB_M64W8_BO3;
+            return Instance::WideB_M64W8_Sub256_BO5_Swz;
         if(s.n >= 1536 && s.columns >= 32768)
             return Instance::WideB_M64W4_BO1_EB2;
         if(s.columns < 16384)
@@ -483,15 +483,15 @@ constexpr Instance select_m64_decode(const Selection& s)
         return s.columns < 49152 ? Instance::WideB_M64W4_BK256_BO1 : Instance::WideB_M64W4_BO1_EB2;
     }
     if(s.k == 3072)
-        return s.columns >= 32768 ? Instance::WideB_M64W4_BO1_EB2 : Instance::WideB_M64W4_BO1;
+        return s.columns >= 32768 ? Instance::WideB_M64W4_BO1_EB2 : Instance::WideB_M64W4_Sub256_BO5_Swz;
     // Deep K >= 3584
     if(s.groups <= 8 && s.n >= 4096)
-        return (s.k == 4096 || s.k == 7168) ? Instance::WideB_M64W8_BO3
-                                            : Instance::WaspM64WideB512W8;
+        return (s.k == 4096 || s.k == 7168) ? Instance::WideB_M64W8_Sub256_BO5_Swz
+                                            : Instance::WideB_M64W8_Sub256_BO5_Swz;
     if(s.columns >= 24576)
         return (s.k >= 6144 && s.groups >= 64 && s.n >= 4096) ? Instance::WideB_M64W4_Sub256_BO1
                                                                : Instance::WideB_M64W4_BO1_EB2;
-    return Instance::WideB_M64W4_BO1;
+    return Instance::WideB_M64W4_Sub256_BO5_Swz;
 }
 
 constexpr Instance select_m128_decode(const Selection& s)
@@ -500,13 +500,13 @@ constexpr Instance select_m128_decode(const Selection& s)
     if(s.k <= 1024)
     {
         if(s.n >= 512 && s.groups >= 64)
-            return s.k == 512 ? Instance::WaspM64BatchedA4Fk512 : Instance::WaspM64BatchedA4;
+            return s.k == 512 ? Instance::WideB_M64W4_BK256_BO5_Swz : Instance::WideB_M64W8_N1_BK256_DirectB_Slc;
         return Instance::WaspM128N128Wide;
     }
     if(s.k == 1536)
     {
         if(s.n >= 3072 && s.n % 256 == 0 && s.ctas_for_tile(128, 256) >= 2 * cus)
-            return Instance::WaspM128N256P4Fk1536;
+            return Instance::WaspM128N256P4;
         return Instance::WaspM128N128Wide;
     }
     if(s.k == 2048)
@@ -515,8 +515,8 @@ constexpr Instance select_m128_decode(const Selection& s)
                                      (s.n <= 1024 && s.columns >= 65536)))
             return Instance::WideB_M128W4_BO5_EB2_Swz;
         if(s.n % 256 == 0 && s.columns >= 131072)
-            return s.groups >= 48 ? Instance::WaspM128N384RevOddFk2048
-                                  : Instance::WaspM128N384Fk2048;
+            return s.groups >= 48 ? Instance::WaspM128N256P4
+                                  : Instance::WaspM128N256P4;
         if(s.n % 256 == 0 && s.columns >= 32768)
             return Instance::WaspM128N256ShortFk2048;
         return Instance::WaspM128N128Wide;
@@ -529,10 +529,10 @@ constexpr Instance select_m128_decode(const Selection& s)
         if(s.n % 256 == 0)
         {
             if(s.groups >= 32)
-                return Instance::WaspM128N256P4RevOdd;
-            return s.k == 3072 ? Instance::WaspM128N256P4Fk3072 : Instance::WaspM128N256P4;
+                return Instance::WaspM128N256P4;
+            return s.k == 3072 ? Instance::WaspM128N256P4 : Instance::WaspM128N256P4;
         }
-        return Instance::WaspM128N384;
+        return Instance::WaspM128N256P4;
     }
     // Deep K >= 4096: single A LDS stage reused for B transpose + EarlyB + A-byte swizzle (BF16).
     const std::int64_t ctas_w256 = s.ctas_for_tile(128, 256);
@@ -551,8 +551,8 @@ constexpr Instance select_m128_decode(const Selection& s)
             return Instance::WideB_M128W4_BO5_EB2_Swz;
     }
     if(s.n % 256 == 0 && s.groups >= 16)
-        return s.groups >= 32 ? Instance::WaspM128WideB512W12RevOdd : Instance::WaspM128WideB512W12;
-    return Instance::WideB_M128W8_BK256_BO1;
+        return s.groups >= 32 ? Instance::WideB_M128W8_BO5_EB2_Swz : Instance::WideB_M128W8_BO5_EB2_Swz;
+    return Instance::WideB_M128W4_BK256_DirectB;
 }
 
 constexpr Instance select_optimized_instance(const GroupedGemmProblem& problem,
@@ -581,7 +581,7 @@ constexpr Instance select_optimized_instance(const GroupedGemmProblem& problem,
 
     if(domain.dense_operands && s.has_80_cu() && m <= 128 && n % 256 == 0)
     {
-        const Instance tuned = w4a8_nt_tuning::select_bf16_decode_grid(m, n, k, s.columns);
+        const Instance tuned = w4a8_nt_tuning::select_dense_decode_grid(m, n, k, s.columns);
         if(tuned != Instance::none)
             return tuned;
     }
