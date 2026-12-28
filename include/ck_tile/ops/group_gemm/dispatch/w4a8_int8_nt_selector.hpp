@@ -277,8 +277,6 @@ constexpr Instance select_unaligned_decode(const Selection& s)
             if(s.m == 128)
                 return Instance::WideB_M128_NTail;
         }
-        if(s.m == 4 && s.n % 128 == 0 && s.k == 1232)
-            return Instance::WaveKParts_M16N4_K2_BK256_MaskM;
     }
 
     const bool k_non128_tail = (s.n >= 128 && s.n % 32 == 0 && s.k >= 1024 && s.k % 128 != 0 &&
@@ -287,6 +285,9 @@ constexpr Instance select_unaligned_decode(const Selection& s)
     {
         if(s.n % 128 == 0)
         {
+            if(s.m >= 2 && s.m <= 8 && !s.domain.fp16_output && s.domain.dense_operands &&
+               s.has_80_cu())
+                return Instance::WaveKParts_M16N2_K4_Tail;
             if(s.m == 2)
                 return Instance::WaveKParts_M16N4_K2_BK256_MaskM;
             if(s.m == 4 || s.m == 8)

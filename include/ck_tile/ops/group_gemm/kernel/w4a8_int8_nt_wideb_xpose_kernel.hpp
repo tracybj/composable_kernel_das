@@ -20,7 +20,8 @@ template <typename C,
           int XposeOpt       = 0,
           int SchedMode      = 0,
           int EarlyBChunks   = 0,
-          bool SwizzleABytes = false>
+          bool SwizzleABytes = false,
+          int FixedStages    = 0>
 __global__ __launch_bounds__(WavesN * KParts * W4a8WaveSize) void grouped_w4a8_nt_wideb_xpose_kernel(
     const W4a8KernelArgs* args, const W4a8ScaleArgs* scales, int n, int k)
 {
@@ -38,7 +39,8 @@ __global__ __launch_bounds__(WavesN * KParts * W4a8WaveSize) void grouped_w4a8_n
                          XposeOpt,
                          SchedMode,
                          EarlyBChunks,
-                         SwizzleABytes>(args, scales, n, k);
+                         SwizzleABytes,
+                         FixedStages>(args, scales, n, k);
 }
 
 } // namespace ck_tile

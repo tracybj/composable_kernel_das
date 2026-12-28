@@ -78,10 +78,16 @@ int probe_w4a8_wasp_t(int g, int m, int n, int k, int sa, int sb, int sc, int un
                            ck_tile::W4WaspFixedKValue<P>::value, uniform, m);
 }
 
-int probe_w4a8_wideb(int bm, int waves_n, int n16_tiles, int bk, bool mask_rows, bool allow_k_tail,
+template <int Overlap, int Xpose = 0, int Schedule = 0, int EarlyB = 0,
+          bool SwizzleA = false, int FixedStages = 0>
+int probe_w4a8_wideb(int bm, int waves_n, int kp, int n16_tiles, int bk, bool mask_rows, bool allow_k_tail,
                      bool mask_n_tail, int g, int m, int n, int k, int sa, int sb, int sc, int uniform)
 {
     if(g <= 0 || g > 65535 || m <= 0 || n <= 0 || k <= 0)
+        return 0;
+    static_assert(Overlap != 6 || FixedStages > 0);
+    static_assert(FixedStages == 0 || Overlap == 1 || Overlap == 5 || Overlap == 6);
+    if(FixedStages > 0 && k != bk * kp * FixedStages)
         return 0;
     const int bn = waves_n * 16 * n16_tiles;
     if(sa % 16 != 0 || sb % 8 != 0 || sc % 4 != 0)
@@ -95,10 +101,13 @@ int probe_w4a8_wideb(int bm, int waves_n, int n16_tiles, int bk, bool mask_rows,
     return 1;
 }
 
-int probe_w4a8_wave_kparts(int bm, int n16_tiles, int bk, bool mask_rows, bool allow_k_tail,
+template <bool ParallelReduce = false, int StagesPerWave = 0>
+int probe_w4a8_wave_kparts(int kp, int bm, int n16_tiles, int bk, bool mask_rows, bool allow_k_tail,
                            bool mask_n_tail, int g, int m, int n, int k, int sa, int sb, int sc, int uniform)
 {
     if(g <= 0 || g > 65535 || m <= 0 || n <= 0 || k <= 0)
+        return 0;
+    if(StagesPerWave > 0 && k != bk * kp * StagesPerWave)
         return 0;
     const int bn = 16 * n16_tiles;
     if(sa % 16 != 0 || sb % 8 != 0 || sc % 4 != 0)
@@ -168,10 +177,10 @@ extern "C" int ck_tile_w4a8_int8_nt_probe_private(unsigned instance,
             g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform);
 #define CK_W4A8_NT_PROBE_WIDEB(name, bm, wn, kp, n16, bk, sk, mr, kt, nt, ...) \
     case W4a8NtInstanceKey::name: \
-        return probe_w4a8_wideb(bm, wn, n16, bk, mr, kt, nt, g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform);
-#define CK_W4A8_NT_PROBE_WAVE_KPART(name, bm, kp, n16, bk, mr, kt, nt) \
+        return probe_w4a8_wideb<__VA_ARGS__>(bm, wn, kp, n16, bk, mr, kt, nt, g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform);
+#define CK_W4A8_NT_PROBE_WAVE_KPART(name, bm, kp, n16, bk, mr, kt, nt, ...) \
     case W4a8NtInstanceKey::name: \
-        return probe_w4a8_wave_kparts(bm, n16, bk, mr, kt, nt, g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform);
+        return probe_w4a8_wave_kparts<__VA_ARGS__>(kp, bm, n16, bk, mr, kt, nt, g, m, n, k, max_stride_a, max_stride_b, max_stride_c, uniform);
 #define CK_W4A8_NT_PROBE_DECODE(name, ...) \
     case W4a8NtInstanceKey::name: return probe_w4a8_decode(key, m, n, k);
 #define CK_W4A8_NT_INSTANCE(name, value, kind, ...) CK_W4A8_NT_PROBE_##kind(name, __VA_ARGS__)

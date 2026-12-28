@@ -17,7 +17,9 @@ template <typename C,
           int BK,
           bool MaskRows,
           bool AllowPackedTail,
-          bool MaskNTail>
+          bool MaskNTail,
+          bool ParallelReduce = false,
+          int StagesPerWave = 0>
 __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kparts_kernel(
     const W4a8KernelArgs* args, const W4a8ScaleArgs* scales, int n, int k)
 {
@@ -35,7 +37,8 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
     constexpr int ChunksPerN16 = K128Steps;
 
     static_assert(BM == 16 || BM == 32);
-    static_assert(BK == 128 || BK == 256);
+    static_assert(BK == 128 || BK == 256 || BK == 512);
+    static_assert(!ParallelReduce || (KParts > 1 && BM == 16 && !MaskNTail));
     static_assert(BColsPerLoad * BRowsPerLoad == 64);
 
     const int mb = int(blockIdx.y) * BM;
@@ -49,7 +52,7 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
         reinterpret_cast<uintptr_t>(arg.e_ptr) | (uint64_t{uint32_t(arg.stride_E)} * 2);
     if((a_alignment & 15u) != 0 || (b_alignment & 7u) != 0 || (c_alignment & 7u) != 0 ||
        (!MaskRows && arg.M % BM != 0) || (!MaskNTail && n % BN != 0) ||
-       (!AllowPackedTail && k % BK != 0) || (AllowPackedTail && k % 16 != 0))
+       (!AllowPackedTail && k % BK != 0) || (AllowPackedTail && (k % 16 != 0 || (ParallelReduce && k < 32))))
     {
         constexpr int FallbackM = W4a8Mmac::kM;
         constexpr int FallbackN = 2 * W4a8Mmac::kN;
@@ -63,10 +66,14 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
         return;
     }
 
-    constexpr int XposeWarpBytes = ChunksPerN16 * 1024;
-    constexpr int ReduceInts = KParts > 1 ? (KParts - 1) * MIters * N16Tiles * W4a8WaveSize * 4 : 1;
+    // With parallel reduction a wave can start storing partials while another
+    // is still transposing. Both phases must use the same private slot pitch.
+    constexpr int XposeBytes = ChunksPerN16 * 1024;
+    constexpr int TileBytes  = BM * BN * sizeof(int32_t);
+    constexpr int SlotBytes  = ParallelReduce && TileBytes > XposeBytes ? TileBytes : XposeBytes;
+    constexpr int ReduceBytes = (ParallelReduce ? KParts : KParts - 1) * TileBytes;
     constexpr int TotalLdsBytes =
-        (KParts * XposeWarpBytes) > (ReduceInts * 4) ? (KParts * XposeWarpBytes) : (ReduceInts * 4);
+        KParts * SlotBytes > ReduceBytes ? KParts * SlotBytes : ReduceBytes;
     __shared__ __align__(16) int8_t smem[TotalLdsBytes];
 
     const int tid    = threadIdx.x;
@@ -100,7 +107,7 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
         if(lb >= kBufferSwizzleGranuleBytes)
             b_stride = lb;
     }
-    const buffer_rsrc_t b_rsrc = wasp_make_buffer_rsrc(b_base, b_stride, b_size);
+    const buffer_rsrc_t b_rsrc = wasp_make_buffer_rsrc(b_base, b_stride, b_size, !ParallelReduce);
 
     const uint32_t b_r_local   = uint32_t(lane) / uint32_t(BColsPerLoad);
     const uint32_t b_c_local   = uint32_t(lane) % uint32_t(BColsPerLoad);
@@ -117,7 +124,7 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
     const int tail_bytes = AllowPackedTail ? ((k - tail_stage * BK + 1) / 2) : 0;
 
     const uint32_t lds_xpose_warp =
-        uint32_t(reinterpret_cast<uintptr_t>(smem)) + uint32_t(k_part * XposeWarpBytes);
+        uint32_t(reinterpret_cast<uintptr_t>(smem)) + uint32_t(k_part * SlotBytes);
     constexpr uint32_t SwizzleMask = uint32_t(BColsPerLoad - 1);
     const uint32_t b_xpose_w0 =
         lds_xpose_warp + b_r_local * uint32_t(PackedBK) + (b_c_local ^ (b_r_local & SwizzleMask)) * 16u;
@@ -126,12 +133,32 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
     const uint32_t b_cons_kgroup = lane >> 4;
     const uint32_t b_xpose_rbase = lds_xpose_warp + b_cons_row * uint32_t(PackedBK);
 
-    const auto issue_stage = [&](int stage_idx,
-                                 dword4_t (&b_dst)[N16Tiles][ChunksPerN16],
-                                 dword4_t (&a_dst)[MIters][K128Steps][2]) {
+    const auto issue_b = [&](int stage_idx, dword4_t (&b_dst)[N16Tiles][ChunksPerN16]) {
         const uint32_t b_soff = __builtin_amdgcn_readfirstlane(uint32_t(stage_idx * PackedBK));
         const bool is_tail_b  = AllowPackedTail && tail_bytes > 0 && stage_idx == tail_stage;
-        if(is_tail_b)
+        if constexpr(ParallelReduce)
+        {
+            // If only 8 bytes remain, end the vector at the row boundary. The
+            // preceding 8 bytes are in this row even for a one-fragment stage.
+            const bool valid = !is_tail_b || int(b_kbyte) < tail_bytes;
+            const bool half8 = is_tail_b && int(b_kbyte) + 8 == tail_bytes;
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+                #pragma unroll
+                for(int g = 0; g < ChunksPerN16; ++g)
+                {
+                    const uint32_t vo = valid ? b_voff_0[g] + uint32_t(nt) * b_nt_stride +
+                                                    b_soff - (half8 ? 8u : 0u)
+                                              : kBufferOutOfBounds;
+                    if constexpr(AllowPackedTail)
+                        asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen"
+                                     : "=&v"(b_dst[nt][g]) : "v"(vo), "s"(b_rsrc) : "memory");
+                    else
+                        asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen slc"
+                                     : "=&v"(b_dst[nt][g]) : "v"(vo), "s"(b_rsrc) : "memory");
+                }
+        }
+        else if(is_tail_b)
         {
             const int kb       = int(b_kbyte);
             const bool full16  = (kb + 16 <= tail_bytes);
@@ -196,6 +223,9 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
                                  : "memory");
                 }
         }
+    };
+
+    const auto issue_a = [&](int stage_idx, dword4_t (&a_dst)[MIters][K128Steps][2]) {
         #pragma unroll
         for(int ks = 0; ks < K128Steps; ++ks)
         {
@@ -217,6 +247,13 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
                 }
             }
         }
+    };
+
+    const auto issue_stage = [&](int stage_idx,
+                                 dword4_t (&b_dst)[N16Tiles][ChunksPerN16],
+                                 dword4_t (&a_dst)[MIters][K128Steps][2]) {
+        issue_b(stage_idx, b_dst);
+        issue_a(stage_idx, a_dst);
     };
 
     const auto xpose_b = [&](dword4_t (&b_arr)[N16Tiles][ChunksPerN16]) {
@@ -264,15 +301,29 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
                     frag_a_t b_frag[N16Tiles];
                     #pragma unroll
                     for(int nt = 0; nt < N16Tiles; ++nt)
-                        b_frag[nt] = w4a8_unpack_b_frag<false>(uint32_t(b_ready[nt][ks][d_idx]));
+                        b_frag[nt] = w4a8_unpack_b_frag<ParallelReduce>(uint32_t(b_ready[nt][ks][d_idx]));
                     #pragma unroll
                     for(int m = 0; m < MIters; ++m)
                     {
                         const frag_a_t af{int32_t(a_ready[m][ks][h][kw * 2]),
                                           int32_t(a_ready[m][ks][h][kw * 2 + 1])};
-                        #pragma unroll
-                        for(int nt = 0; nt < N16Tiles; ++nt)
-                            acc[m][nt] = mmac_i8(af, b_frag[nt], acc[m][nt]);
+                        if constexpr(ParallelReduce)
+                        {
+                            // Match the low/high nibble order once per A fragment.
+                            // B as the first operand gives contiguous output columns.
+                            const frag_a_t ordered{
+                                int32_t(__builtin_amdgcn_perm(af[1], af[0], 0x06040200u)),
+                                int32_t(__builtin_amdgcn_perm(af[1], af[0], 0x07050301u))};
+                            #pragma unroll
+                            for(int nt = 0; nt < N16Tiles; ++nt)
+                                acc[m][nt] = mmac_i8(b_frag[nt], ordered, acc[m][nt]);
+                        }
+                        else
+                        {
+                            #pragma unroll
+                            for(int nt = 0; nt < N16Tiles; ++nt)
+                                acc[m][nt] = mmac_i8(af, b_frag[nt], acc[m][nt]);
+                        }
                     }
                 }
             }
@@ -280,7 +331,55 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
     };
 
     frag_c_t acc[MIters][N16Tiles]{};
-    if(k_part < num_stages)
+    if constexpr(StagesPerWave > 0)
+    {
+        // The provider accepts this unrolled path only for exact K partitions.
+        static_assert(!AllowPackedTail && ParallelReduce);
+        constexpr int Loads = MIters * K128Steps * 2 + N16Tiles * ChunksPerN16;
+        static_assert(Loads <= 63);
+        dword4_t b_buf[2][N16Tiles][ChunksPerN16];
+        dword4_t a_buf[2][MIters][K128Steps][2];
+        // With four waves and two slots the packed B reads can run together.
+        // Transpose each B slot while its corresponding A reads finish.
+        if constexpr(KParts == 4 && StagesPerWave == 2)
+        {
+            constexpr int ALoads = MIters * K128Steps * 2;
+            static_assert(Loads + ALoads <= 63);
+            issue_b(k_part, b_buf[0]);
+            issue_b(k_part + KParts, b_buf[1]);
+            issue_a(k_part, a_buf[0]);
+            issue_a(k_part + KParts, a_buf[1]);
+
+            asm volatile("s_waitcnt vmcnt(%0)" :: "n"(Loads + ALoads) : "memory");
+            xpose_b(b_buf[0]);
+            asm volatile("s_waitcnt vmcnt(%0)" :: "n"(ALoads) : "memory");
+            compute_stage(k_part, b_buf[0], a_buf[0], acc);
+            xpose_b(b_buf[1]);
+            wasp_wait_vmcnt0();
+            compute_stage(k_part + KParts, b_buf[1], a_buf[1], acc);
+        }
+        else
+        {
+            issue_stage(k_part, b_buf[0], a_buf[0]);
+            #pragma unroll
+            for(int it = 0; it < StagesPerWave; ++it)
+            {
+                const int st   = k_part + KParts * it;
+                const int slot = it % 2;
+                if(it + 1 < StagesPerWave)
+                {
+                    issue_stage(st + KParts, b_buf[1 - slot], a_buf[1 - slot]);
+                    // Only the next slot's vector loads may still be outstanding.
+                    asm volatile("s_waitcnt vmcnt(%0)" :: "n"(Loads) : "memory");
+                }
+                else
+                    wasp_wait_vmcnt0();
+                xpose_b(b_buf[slot]);
+                compute_stage(st, b_buf[slot], a_buf[slot], acc);
+            }
+        }
+    }
+    else if(k_part < num_stages)
     {
         dword4_t b_buf[2][N16Tiles][ChunksPerN16];
         dword4_t a_buf[2][MIters][K128Steps][2];
@@ -294,6 +393,19 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
             wasp_wait_vmcnt0();
             if(nxt < num_stages)
                 issue_stage(nxt, bn, an);
+            if(ParallelReduce && AllowPackedTail && st == tail_stage &&
+               int(b_kbyte) + 8 == tail_bytes)
+            {
+                // Only the low half contributes. The matching high A half is zero.
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                    #pragma unroll
+                    for(int g = 0; g < ChunksPerN16; ++g)
+                    {
+                        bc[nt][g][0] = bc[nt][g][2];
+                        bc[nt][g][1] = bc[nt][g][3];
+                    }
+            }
             xpose_b(bc);
             compute_stage(st, bc, ac, acc);
         };
@@ -307,11 +419,18 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
             run_slot(0, st);
     }
 
-    if(w4a8_reduce_kparts_smem<MIters, N16Tiles, 1, KParts>(smem, k_part, 0, lane, acc))
-        return;
-
-    w4a8_store_mmac_tile<C, MIters, N16Tiles, MaskRows, MaskNTail>(
-        arg, scales[blockIdx.z], acc, mb, nb, 0, lane, n);
+    if constexpr(ParallelReduce)
+    {
+        w4a8_store_kparts_parallel<C, N16Tiles, 1, KParts, SlotBytes>(
+            smem, arg, scales[blockIdx.z], acc, k_part, 0, mb, nb, valid_m, n);
+    }
+    else
+    {
+        if(w4a8_reduce_kparts_smem<MIters, N16Tiles, 1, KParts>(smem, k_part, 0, lane, acc))
+            return;
+        w4a8_store_mmac_tile<C, MIters, N16Tiles, MaskRows, MaskNTail>(
+            arg, scales[blockIdx.z], acc, mb, nb, 0, lane, n);
+    }
 }
 
 } // namespace ck_tile

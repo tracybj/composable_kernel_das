@@ -171,6 +171,112 @@ CK_TILE_DEVICE bool w4a8_reduce_kparts_smem(
     return false;
 }
 
+/// Reduce transposed M16 accumulators in parallel across all waves.
+/// The caller ensures that each K partition can overwrite its own LDS slot.
+template <typename C, int N16Tiles, int WavesN, int KParts, int SlotBytes>
+CK_TILE_DEVICE void w4a8_store_kparts_parallel(
+    void* smem,
+    const UniversalGemmKernelArgs<>& arg,
+    const W4a8ScaleArgs& scale,
+    const grouped_int8_nt_wasp_core_detail::frag_c_t (&acc)[1][N16Tiles],
+    int k_part,
+    int n_wave,
+    int mb,
+    int nb,
+    int valid_m,
+    int n)
+{
+    constexpr int BM = 16;
+    constexpr int BN = WavesN * N16Tiles * 16;
+    static_assert(KParts > 1 && SlotBytes >= BM * BN * sizeof(int32_t));
+    const int tid  = threadIdx.x;
+    const int lane = tid % W4a8WaveSize;
+    constexpr int SlotInts = SlotBytes / sizeof(int32_t);
+    auto* partial           = reinterpret_cast<int32_t*>(smem);
+    #pragma unroll
+    for(int nt = 0; nt < N16Tiles; ++nt)
+        #pragma unroll
+        for(int j = 0; j < 4; ++j)
+        {
+            const int row = lane / 16 + j * 4;
+            const int col = (n_wave * N16Tiles + nt) * 16 + lane % 16;
+            partial[k_part * SlotInts + row * BN + col] = acc[0][nt][j];
+        }
+    __syncthreads();
+
+    #pragma unroll
+    for(int off = 0; off < BM * BN; off += W4a8WaveSize * KParts * WavesN)
+    {
+        const int row = (off + tid) / BN;
+        const int col = (off + tid) % BN;
+        if(row < valid_m && nb + col < n)
+        {
+            int32_t sum = 0;
+            #pragma unroll
+            for(int p = 0; p < KParts; ++p)
+                sum += partial[p * SlotInts + off + tid];
+            const float sa = scale.a ? scale.a[int64_t(mb + row) * scale.a_stride] : 1.f;
+            const float sb = scale.b ? scale.b[int64_t(nb + col) * scale.b_stride] : 1.f;
+            static_cast<C*>(arg.e_ptr)[int64_t(mb + row) * arg.stride_E + nb + col] =
+                w4a8_dequantize<C>(sum, sa, sb);
+        }
+    }
+}
+
+/// Scale registers for MMAC with B as the left operand. Each lane writes
+/// one column per N tile and four strided rows per M tile.
+template <int MIters, int N16Tiles>
+struct W4a8ColumnScales
+{
+    float a[MIters][4];
+    float b[N16Tiles];
+
+    template <bool MaskNTail>
+    CK_TILE_DEVICE void load(const W4a8ScaleArgs& scale, int mb, int first_n, int lane, int n)
+    {
+        #pragma unroll
+        for(int nt = 0; nt < N16Tiles; ++nt)
+        {
+            const int col = first_n + nt * 16 + lane % 16;
+            b[nt] = scale.b && (!MaskNTail || col < n)
+                        ? scale.b[int64_t(col) * scale.b_stride]
+                        : 1.f;
+        }
+        #pragma unroll
+        for(int m = 0; m < MIters; ++m)
+            #pragma unroll
+            for(int j = 0; j < 4; ++j)
+            {
+                const int row = mb + m * 16 + lane / 16 + j * 4;
+                a[m][j]       = scale.a ? scale.a[int64_t(row) * scale.a_stride] : 1.f;
+            }
+    }
+
+    template <typename C, bool MaskNTail>
+    CK_TILE_DEVICE void store(
+        const UniversalGemmKernelArgs<>& arg,
+        const grouped_int8_nt_wasp_core_detail::frag_c_t (&acc)[MIters][N16Tiles],
+        int mb, int first_n, int lane, int n) const
+    {
+        #pragma unroll
+        for(int m = 0; m < MIters; ++m)
+            #pragma unroll
+            for(int nt = 0; nt < N16Tiles; ++nt)
+            {
+                const int col = first_n + nt * 16 + lane % 16;
+                if(MaskNTail && col >= n)
+                    continue;
+                #pragma unroll
+                for(int j = 0; j < 4; ++j)
+                {
+                    const int row = mb + m * 16 + lane / 16 + j * 4;
+                    static_cast<C*>(arg.e_ptr)[int64_t(row) * arg.stride_E + col] =
+                        w4a8_dequantize<C>(acc[m][nt][j], a[m][j], b[nt]);
+                }
+            }
+    }
+};
+
 /// Shared scale-prefetch + 4x4 MMAC transpose + coalesced dwordx2 epilogue for wideb_xpose
 /// and wave_kparts kernels.
 template <typename C, int MIters, int N16Tiles, bool MaskRows, bool MaskNTail>

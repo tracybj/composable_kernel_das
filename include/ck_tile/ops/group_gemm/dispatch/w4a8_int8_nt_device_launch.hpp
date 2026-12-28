@@ -46,13 +46,18 @@ template <bool BF,
           int XposeOpt       = 0,
           int SchedMode      = 0,
           int EarlyBChunks   = 0,
-          bool SwizzleABytes = false>
+          bool SwizzleABytes = false,
+          int FixedStages    = 0>
 int launch_w4a8_wideb_instance(
     const void* args, const void* scales, int groups, int m, int n, int k, hipStream_t stream)
 {
     using C          = W4a8OutputType<BF>;
     constexpr int BN = WavesN * 16 * N16Tiles;
     const dim3 grid((n - 1) / BN + 1, (m - 1) / BM + 1, groups);
+    static_assert(BOverlapMode != 6 || FixedStages > 0);
+    static_assert(FixedStages == 0 || BOverlapMode == 1 || BOverlapMode == 5 || BOverlapMode == 6);
+    if(FixedStages > 0 && k != BK * KParts * FixedStages)
+        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
     grouped_w4a8_nt_wideb_xpose_kernel<C,
                                        BM,
                                        WavesN,
@@ -67,7 +72,8 @@ int launch_w4a8_wideb_instance(
                                        XposeOpt,
                                        SchedMode,
                                        EarlyBChunks,
-                                       SwizzleABytes>
+                                       SwizzleABytes,
+                                       FixedStages>
         <<<grid, WavesN * KParts * W4a8WaveSize, 0, stream>>>(
             static_cast<const W4a8KernelArgs*>(args),
             static_cast<const W4a8ScaleArgs*>(scales),
@@ -84,14 +90,19 @@ template <bool BF,
           int BK,
           bool MaskRows,
           bool AllowPackedTail,
-          bool MaskNTail = false>
+          bool MaskNTail = false,
+          bool ParallelReduce = false,
+          int StagesPerWave = 0>
 int launch_w4a8_wave_kparts_instance(
     const void* args, const void* scales, int groups, int m, int n, int k, hipStream_t stream)
 {
     using C          = W4a8OutputType<BF>;
     constexpr int BN = 16 * N16Tiles;
     const dim3 grid((n - 1) / BN + 1, (m - 1) / BM + 1, groups);
-    grouped_w4a8_nt_wave_kparts_kernel<C, BM, KParts, N16Tiles, BK, MaskRows, AllowPackedTail, MaskNTail>
+    if(StagesPerWave > 0 && k != BK * KParts * StagesPerWave)
+        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
+    grouped_w4a8_nt_wave_kparts_kernel<C, BM, KParts, N16Tiles, BK, MaskRows, AllowPackedTail,
+                                       MaskNTail, ParallelReduce, StagesPerWave>
         <<<grid, KParts * W4a8WaveSize, 0, stream>>>(
             static_cast<const W4a8KernelArgs*>(args),
             static_cast<const W4a8ScaleArgs*>(scales),
