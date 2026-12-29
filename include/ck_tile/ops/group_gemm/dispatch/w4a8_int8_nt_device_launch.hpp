@@ -47,7 +47,8 @@ template <bool BF,
           int SchedMode      = 0,
           int EarlyBChunks   = 0,
           bool SwizzleABytes = false,
-          int FixedStages    = 0>
+          int FixedStages    = 0,
+          int OutputRows     = 16>
 int launch_w4a8_wideb_instance(
     const void* args, const void* scales, int groups, int m, int n, int k, hipStream_t stream)
 {
@@ -56,7 +57,8 @@ int launch_w4a8_wideb_instance(
     const dim3 grid((n - 1) / BN + 1, (m - 1) / BM + 1, groups);
     static_assert(BOverlapMode != 6 || FixedStages > 0);
     static_assert(FixedStages == 0 || BOverlapMode == 1 || BOverlapMode == 5 || BOverlapMode == 6);
-    if(FixedStages > 0 && k != BK * KParts * FixedStages)
+    if((OutputRows < 16 && m > OutputRows) ||
+       (FixedStages > 0 && k != BK * KParts * FixedStages))
         return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
     grouped_w4a8_nt_wideb_xpose_kernel<C,
                                        BM,
@@ -73,7 +75,8 @@ int launch_w4a8_wideb_instance(
                                        SchedMode,
                                        EarlyBChunks,
                                        SwizzleABytes,
-                                       FixedStages>
+                                       FixedStages,
+                                       OutputRows>
         <<<grid, WavesN * KParts * W4a8WaveSize, 0, stream>>>(
             static_cast<const W4a8KernelArgs*>(args),
             static_cast<const W4a8ScaleArgs*>(scales),
@@ -81,6 +84,17 @@ int launch_w4a8_wideb_instance(
             k);
     return hipGetLastError() == hipSuccess ? CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1
                                            : CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INTERNAL_ERROR_V1;
+}
+
+// Fixed waves must cover exactly the requested number of rounds. Only
+// packed-tail kernels can mask missing fragments in the final round.
+constexpr bool w4a8_wave_stages_match(int k, int round_k, int stages, bool packed_tail)
+{
+    if(stages == 0)
+        return true;
+    if(packed_tail)
+        return k > 0 && k % 16 == 0 && (k - 1) / round_k == stages - 1;
+    return k == round_k * stages;
 }
 
 template <bool BF,
@@ -92,17 +106,18 @@ template <bool BF,
           bool AllowPackedTail,
           bool MaskNTail = false,
           bool ParallelReduce = false,
-          int StagesPerWave = 0>
+          int StagesPerWave = 0,
+          int OutputRows = 16>
 int launch_w4a8_wave_kparts_instance(
     const void* args, const void* scales, int groups, int m, int n, int k, hipStream_t stream)
 {
     using C          = W4a8OutputType<BF>;
     constexpr int BN = 16 * N16Tiles;
     const dim3 grid((n - 1) / BN + 1, (m - 1) / BM + 1, groups);
-    if(StagesPerWave > 0 && k != BK * KParts * StagesPerWave)
+    if(!w4a8_wave_stages_match(k, BK * KParts, StagesPerWave, AllowPackedTail))
         return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
     grouped_w4a8_nt_wave_kparts_kernel<C, BM, KParts, N16Tiles, BK, MaskRows, AllowPackedTail,
-                                       MaskNTail, ParallelReduce, StagesPerWave>
+                                       MaskNTail, ParallelReduce, StagesPerWave, OutputRows>
         <<<grid, KParts * W4a8WaveSize, 0, stream>>>(
             static_cast<const W4a8KernelArgs*>(args),
             static_cast<const W4a8ScaleArgs*>(scales),
@@ -123,6 +138,10 @@ template <bool BF,
 int launch_register_decode(
     const void* args, const void* scales, int groups, int m, int n, int k, hipStream_t stream)
 {
+    // The unmasked kernel always loads KTile elements, including on the
+    // last pass. Also guard direct instance launches that bypass selection.
+    if(!AllowPackedTail && k % KTile != 0)
+        return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
     using C = W4a8OutputType<BF>;
     const dim3 grid((AllowPackedTail || AllowNTail) ? (n - 1) / Tile::BlockN + 1 : n / Tile::BlockN,
                     (m - 1) / Tile::BlockM + 1,

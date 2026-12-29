@@ -79,7 +79,7 @@ int probe_w4a8_wasp_t(int g, int m, int n, int k, int sa, int sb, int sc, int un
 }
 
 template <int Overlap, int Xpose = 0, int Schedule = 0, int EarlyB = 0,
-          bool SwizzleA = false, int FixedStages = 0>
+          bool SwizzleA = false, int FixedStages = 0, int OutputRows = 16>
 int probe_w4a8_wideb(int bm, int waves_n, int kp, int n16_tiles, int bk, bool mask_rows, bool allow_k_tail,
                      bool mask_n_tail, int g, int m, int n, int k, int sa, int sb, int sc, int uniform)
 {
@@ -87,7 +87,8 @@ int probe_w4a8_wideb(int bm, int waves_n, int kp, int n16_tiles, int bk, bool ma
         return 0;
     static_assert(Overlap != 6 || FixedStages > 0);
     static_assert(FixedStages == 0 || Overlap == 1 || Overlap == 5 || Overlap == 6);
-    if(FixedStages > 0 && k != bk * kp * FixedStages)
+    if((OutputRows < 16 && m > OutputRows) ||
+       (FixedStages > 0 && k != bk * kp * FixedStages))
         return 0;
     const int bn = waves_n * 16 * n16_tiles;
     if(sa % 16 != 0 || sb % 8 != 0 || sc % 4 != 0)
@@ -101,13 +102,15 @@ int probe_w4a8_wideb(int bm, int waves_n, int kp, int n16_tiles, int bk, bool ma
     return 1;
 }
 
-template <bool ParallelReduce = false, int StagesPerWave = 0>
+template <bool ParallelReduce = false, int StagesPerWave = 0, int OutputRows = 16>
 int probe_w4a8_wave_kparts(int kp, int bm, int n16_tiles, int bk, bool mask_rows, bool allow_k_tail,
                            bool mask_n_tail, int g, int m, int n, int k, int sa, int sb, int sc, int uniform)
 {
     if(g <= 0 || g > 65535 || m <= 0 || n <= 0 || k <= 0)
         return 0;
-    if(StagesPerWave > 0 && k != bk * kp * StagesPerWave)
+    if(OutputRows < 16 && m > OutputRows)
+        return 0;
+    if(!ck_tile::w4a8_wave_stages_match(k, bk * kp, StagesPerWave, allow_k_tail))
         return 0;
     const int bn = 16 * n16_tiles;
     if(sa % 16 != 0 || sb % 8 != 0 || sc % 4 != 0)
@@ -128,9 +131,22 @@ int probe_w4a8_decode(ck_tile::W4a8NtInstanceKey key, int m, int n, int k)
     {
     // Compact reduction allocates only the rows it writes. Require whole
     // columns and complete K chunks for these unmasked register kernels.
-    case Key::CompactM8_N2_K256_P12: return m <= 8 && n % 32 == 0 && k % 256 == 0;
-    case Key::CompactM2_N2_K256_P9: return m <= 2 && n % 32 == 0 && k % 256 == 0;
-    case Key::CompactM4_N2_K256_P9: return m <= 4 && n % 32 == 0 && k % 256 == 0;
+    case Key::Reg_Tile4_K128: return k % 128 == 0 && n % 32 == 0;
+    case Key::Reg_Narrow_K256:
+    case Key::Reg_Tile4_K256: return k % 256 == 0 && n % 32 == 0;
+    case Key::Reg_Tile4_K1024: return k % 1024 == 0 && n % 32 == 0;
+    case Key::Reg_N64_K512: return k % 512 == 0 && n % 64 == 0;
+    case Key::CompactM2_N2_K256_P9:
+    case Key::CompactM2_N2_K256: return m <= 2 && n % 32 == 0 && k % 256 == 0;
+    case Key::CompactM4_N2_K256_P9:
+    case Key::CompactM4_N2_K256: return m <= 4 && n % 32 == 0 && k % 256 == 0;
+    case Key::CompactM8_N2_K256_P12:
+    case Key::CompactM8_N2_K256: return m <= 8 && n % 32 == 0 && k % 256 == 0;
+    case Key::CompactM2_N2_K512:
+    case Key::CompactM2_N2_K512_DirectB: return m <= 2 && n % 32 == 0 && k % 512 == 0;
+    case Key::CompactM4_N4_K512: return m <= 4 && n % 64 == 0 && k % 512 == 0;
+    case Key::CompactM8_N4_K512: return m <= 8 && n % 64 == 0 && k % 512 == 0;
+    case Key::CompactM8_N4_K256_P9: return m <= 8 && n % 64 == 0 && k % 256 == 0;
     case Key::CompactM2_N2_K256_NTail: return m <= 2 && n % 16 == 0 && k % 256 == 0;
     case Key::CompactM4_N2_K256_NTail: return m <= 4 && n % 16 == 0 && k % 256 == 0;
     case Key::CompactM8_N2_K256_NTail: return m <= 8 && n % 16 == 0 && k % 256 == 0;

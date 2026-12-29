@@ -47,7 +47,8 @@ template <typename C,
           int SchedMode      = 0,
           int EarlyBChunks   = 0,
           bool SwizzleABytes = false,
-          int FixedStages    = 0>
+          int FixedStages    = 0,
+          int OutputRows     = 16>
 CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
                                          const W4a8ScaleArgs* scales,
                                          int n,
@@ -58,6 +59,12 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     if(arg.M <= 0 || arg.N != n || arg.K != k)
         return;
 
+    // With two K partitions and at most eight rows, each wave can finish
+    // one N16 tile and exchange just two int32 partials per lane with its peer.
+    constexpr bool PairStore = OutputRows == 8;
+    static_assert(OutputRows == 16 ||
+                  (PairStore && BM == 16 && MaskRows && !MaskNTail && N16Tiles == 2 &&
+                   KParts == 2 && BOverlapMode == 1 && SchedMode == 1));
     constexpr int BlockWaves    = WavesN * KParts;
     constexpr int BN            = WavesN * 16 * N16Tiles;
     constexpr int MIters        = BM / 16;
@@ -96,8 +103,9 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     const auto c_alignment =
         reinterpret_cast<uintptr_t>(arg.e_ptr) | (uint64_t{uint32_t(arg.stride_E)} * 2);
     if((a_alignment & 15u) != 0 || (b_alignment & 7u) != 0 || (c_alignment & 7u) != 0 ||
-       (!MaskRows && arg.M % BM != 0) || (!MaskNTail && n % BN != 0) ||
-       (!AllowPackedTail && k % BK != 0) || (AllowPackedTail && k % 16 != 0))
+       (PairStore && arg.M > OutputRows) || (!MaskRows && arg.M % BM != 0) || (!MaskNTail && n % BN != 0) ||
+       (!AllowPackedTail && k % BK != 0) ||
+       (AllowPackedTail && (k % 16 != 0 || (BOverlapMode == 5 && k < 32))))
     {
         constexpr int FallbackM = W4a8Mmac::kM;
         constexpr int FallbackN = 2 * W4a8Mmac::kN;
@@ -129,7 +137,12 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     constexpr int TeamABytes     = 2 * StageBytesA;
     constexpr int XposeSlots     = HalfXpose ? (WavesN / 2) : WavesN;
     constexpr int TeamXposeBytes = XposeSlots * XposeWarpBytes;
-    static_assert(!SingleA || (AliasA1 && !AllowPackedTail));
+    static_assert(!SingleA || AliasA1);
+    // Only the wave-local transpose consumes a packed tail in single-slot mode.
+    // Partial B chunks must be fixed up before reuse of the LDS slot for A.
+    constexpr bool PackedFinalStage = SingleA && AllowPackedTail;
+    static_assert(!PackedFinalStage ||
+                  (BOverlapMode == 5 && !MaskNTail && EarlyBChunks == 0));
     static_assert(BOverlapMode != 5 || KParts == 1);
     static_assert(!ParallelReduce || (BM == 16 && SchedMode == 1 && DirectB));
     static_assert(BOverlapMode != 5 || EarlyBChunks == 0 ||
@@ -338,7 +351,31 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         }
         const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(stage_idx * PackedBK));
         const bool is_tail  = AllowPackedTail && tail_bytes > 0 && stage_idx == tail_stage;
-        if(is_tail)
+        if constexpr(PackedFinalStage)
+        {
+            // Keep a single 16-byte load even when only eight bytes remain.
+            // Shift the vector back within the row and select its upper half
+            // after vmcnt reaches zero. A masks the unused K elements.
+            if(is_tail)
+            {
+                const bool half = int(b_kbyte) + 8 == tail_bytes;
+                #pragma unroll
+                for(int g = 0; g < ChunksPerN16; ++g)
+                {
+                    const uint32_t start = b_voff_0[g] + soff - (half ? 8u : 0u);
+                    #pragma unroll
+                    for(int nt = 0; nt < N16Tiles; ++nt)
+                    {
+                        const uint32_t vo = int(b_kbyte) < tail_bytes
+                                                ? start + uint32_t(nt) * b_nt_stride
+                                                : kBufferOutOfBounds;
+                        load_b_vector(b_dst[nt][g], vo, 0);
+                    }
+                }
+                return;
+            }
+        }
+        else if(is_tail)
         {
             const int kb      = int(b_kbyte);
             const bool full16 = (kb + 16 <= tail_bytes);
@@ -513,8 +550,12 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     if constexpr(ColumnStore)
         column_scales.template load<MaskNTail>(scales[blockIdx.z], mb, first_n, lane, n);
 
+    W4a8PairScales pair_scales;
+    if constexpr(PairStore)
+        pair_scales.load(scales[blockIdx.z], mb, first_n + 16 * k_part, lane, arg.M);
+
     const auto accumulate = [&](frag_a_t av, frag_a_t bv, frag_c_t cv) {
-        if constexpr(ColumnStore || ParallelReduce)
+        if constexpr(ColumnStore || ParallelReduce || PairStore)
             return mmac_i8(bv, av, cv);
         else
             return mmac_i8(av, bv, cv);
@@ -1196,16 +1237,29 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         {
             wasp_wait_vmcnt0();
             __syncthreads();
+            if(PackedFinalStage && stage == tail_stage && int(b_kbyte) + 8 == tail_bytes)
+            {
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                    #pragma unroll
+                    for(int g = 0; g < ChunksPerN16; ++g)
+                    {
+                        packed[nt][g][0] = packed[nt][g][2];
+                        packed[nt][g][1] = packed[nt][g][3];
+                    }
+            }
             xpose_b(packed);
             const bool has_next = stage + 1 < loop_iters;
             #pragma unroll
             for(int sub = 0; sub < KSub; ++sub)
             {
                 const int offset = stage * BK + sub * SubK;
+                if(PackedFinalStage && offset >= k)
+                    break;
                 write_a_vgpr_to_lds(next_a, 0);
                 asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
                 __syncthreads();
-                if(sub + 1 < KSub || has_next)
+                if(PackedFinalStage ? offset + SubK < k : (sub + 1 < KSub || has_next))
                     issue_a_sub_vgpr(offset + SubK, next_a);
                 compute_sub(0, sub, offset, packed, acc);
                 const bool prefetch_b = has_next && sub < EarlyBChunks;
@@ -1381,7 +1435,13 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         }
     }
 
-    if constexpr(ColumnStore)
+    if constexpr(PairStore)
+    {
+        static_assert(!ColumnStore && TotalLdsBytes >= 2 * WavesN * W4a8WaveSize * 8);
+        pair_scales.template store<C, WavesN>(
+            smem, arg, acc[0], k_part, n_wave, mb, first_n + 16 * k_part, lane);
+    }
+    else if constexpr(ColumnStore)
     {
         column_scales.template store<C, MaskNTail>(arg, acc, mb, first_n, lane, n);
     }

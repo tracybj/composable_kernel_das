@@ -184,9 +184,35 @@ CK_TILE_DEVICE bool w4a8_reduce_kparts_smem(
     return false;
 }
 
+/// Scale pairs follow the same linear row-major ownership as the reduction.
+/// The last iteration can have fewer elements than threads.
+template <int N16Tiles, int WavesN, int KParts, int Rows>
+struct W4a8KPartScales
+{
+    static constexpr int BN      = WavesN * N16Tiles * 16;
+    static constexpr int Threads = W4a8WaveSize * KParts * WavesN;
+    static constexpr int Count   = (Rows * BN + Threads - 1) / Threads;
+    float a[Count];
+    float b[Count];
+
+    CK_TILE_DEVICE void load(const W4a8ScaleArgs& scale, int mb, int nb, int valid_m, int n)
+    {
+        #pragma unroll
+        for(int j = 0; j < Count; ++j)
+        {
+            const int pos = j * Threads + threadIdx.x;
+            const int row = pos / BN;
+            const int col = nb + pos % BN;
+            const bool valid = row < valid_m && col < n;
+            a[j] = valid && scale.a ? scale.a[int64_t(mb + row) * scale.a_stride] : 1.f;
+            b[j] = valid && scale.b ? scale.b[int64_t(col) * scale.b_stride] : 1.f;
+        }
+    }
+};
+
 /// Reduce transposed M16 accumulators in parallel across all waves.
 /// The caller ensures that each K partition can overwrite its own LDS slot.
-template <typename C, int N16Tiles, int WavesN, int KParts, int SlotBytes>
+template <typename C, int N16Tiles, int WavesN, int KParts, int SlotBytes, int OutputRows = 16>
 CK_TILE_DEVICE void w4a8_store_kparts_parallel(
     void* smem,
     const UniversalGemmKernelArgs<>& arg,
@@ -197,9 +223,11 @@ CK_TILE_DEVICE void w4a8_store_kparts_parallel(
     int mb,
     int nb,
     int valid_m,
-    int n)
+    int n,
+    const W4a8KPartScales<N16Tiles, WavesN, KParts, OutputRows>* prefetched = nullptr)
 {
-    constexpr int BM = 16;
+    static_assert(OutputRows == 8 || OutputRows == 16);
+    constexpr int BM = OutputRows;
     constexpr int BN = WavesN * N16Tiles * 16;
     static_assert(KParts > 1 && SlotBytes >= BM * BN * sizeof(int32_t));
     const int tid  = threadIdx.x;
@@ -209,7 +237,7 @@ CK_TILE_DEVICE void w4a8_store_kparts_parallel(
     #pragma unroll
     for(int nt = 0; nt < N16Tiles; ++nt)
         #pragma unroll
-        for(int j = 0; j < 4; ++j)
+        for(int j = 0; j < BM / 4; ++j)
         {
             const int row = lane / 16 + j * 4;
             const int col = (n_wave * N16Tiles + nt) * 16 + lane % 16;
@@ -228,13 +256,73 @@ CK_TILE_DEVICE void w4a8_store_kparts_parallel(
             #pragma unroll
             for(int p = 0; p < KParts; ++p)
                 sum += partial[p * SlotInts + off + tid];
-            const float sa = scale.a ? scale.a[int64_t(mb + row) * scale.a_stride] : 1.f;
-            const float sb = scale.b ? scale.b[int64_t(nb + col) * scale.b_stride] : 1.f;
+            constexpr int Threads = W4a8WaveSize * KParts * WavesN;
+            const float sa = prefetched
+                                 ? prefetched->a[off / Threads]
+                                 : (scale.a ? scale.a[int64_t(mb + row) * scale.a_stride] : 1.f);
+            const float sb = prefetched
+                                 ? prefetched->b[off / Threads]
+                                 : (scale.b ? scale.b[int64_t(nb + col) * scale.b_stride] : 1.f);
             static_cast<C*>(arg.e_ptr)[int64_t(mb + row) * arg.stride_E + nb + col] =
                 w4a8_dequantize<C>(sum, sa, sb);
         }
     }
 }
+
+/// Two K partitions use B-first MMAC. Each owns one N16 tile, so its scales
+/// are independent of its peer and can be prefetched before entering the K loop.
+struct W4a8PairScales
+{
+    float a[2];
+    float b;
+
+    CK_TILE_DEVICE void load(
+        const W4a8ScaleArgs& scale, int mb, int first_n, int lane, int m)
+    {
+        const int col = first_n + lane % 16;
+        b = scale.b ? scale.b[int64_t(col) * scale.b_stride] : 1.f;
+        #pragma unroll
+        for(int j = 0; j < 2; ++j)
+        {
+            const int row = mb + lane / 16 + j * 4;
+            a[j] = scale.a && row < m ? scale.a[int64_t(row) * scale.a_stride] : 1.f;
+        }
+    }
+
+    template <typename C, int WavesN>
+    CK_TILE_DEVICE void store(
+        int8_t* smem,
+        const UniversalGemmKernelArgs<>& arg,
+        const grouped_int8_nt_wasp_core_detail::frag_c_t (&acc)[2],
+        int part, int n_wave, int mb, int first_n, int lane) const
+    {
+        using Pair = int __attribute__((ext_vector_type(2)));
+        constexpr int Slice = WavesN * W4a8WaveSize;
+        const int off       = n_wave * W4a8WaveSize + lane;
+        auto* partial       = reinterpret_cast<Pair*>(smem);
+        // Drain all A reads before reusing LDS. Only the peer's tile goes to LDS.
+        __syncthreads();
+        Pair own{}, peer{};
+        #pragma unroll
+        for(int j = 0; j < 2; ++j)
+        {
+            own[j]  = part == 0 ? acc[0][j] : acc[1][j];
+            peer[j] = part == 0 ? acc[1][j] : acc[0][j];
+        }
+        partial[part * Slice + off] = peer;
+        __syncthreads();
+        const Pair sum = own + partial[(1 - part) * Slice + off];
+        const int col  = first_n + lane % 16;
+        #pragma unroll
+        for(int j = 0; j < 2; ++j)
+        {
+            const int row = mb + lane / 16 + j * 4;
+            if(row < arg.M)
+                static_cast<C*>(arg.e_ptr)[int64_t(row) * arg.stride_E + col] =
+                    w4a8_dequantize<C>(sum[j], a[j], b);
+        }
+    }
+};
 
 /// Scale registers for MMAC with B as the left operand. Each lane writes
 /// one column per N tile and four strided rows per M tile.

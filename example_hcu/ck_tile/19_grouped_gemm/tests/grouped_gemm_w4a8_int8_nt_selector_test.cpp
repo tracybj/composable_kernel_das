@@ -70,14 +70,47 @@ int main()
     auto small = [&](int g, int m, int n, int k, const W4a8NtSelectionDomain& domain) {
         return w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(g, m, n, k), m, 80, domain));
     };
-    for(int k : {1040, 1136, 1232, 2032})
-        for(int m : {2, 3, 4, 6, 8})
+    // K=1152 ends halfway through a 256-element register tile.
+    for(int m : {2, 4, 8})
+    {
+        for(int k : {1152, 1408, 2176, 3200, 5248})
         {
-            CHECK_POLICY(small(196, m, 3072, k, dense) == W4a8NtInstanceKey::WaveKParts_M16N2_K4_Tail);
-            CHECK_POLICY(small(128, m, 2048, k, dense_fp16) == W4a8NtInstanceKey::WaveKParts_M16N2_K4_Tail);
+            CHECK_POLICY(small(128, m, 256, k, dense) == W4a8NtInstanceKey::Reg_Tile4_K128);
+            CHECK_POLICY(small(128, m, 256, k, dense_fp16) == W4a8NtInstanceKey::Reg_Tile4_K128);
         }
-    CHECK_POLICY(small(196, 1, 3072, 1232, dense) != W4a8NtInstanceKey::WaveKParts_M16N2_K4_Tail);
-    CHECK_POLICY(small(196, 4, 3072, 1240, dense) != W4a8NtInstanceKey::WaveKParts_M16N2_K4_Tail);
+        CHECK_POLICY(small(128, m, 256, 3328, dense) == W4a8NtInstanceKey::Reg_Tile4_K256);
+    }
+    CHECK_POLICY(small(128, 1, 256, 5248, dense) == W4a8NtInstanceKey::OneRow_K16W2);
+
+    for(int k : {1040, 1232, 1520, 1552, 2032})
+    {
+        CHECK_POLICY(small(128, 64, 2048, k, dense) == W4a8NtInstanceKey::WideB_M64_KTail8B);
+        CHECK_POLICY(small(392, 64, 3072, k, dense_fp16) == W4a8NtInstanceKey::WideB_M64_KTail8B);
+    }
+    for(int k : {1088, 1216, 1248, 2016})
+        CHECK_POLICY(small(128, 64, 2048, k, dense) == W4a8NtInstanceKey::WideB_M64_KTail);
+    CHECK_POLICY(small(127, 64, 2048, 1232, dense) != W4a8NtInstanceKey::WideB_M64_KTail8B);
+    CHECK_POLICY(small(196, 64, 2080, 1232, dense) != W4a8NtInstanceKey::WideB_M64_KTail8B);
+    for(int k : {1216, 1232, 1248, 1264})
+    {
+        for(int m : {1, 2, 3, 4, 6, 8})
+        {
+            CHECK_POLICY(small(196, m, 3072, k, dense) == W4a8NtInstanceKey::WaveKParts_M16N2_K5_TailS2);
+            CHECK_POLICY(small(128, m, 2048, k, dense_fp16) == W4a8NtInstanceKey::WaveKParts_M16N2_K5_TailS2);
+        }
+        CHECK_POLICY(small(128, 16, 2048, k, dense) == W4a8NtInstanceKey::WaveKParts_M16N4_K3_TailS2);
+    }
+    for(int k : {1040, 1136, 1168, 1200})
+    {
+        CHECK_POLICY(small(196, 1, 3072, k, dense) == W4a8NtInstanceKey::WaveKParts_M16N2_K5_TailS2);
+        CHECK_POLICY(small(196, 16, 3072, k, dense) == W4a8NtInstanceKey::WaveKParts_M16N4_K4_BK128);
+    }
+    for(int k : {1040, 1136, 1168, 1200, 1296, 2032})
+        for(int m : {2, 3, 4, 6, 8})
+            CHECK_POLICY(small(196, m, 3072, k, dense) == W4a8NtInstanceKey::WaveKParts_M16N2_K4_Tail);
+    for(int k : {1024, 1152, 1240, 1280})
+        CHECK_POLICY(small(196, 4, 3072, k, dense) != W4a8NtInstanceKey::WaveKParts_M16N2_K5_TailS2);
+    CHECK_POLICY(small(127, 4, 3072, 1232, dense) != W4a8NtInstanceKey::WaveKParts_M16N2_K5_TailS2);
     CHECK_POLICY(small(16, 4, 4096, 3072, dense) == W4a8NtInstanceKey::WaveKParts_M16N2_K3_S2);
     CHECK_POLICY(small(24, 6, 3072, 4096, dense) == W4a8NtInstanceKey::WaveKParts_M16N2_K4_S2);
     CHECK_POLICY(small(12, 4, 4608, 5120, dense) == W4a8NtInstanceKey::WaveKParts_M16N2_K5_S2);
@@ -93,11 +126,17 @@ int main()
         CHECK_POLICY(small(12, m, 6144, 7168, dense) == W4a8NtInstanceKey::WaveKParts_M16N2_K7_S2);
         CHECK_POLICY(small(8, m, 4096, 7168, dense_fp16) == W4a8NtInstanceKey::WaveKParts_M16N2_K7_S2);
     }
-    CHECK_POLICY(small(12, 2, 4096, 7168, dense) != W4a8NtInstanceKey::WaveKParts_M16N2_K7_S2);
+    for(int m = 1; m <= 8; ++m)
+    {
+        CHECK_POLICY(small(12, m, 4096, 7168, dense) == W4a8NtInstanceKey::WideB_M16W2K2_Pair8_Slc);
+        CHECK_POLICY(small(48, m, 4608, 5120, dense_fp16) == W4a8NtInstanceKey::WideB_M16W2K2_Pair8_Slc);
+    }
+    CHECK_POLICY(small(64, 2, 4096, 6144, dense) == W4a8NtInstanceKey::WideB_M16W2K2_Pair8_Slc);
+    CHECK_POLICY(small(12, 9, 4096, 7168, dense) != W4a8NtInstanceKey::WideB_M16W2K2_Pair8_Slc);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 32, 3072, 1232), 32, 80, dense)) ==
                  W4a8NtInstanceKey::WaveKParts_M32N4_K2_BK256);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 16, 3072, 1232), 16, 80, dense)) ==
-                 W4a8NtInstanceKey::WaveKParts_M16N4_K4_BK128);
+                 W4a8NtInstanceKey::WaveKParts_M16N4_K3_TailS2);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 16, 1232, 1536), 16, 80, dense)) ==
                  W4a8NtInstanceKey::WideB_M16W4_NTail);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 16, 1232, 1280), 16, 80, dense)) ==

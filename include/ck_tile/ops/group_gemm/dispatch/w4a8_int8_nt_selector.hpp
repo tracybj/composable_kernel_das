@@ -158,7 +158,8 @@ constexpr Instance select_small_m_decode(const Selection& s)
                 return Instance::CompactM2_N2_K256;
             if((s.k == 2048 || s.k == 2304) && s.n % 128 == 0 && s.columns >= 32768)
                 return Instance::Reg_Narrow_K256;
-            if((s.k >= 5120 || (s.k == 3584 && s.columns >= 65536)) && s.n % 128 == 0 &&
+            if(s.k % 512 == 0 && (s.k >= 5120 || (s.k == 3584 && s.columns >= 65536)) &&
+               s.n % 128 == 0 &&
                s.columns >= 32768)
                 return s.k == 8192 ? Instance::Reg_Tile4_K1024
                                    : (s.has_80_cu() && s.domain.dense_operands && s.domain.uniform_nonempty && s.k <= 6144 ? Instance::CompactM2_N2_K512_DirectB
@@ -175,6 +176,13 @@ constexpr Instance select_small_m_decode(const Selection& s)
             return Instance::OneRowStep16_K16W2U4;
         return s.k <= 2048 ? Instance::Dot_M1_K16 : Instance::Dot_M1_K32;
     }
+
+    // Unmasked register loads require complete K tiles. The aligned
+    // selector guarantees multiples of 128, not of 256 or 512.
+    if(s.k % 256 != 0)
+        return Instance::Reg_Tile4_K128;
+    if(s.k >= 3072 && s.k % 512 != 0)
+        return Instance::Reg_Tile4_K256;
 
     // M in {2, 4, 8}
     const bool n128 = (s.n % 128 == 0);
@@ -285,6 +293,18 @@ constexpr Instance select_unaligned_decode(const Selection& s)
     {
         if(s.n % 128 == 0)
         {
+            // The two-round path covers ten 128-element fragments. For
+            // multiple rows, prefer it only with at least half of the last
+            // fragment occupied. M=1 also benefits from the shorter tails.
+            constexpr int two_round_k = 2 * 5 * 128;
+            if(s.k <= two_round_k && (s.m == 1 || s.k >= two_round_k - 64) &&
+               s.domain.dense_operands && s.has_80_cu())
+            {
+                if(s.m <= 8)
+                    return Instance::WaveKParts_M16N2_K5_TailS2;
+                if(s.m == 16)
+                    return Instance::WaveKParts_M16N4_K3_TailS2;
+            }
             if(s.m >= 2 && s.m <= 8 && s.domain.dense_operands &&
                s.has_80_cu())
                 return Instance::WaveKParts_M16N2_K4_Tail;
@@ -297,7 +317,7 @@ constexpr Instance select_unaligned_decode(const Selection& s)
             if(s.m == 32)
                 return Instance::WaveKParts_M32N4_K2_BK256;
             if(s.m == 64)
-                return Instance::WideB_M64_KTail;
+                return s.k % 32 == 16 ? Instance::WideB_M64_KTail8B : Instance::WideB_M64_KTail;
         }
         if(s.m == 32)
             return Instance::WaspM32KTailW2;
