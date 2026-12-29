@@ -315,7 +315,9 @@ constexpr Instance select_unaligned_decode(const Selection& s)
             if(s.m == 16)
                 return Instance::WaveKParts_M16N4_K4_BK128;
             if(s.m == 32)
-                return Instance::WaveKParts_M32N4_K2_BK256;
+                return (s.k % 32 == 16 && s.domain.dense_operands && s.has_80_cu())
+                           ? Instance::WideB_M32_KTail_Ring4
+                           : Instance::WaveKParts_M32N4_K2_BK256;
             if(s.m == 64)
                 return s.k % 32 == 16 ? Instance::WideB_M64_KTail8B : Instance::WideB_M64_KTail;
         }

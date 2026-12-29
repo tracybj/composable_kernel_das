@@ -271,9 +271,11 @@ CK_TILE_DEVICE void w4a8_store_kparts_parallel(
 
 /// Two K partitions use B-first MMAC. Each owns one N16 tile, so its scales
 /// are independent of its peer and can be prefetched before entering the K loop.
+template <int Rows = 8>
 struct W4a8PairScales
 {
-    float a[2];
+    static constexpr int VecN = Rows / 4;
+    float a[VecN];
     float b;
 
     CK_TILE_DEVICE void load(
@@ -282,7 +284,7 @@ struct W4a8PairScales
         const int col = first_n + lane % 16;
         b = scale.b ? scale.b[int64_t(col) * scale.b_stride] : 1.f;
         #pragma unroll
-        for(int j = 0; j < 2; ++j)
+        for(int j = 0; j < VecN; ++j)
         {
             const int row = mb + lane / 16 + j * 4;
             a[j] = scale.a && row < m ? scale.a[int64_t(row) * scale.a_stride] : 1.f;
@@ -296,25 +298,25 @@ struct W4a8PairScales
         const grouped_int8_nt_wasp_core_detail::frag_c_t (&acc)[2],
         int part, int n_wave, int mb, int first_n, int lane) const
     {
-        using Pair = int __attribute__((ext_vector_type(2)));
+        using Vec = int __attribute__((ext_vector_type(VecN)));
         constexpr int Slice = WavesN * W4a8WaveSize;
         const int off       = n_wave * W4a8WaveSize + lane;
-        auto* partial       = reinterpret_cast<Pair*>(smem);
+        auto* partial       = reinterpret_cast<Vec*>(smem);
         // Drain all A reads before reusing LDS. Only the peer's tile goes to LDS.
         __syncthreads();
-        Pair own{}, peer{};
+        Vec own{}, peer{};
         #pragma unroll
-        for(int j = 0; j < 2; ++j)
+        for(int j = 0; j < VecN; ++j)
         {
             own[j]  = part == 0 ? acc[0][j] : acc[1][j];
             peer[j] = part == 0 ? acc[1][j] : acc[0][j];
         }
         partial[part * Slice + off] = peer;
         __syncthreads();
-        const Pair sum = own + partial[(1 - part) * Slice + off];
-        const int col  = first_n + lane % 16;
+        const Vec sum = own + partial[(1 - part) * Slice + off];
+        const int col = first_n + lane % 16;
         #pragma unroll
-        for(int j = 0; j < 2; ++j)
+        for(int j = 0; j < VecN; ++j)
         {
             const int row = mb + lane / 16 + j * 4;
             if(row < arg.M)

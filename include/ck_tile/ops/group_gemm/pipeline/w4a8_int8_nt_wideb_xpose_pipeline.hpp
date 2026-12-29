@@ -61,10 +61,12 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
 
     // With two K partitions and at most eight rows, each wave can finish
     // one N16 tile and exchange just two int32 partials per lane with its peer.
-    constexpr bool PairStore = OutputRows == 8;
-    static_assert(OutputRows == 16 ||
-                  (PairStore && BM == 16 && MaskRows && !MaskNTail && N16Tiles == 2 &&
-                   KParts == 2 && BOverlapMode == 1 && SchedMode == 1));
+    constexpr bool PairStore =
+        (OutputRows == 8 && KParts == 2 && N16Tiles == 2 && BOverlapMode == 1) ||
+        ((XposeOpt & 512) != 0 && BM == 16 && !MaskNTail && N16Tiles == 2 && KParts == 2 &&
+         BOverlapMode == 1 && SchedMode == 1);
+    constexpr int PairRows = OutputRows == 8 ? 8 : 16;
+    static_assert(OutputRows == 16 || PairStore);
     constexpr int BlockWaves    = WavesN * KParts;
     constexpr int BN            = WavesN * 16 * N16Tiles;
     constexpr int MIters        = BM / 16;
@@ -83,8 +85,9 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     static_assert(BM % 16 == 0 && N16Tiles >= 1);
     static_assert(BK == 256 || BK == 512);
     // A full 512-byte A row fits in one LDS slot for the two-wave M16 team.
-    constexpr bool FullA = BOverlapMode == 6 && SubK == BK;
-    static_assert(!FullA || (BM == 16 && WavesN == 2 && KParts == 2 && BK == 512));
+    constexpr bool DeepRing = (BOverlapMode == 7 || BOverlapMode == 8);
+    constexpr bool FullA    = (BOverlapMode == 6 || DeepRing) && SubK == BK;
+    static_assert(!FullA || DeepRing || (BM == 16 && WavesN == 2 && KParts == 2 && BK == 512));
     static_assert(FullA || SubK == 128 || SubK == 256);
     static_assert(BK % SubK == 0 && (FullA || KSub % 2 == 0));
     static_assert((BM * SubK) % 1024 == 0 && (ALoadsTotal < WavesN || ALoadsTotal % WavesN == 0));
@@ -103,9 +106,9 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     const auto c_alignment =
         reinterpret_cast<uintptr_t>(arg.e_ptr) | (uint64_t{uint32_t(arg.stride_E)} * 2);
     if((a_alignment & 15u) != 0 || (b_alignment & 7u) != 0 || (c_alignment & 7u) != 0 ||
-       (PairStore && arg.M > OutputRows) || (!MaskRows && arg.M % BM != 0) || (!MaskNTail && n % BN != 0) ||
+       (OutputRows < 16 && arg.M > OutputRows) || (!MaskRows && arg.M % BM != 0) || (!MaskNTail && n % BN != 0) ||
        (!AllowPackedTail && k % BK != 0) ||
-       (AllowPackedTail && (k % 16 != 0 || (BOverlapMode == 5 && k < 32))))
+       (AllowPackedTail && (k % 16 != 0 || ((BOverlapMode == 5 || DeepRing) && k < 32))))
     {
         constexpr int FallbackM = W4a8Mmac::kM;
         constexpr int FallbackN = 2 * W4a8Mmac::kN;
@@ -123,7 +126,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     constexpr bool BatchXpose   = (XposeOpt & 32) != 0 && N16Tiles > 1;
     constexpr bool FixedPrefetch = BOverlapMode == 6;
     constexpr bool ParallelReduce = FixedPrefetch && KParts > 1;
-    constexpr bool SingleA       = BOverlapMode == 5 || FixedPrefetch;
+    constexpr bool SingleA       = BOverlapMode == 5 || FixedPrefetch || DeepRing;
     constexpr bool DirectB      = (XposeOpt & 64) != 0;
     static_assert(!DirectB || (!AllowPackedTail &&
                                (BOverlapMode == 1 || FixedPrefetch || (KParts == 1 && SingleA))));
@@ -142,7 +145,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     // Partial B chunks must be fixed up before reuse of the LDS slot for A.
     constexpr bool PackedFinalStage = SingleA && AllowPackedTail;
     static_assert(!PackedFinalStage ||
-                  (BOverlapMode == 5 && !MaskNTail && EarlyBChunks == 0));
+                  ((BOverlapMode == 5 || DeepRing) && !MaskNTail && EarlyBChunks == 0));
     static_assert(BOverlapMode != 5 || KParts == 1);
     static_assert(!ParallelReduce || (BM == 16 && SchedMode == 1 && DirectB));
     static_assert(BOverlapMode != 5 || EarlyBChunks == 0 ||
@@ -550,7 +553,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     if constexpr(ColumnStore)
         column_scales.template load<MaskNTail>(scales[blockIdx.z], mb, first_n, lane, n);
 
-    W4a8PairScales pair_scales;
+    W4a8PairScales<PairRows> pair_scales;
     if constexpr(PairStore)
         pair_scales.load(scales[blockIdx.z], mb, first_n + 16 * k_part, lane, arg.M);
 
@@ -690,7 +693,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         {
             // Each half-step consumes four 16-byte A fragments. Leave the next
             // four LDS reads outstanding while issuing the current MMACs.
-            static_assert(MIters == 4 && !AllowPackedTail && KParts == 1);
+            static_assert(MIters == 4 && (DeepRing || !AllowPackedTail) && KParts == 1);
             constexpr int Steps = 2 * SubK128;
             stage16_t ah[2][MIters];
             const auto fetch = [&](int step) {
@@ -1165,6 +1168,91 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         if(iter < loop_iters)
             run_stage(0, iter);
     }
+    else if constexpr(DeepRing)
+    {
+        (void)issue_a_sub;
+        (void)issue_b_chunk_g;
+        static_assert(KSub == 1 && KParts == 1 && ALoadsTotal >= WavesN && !HalfXpose && !DirectB);
+        constexpr int RingSlots  = BOverlapMode == 8 ? 4 : 3;
+        constexpr int StageLoads = ALoadsPerWave + N16Tiles * ChunksPerN16;
+        static_assert(StageLoads * (RingSlots - 1) <= 63);
+        dword4_t b_buf[RingSlots][N16Tiles][ChunksPerN16];
+        dword4_t a_buf[RingSlots][ALoadsPerWave];
+        const auto prefetch = [&](int st,
+                                  dword4_t (&b_dst)[N16Tiles][ChunksPerN16],
+                                  dword4_t (&a_dst)[ALoadsPerWave]) {
+            issue_b_stage(st, b_dst);
+            issue_a_sub_vgpr(st * BK, a_dst);
+        };
+        if(0 < loop_iters)
+            prefetch(0, b_buf[0], a_buf[0]);
+        if(1 < loop_iters)
+            prefetch(1, b_buf[1], a_buf[1]);
+        if constexpr(RingSlots == 4)
+        {
+            if(2 < loop_iters)
+                prefetch(2, b_buf[2], a_buf[2]);
+        }
+
+        const auto run_step = [&](auto slot_ic, int stage) {
+            constexpr int slot = decltype(slot_ic)::value;
+            const int next     = stage + RingSlots - 1;
+            if(next < loop_iters)
+            {
+                constexpr int next_slot = (slot + RingSlots - 1) % RingSlots;
+                prefetch(next, b_buf[next_slot], a_buf[next_slot]);
+                asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"((RingSlots - 1) * StageLoads)
+                             : "memory");
+            }
+            else
+            {
+                const int rem = loop_iters - 1 - stage;
+                if(rem == 0)
+                    wasp_wait_vmcnt0();
+                else if(rem == 1)
+                    asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(StageLoads) : "memory");
+                else
+                    asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(2 * StageLoads) : "memory");
+            }
+            if constexpr(PackedFinalStage)
+            {
+                if(stage == tail_stage && int(b_kbyte) + 8 == tail_bytes)
+                {
+                    #pragma unroll
+                    for(int nt = 0; nt < N16Tiles; ++nt)
+                        #pragma unroll
+                        for(int g = 0; g < ChunksPerN16; ++g)
+                        {
+                            b_buf[slot][nt][g][0] = b_buf[slot][nt][g][2];
+                            b_buf[slot][nt][g][1] = b_buf[slot][nt][g][3];
+                        }
+                }
+            }
+            if(stage > 0)
+                __syncthreads();
+            xpose_b(b_buf[slot]);
+            write_a_vgpr_to_lds(a_buf[slot], 0);
+            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+            __syncthreads();
+            compute_sub(0, 0, stage * BK, b_buf[slot], acc);
+        };
+
+        int stage = 0;
+        for(; stage + RingSlots <= loop_iters; stage += RingSlots)
+        {
+            run_step(std::integral_constant<int, 0>{}, stage);
+            run_step(std::integral_constant<int, 1>{}, stage + 1);
+            run_step(std::integral_constant<int, 2>{}, stage + 2);
+            if constexpr(RingSlots == 4)
+                run_step(std::integral_constant<int, 3>{}, stage + 3);
+        }
+        if(stage < loop_iters)
+            run_step(std::integral_constant<int, 0>{}, stage);
+        if(stage + 1 < loop_iters)
+            run_step(std::integral_constant<int, 1>{}, stage + 1);
+        if(stage + 2 < loop_iters)
+            run_step(std::integral_constant<int, 2>{}, stage + 2);
+    }
     else if constexpr(FixedPrefetch)
     {
         // Every wave issues the same number of loads. The next slot may remain
@@ -1437,7 +1525,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
 
     if constexpr(PairStore)
     {
-        static_assert(!ColumnStore && TotalLdsBytes >= 2 * WavesN * W4a8WaveSize * 8);
+        static_assert(!ColumnStore && TotalLdsBytes >= 2 * WavesN * W4a8WaveSize * (PairRows / 4) * 4);
         pair_scales.template store<C, WavesN>(
             smem, arg, acc[0], k_part, n_wave, mb, first_n + 16 * k_part, lane);
     }
