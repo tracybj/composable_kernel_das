@@ -283,7 +283,7 @@ constexpr Instance select_unaligned_decode(const Selection& s)
             if(s.m == 64)
                 return Instance::WideB_M64_NTail;
             if(s.m == 128)
-                return Instance::WideB_M128_NTail;
+                return s.k == 1536 ? Instance::WideB_M128_NTail_F3 : Instance::WideB_M128_NTail;
         }
     }
 
@@ -314,12 +314,23 @@ constexpr Instance select_unaligned_decode(const Selection& s)
                 return Instance::WaveKParts_M16N2_K4_Tail;
             if(s.m == 16)
                 return Instance::WaveKParts_M16N4_K4_BK128;
+            if(s.m == 128 && s.n % 256 == 0 && s.k > 9 * 128 && s.k <= two_round_k)
+                return Instance::WaspM128KTail_A4B3;
+
+            const bool five_stages = s.k > 4 * 256 && s.k <= 5 * 256;
             if(s.m == 32)
-                return (s.k % 32 == 16 && s.domain.dense_operands && s.has_80_cu())
-                           ? Instance::WideB_M32_KTail_Ring4
-                           : Instance::WaveKParts_M32N4_K2_BK256;
+            {
+                if(s.k % 32 != 16 || !s.domain.dense_operands || !s.has_80_cu())
+                    return Instance::WaveKParts_M32N4_K2_BK256;
+                return five_stages ? Instance::WideB_M32_KTail_Ring5
+                                   : Instance::WideB_M32_KTail_Ring4;
+            }
             if(s.m == 64)
-                return s.k % 32 == 16 ? Instance::WideB_M64_KTail8B : Instance::WideB_M64_KTail;
+            {
+                if(s.k % 32 != 16)
+                    return Instance::WideB_M64_KTail;
+                return five_stages ? Instance::WideB_M64_KTail_A2B5 : Instance::WideB_M64_KTail8B;
+            }
         }
         if(s.m == 32)
             return Instance::WaspM32KTailW2;

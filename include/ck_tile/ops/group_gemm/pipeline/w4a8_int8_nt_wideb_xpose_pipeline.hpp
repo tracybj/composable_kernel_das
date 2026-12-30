@@ -20,7 +20,14 @@ namespace ck_tile {
 ///   5 = single A LDS stage reused for wave-local B transpose
 ///   6 = fixed short K, prefetch complete A and packed B stages into register pairs
 ///
-/// FixedStages can also specialize the loop count in modes 1 and 5.
+///   7/8 = three/four-slot ring with a full A stage per slot
+///   9 = two-slot ring for direct B reads at BK=128
+///  10 = five-slot ring for packed K tails
+///  11 = two A stages in flight, all five B stages prefetched
+///  12 = direct global-to-LDS B loads, one wave-local N16 slab per wave
+///  13 = prefetch B during the second half of a single-LDS-stage iteration
+///
+/// FixedStages can also specialize the loop count in modes 1, 5 and 9.
 /// SchedMode 3 pipelines the LDS reads of consecutive M64 half-steps.
 ///
 /// XposeOpt bits:
@@ -80,17 +87,22 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     constexpr int AColsPerLoad  = SubK / 16;
     constexpr int ARowsPerLoad  = 64 / AColsPerLoad;
     constexpr int ALoadsTotal   = (BM * SubK) / 1024;
-    constexpr int ALoadsPerWave = ALoadsTotal >= WavesN ? ALoadsTotal / WavesN : 1;
+    // Distribute whole 1 KiB A slabs round-robin only for a partial final round.
+    // Other schedules depend on the original contiguous per-wave LDS ownership.
+    constexpr bool PartialRound = ALoadsTotal > WavesN && ALoadsTotal % WavesN != 0;
+    constexpr int ALoadsPerWave = (ALoadsTotal + WavesN - 1) / WavesN;
+    constexpr int ALoadStep     = PartialRound ? WavesN : 1;
 
     static_assert(BM % 16 == 0 && N16Tiles >= 1);
-    static_assert(BK == 256 || BK == 512);
+    static_assert(BK == 256 || BK == 512 || (BK == 128 && BOverlapMode == 9));
     // A full 512-byte A row fits in one LDS slot for the two-wave M16 team.
-    constexpr bool DeepRing = (BOverlapMode == 7 || BOverlapMode == 8);
+    constexpr bool SplitDepth = BOverlapMode == 11;
+    constexpr bool DeepRing   = BOverlapMode >= 7 && BOverlapMode <= 11;
     constexpr bool FullA    = (BOverlapMode == 6 || DeepRing) && SubK == BK;
     static_assert(!FullA || DeepRing || (BM == 16 && WavesN == 2 && KParts == 2 && BK == 512));
     static_assert(FullA || SubK == 128 || SubK == 256);
     static_assert(BK % SubK == 0 && (FullA || KSub % 2 == 0));
-    static_assert((BM * SubK) % 1024 == 0 && (ALoadsTotal < WavesN || ALoadsTotal % WavesN == 0));
+    static_assert((BM * SubK) % 1024 == 0 && (!PartialRound || BOverlapMode == 1));
     static_assert(BOverlapMode != 3 || (BK == 512 && SubK == 128 && ChunksPerN16 == 4));
 
     const int mb      = int(blockIdx.y) * BM;
@@ -107,6 +119,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         reinterpret_cast<uintptr_t>(arg.e_ptr) | (uint64_t{uint32_t(arg.stride_E)} * 2);
     if((a_alignment & 15u) != 0 || (b_alignment & 7u) != 0 || (c_alignment & 7u) != 0 ||
        (OutputRows < 16 && arg.M > OutputRows) || (!MaskRows && arg.M % BM != 0) || (!MaskNTail && n % BN != 0) ||
+       (SplitDepth && (k <= 4 * BK || k > 5 * BK)) ||
        (!AllowPackedTail && k % BK != 0) ||
        (AllowPackedTail && (k % 16 != 0 || ((BOverlapMode == 5 || DeepRing) && k < 32))))
     {
@@ -126,7 +139,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     constexpr bool BatchXpose   = (XposeOpt & 32) != 0 && N16Tiles > 1;
     constexpr bool FixedPrefetch = BOverlapMode == 6;
     constexpr bool ParallelReduce = FixedPrefetch && KParts > 1;
-    constexpr bool SingleA       = BOverlapMode == 5 || FixedPrefetch || DeepRing;
+    constexpr bool SingleA       = BOverlapMode == 5 || BOverlapMode == 13 || FixedPrefetch || DeepRing;
     constexpr bool DirectB      = (XposeOpt & 64) != 0;
     static_assert(!DirectB || (!AllowPackedTail &&
                                (BOverlapMode == 1 || FixedPrefetch || (KParts == 1 && SingleA))));
@@ -141,6 +154,10 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     constexpr int XposeSlots     = HalfXpose ? (WavesN / 2) : WavesN;
     constexpr int TeamXposeBytes = XposeSlots * XposeWarpBytes;
     static_assert(!SingleA || AliasA1);
+    // A wave transposes B in the exact slab it will overwrite with its own A rows.
+    // xpose_b_one drains the local reads before the first A write.
+    static_assert(!SplitDepth || (AllowPackedTail && BK == 256 && BatchXpose &&
+                                  XposeWarpBytes == ALoadsPerWave * 1024));
     // Only the wave-local transpose consumes a packed tail in single-slot mode.
     // Partial B chunks must be fixed up before reuse of the LDS slot for A.
     constexpr bool PackedFinalStage = SingleA && AllowPackedTail;
@@ -175,6 +192,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     const auto* a_base         = static_cast<const int8_t*>(arg.as_ptr[0]) + int64_t(mb) * a_pitch;
     const buffer_rsrc_t a_rsrc = wasp_make_buffer_rsrc(a_base, a_pitch, uint32_t(valid_m) * a_pitch, false);
 
+    const int first_a_slab = PartialRound ? n_wave : n_wave * ALoadsPerWave;
     uint32_t a_voff[ALoadsPerWave];
     const uint32_t a_r_local = uint32_t(lane) / uint32_t(AColsPerLoad);
     const uint32_t a_c_local = uint32_t(lane) % uint32_t(AColsPerLoad);
@@ -182,7 +200,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     #pragma unroll
     for(int i = 0; i < ALoadsPerWave; ++i)
     {
-        const int row         = (n_wave * ALoadsPerWave + i) * ARowsPerLoad + int(a_r_local);
+        const int row         = (first_a_slab + i * ALoadStep) * ARowsPerLoad + int(a_r_local);
         const uint32_t c_swiz = a_c_local ^ uint32_t(row & 7);
         a_kbyte[i]            = c_swiz * 16u;
         const uint32_t v      = uint32_t(row) * a_pitch + c_swiz * 16u;
@@ -226,7 +244,8 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     const uint32_t b_nt_stride = __builtin_amdgcn_readfirstlane(uint32_t(16) * b_pitch);
 
     static_assert(FixedStages == 0 || (!AllowPackedTail && FixedStages > 0));
-    const int num_stages = FixedStages > 0 && !FixedPrefetch
+    const int num_stages = SplitDepth ? 5
+                           : FixedStages > 0 && !FixedPrefetch
                                ? FixedStages * KParts
                                : (AllowPackedTail ? (k + BK - 1) / BK : k / BK);
     const int tail_bytes = AllowPackedTail && (k % BK != 0) ? (k % BK) / 2 : 0;
@@ -267,15 +286,17 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
             return;
         const uint32_t soff = __builtin_amdgcn_readfirstlane(uint32_t(k_sub_offset));
         const uint32_t m0_base = __builtin_amdgcn_readfirstlane(
-            lds_team_base + uint32_t(a_slot * StageBytesA + n_wave * ALoadsPerWave * 1024));
+            lds_team_base + uint32_t(a_slot * StageBytesA + first_a_slab * 1024));
         const bool is_tail_k = AllowPackedTail && (k_sub_offset + SubK > k);
         const int rem        = k - k_sub_offset;
         #pragma unroll
         for(int i = 0; i < ALoadsPerWave; ++i)
         {
+            if(PartialRound && first_a_slab + i * ALoadStep >= ALoadsTotal)
+                continue;
             const bool oob    = is_tail_k && (int(a_kbyte[i]) >= rem);
             const uint32_t vo = !oob ? a_voff[i] : kBufferOutOfBounds;
-            const uint32_t m0 = __builtin_amdgcn_readfirstlane(m0_base + uint32_t(i * 1024));
+            const uint32_t m0 = __builtin_amdgcn_readfirstlane(m0_base + uint32_t(i * ALoadStep * 1024));
             asm volatile("s_mov_b32 m0, %0\n\tbuffer_load_dwordx4 %1, %2, %3 offen lds\n" ::"s"(m0),
                          "v"(vo), "s"(a_rsrc), "s"(soff)
                          : "memory");
@@ -536,7 +557,10 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         {
             if(active)
                 xpose_b_one(b_arr);
-            if constexpr(AliasA1 && WavesN > 1)
+            // Mode 13 can omit the cross-wave barrier only for identical A/B slabs.
+            constexpr bool OwnSlab = BOverlapMode == 13 && ALoadsTotal >= WavesN &&
+                                     XposeWarpBytes == ALoadsPerWave * 1024;
+            if constexpr(AliasA1 && WavesN > 1 && !SplitDepth && !OwnSlab)
                 __syncthreads();
         }
     };
@@ -737,7 +761,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         }
         else if constexpr(SchedMode == 4)
         {
-            static_assert(!AllowPackedTail && MIters >= 2 && (MIters % 2 == 0));
+            static_assert((!AllowPackedTail || SplitDepth) && MIters >= 2 && (MIters % 2 == 0));
             constexpr int PairsPerHalf = MIters / 2;
             constexpr int TotalSteps   = 2 * SubK128 * PairsPerHalf;
             stage16_t ah[2][2];
@@ -1172,8 +1196,11 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
     {
         (void)issue_a_sub;
         (void)issue_b_chunk_g;
-        static_assert(KSub == 1 && KParts == 1 && ALoadsTotal >= WavesN && !HalfXpose && !DirectB);
-        constexpr int RingSlots  = BOverlapMode == 8 ? 4 : 3;
+        static_assert(KSub == 1 && KParts == 1 && ALoadsTotal >= WavesN && !HalfXpose);
+        // At BK=128 one 16-byte load per lane covers the entire N16 tile.
+        // Its register layout already matches MMAC, so the ring only stages A in LDS.
+        static_assert(BOverlapMode == 9 ? (DirectB && BK == 128 && FixedStages > 0) : !DirectB);
+        constexpr int RingSlots  = BOverlapMode == 9 ? 2 : BOverlapMode >= 10 ? 5 : BOverlapMode - 4;
         constexpr int StageLoads = ALoadsPerWave + N16Tiles * ChunksPerN16;
         static_assert(StageLoads * (RingSlots - 1) <= 63);
         dword4_t b_buf[RingSlots][N16Tiles][ChunksPerN16];
@@ -1184,20 +1211,41 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
             issue_b_stage(st, b_dst);
             issue_a_sub_vgpr(st * BK, a_dst);
         };
-        if(0 < loop_iters)
-            prefetch(0, b_buf[0], a_buf[0]);
-        if(1 < loop_iters)
-            prefetch(1, b_buf[1], a_buf[1]);
-        if constexpr(RingSlots == 4)
+        if constexpr(SplitDepth)
         {
-            if(2 < loop_iters)
-                prefetch(2, b_buf[2], a_buf[2]);
+            #pragma unroll
+            for(int i = 0; i < RingSlots; ++i)
+            {
+                if(i < 2)
+                    issue_a_sub_vgpr(i * BK, a_buf[i]);
+                issue_b_stage(i, b_buf[i]);
+            }
+        }
+        else
+        {
+            #pragma unroll
+            for(int i = 0; i < RingSlots - 1; ++i)
+                if(i < loop_iters)
+                    prefetch(i, b_buf[i], a_buf[i]);
         }
 
         const auto run_step = [&](auto slot_ic, int stage) {
             constexpr int slot = decltype(slot_ic)::value;
             const int next     = stage + RingSlots - 1;
-            if(next < loop_iters)
+            if constexpr(SplitDepth)
+            {
+                // A0 B0 A1 B1 B2 B3 B4 | A2 | A3 | A4. At stages 0 and 1
+                // wait through B[slot], then through A[slot] for the remaining stages.
+                if constexpr(slot > 0 && slot + 1 < RingSlots)
+                    issue_a_sub_vgpr((slot + 1) * BK, a_buf[slot + 1]);
+                constexpr int newer_b = slot < 2 ? RingSlots - 1 - slot : 0;
+                constexpr int wait    = newer_b * N16Tiles * ChunksPerN16 +
+                                        (slot + 1 < RingSlots ? ALoadsPerWave : 0);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(wait) : "memory");
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            else if(next < loop_iters)
             {
                 constexpr int next_slot = (slot + RingSlots - 1) % RingSlots;
                 prefetch(next, b_buf[next_slot], a_buf[next_slot]);
@@ -1211,8 +1259,10 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
                     wasp_wait_vmcnt0();
                 else if(rem == 1)
                     asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(StageLoads) : "memory");
-                else
+                else if(rem == 2 || RingSlots < 5)
                     asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(2 * StageLoads) : "memory");
+                else
+                    asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(3 * StageLoads) : "memory");
             }
             if constexpr(PackedFinalStage)
             {
@@ -1238,20 +1288,34 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         };
 
         int stage = 0;
+        constexpr int Unroll = FixedStages > 0 ? FixedStages / RingSlots : 1;
+        static_assert(Unroll > 0);
+        #pragma unroll Unroll
         for(; stage + RingSlots <= loop_iters; stage += RingSlots)
         {
             run_step(std::integral_constant<int, 0>{}, stage);
             run_step(std::integral_constant<int, 1>{}, stage + 1);
-            run_step(std::integral_constant<int, 2>{}, stage + 2);
-            if constexpr(RingSlots == 4)
+            if constexpr(RingSlots >= 3)
+                run_step(std::integral_constant<int, 2>{}, stage + 2);
+            if constexpr(RingSlots >= 4)
                 run_step(std::integral_constant<int, 3>{}, stage + 3);
+            if constexpr(RingSlots == 5)
+                run_step(std::integral_constant<int, 4>{}, stage + 4);
         }
         if(stage < loop_iters)
             run_step(std::integral_constant<int, 0>{}, stage);
         if(stage + 1 < loop_iters)
             run_step(std::integral_constant<int, 1>{}, stage + 1);
-        if(stage + 2 < loop_iters)
-            run_step(std::integral_constant<int, 2>{}, stage + 2);
+        if constexpr(RingSlots >= 4)
+        {
+            if(stage + 2 < loop_iters)
+                run_step(std::integral_constant<int, 2>{}, stage + 2);
+        }
+        if constexpr(RingSlots == 5)
+        {
+            if(stage + 3 < loop_iters)
+                run_step(std::integral_constant<int, 3>{}, stage + 3);
+        }
     }
     else if constexpr(FixedPrefetch)
     {
@@ -1377,6 +1441,132 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
                     }
                 }
             }
+        }
+    }
+    else if constexpr(BOverlapMode == 13)
+    {
+        static_assert(BK == 512 && SubK == 256 && KParts == 1 && !AllowPackedTail &&
+                      !DirectB && !BatchXpose && (EarlyBChunks == 0 || EarlyBChunks == 2));
+        (void)issue_a_sub;
+        dword4_t packed[N16Tiles][ChunksPerN16];
+        dword4_t next_a[ALoadsPerWave];
+        issue_b_stage(0, packed);
+        issue_a_sub_vgpr(0, next_a);
+
+        const auto publish_a = [&]() {
+            write_a_vgpr_to_lds(next_a, 0);
+            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+            __syncthreads();
+        };
+        for(int stage = 0; stage < loop_iters; ++stage)
+        {
+            const bool has_next = stage + 1 < loop_iters;
+            const int offset    = stage * BK;
+            wasp_wait_vmcnt0();
+            __syncthreads();
+            xpose_b(packed);
+            publish_a();
+            issue_a_sub_vgpr(offset + SubK, next_a);
+            compute_sub(0, 0, offset, packed, acc);
+
+            // The first half has retired. Its packed registers may receive B[next]
+            // while we wait for the second half of A.
+            if(has_next)
+            {
+                #pragma unroll
+                for(int g = 0; g < EarlyBChunks; ++g)
+                    issue_b_chunk_g(stage + 1, g, packed);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(EarlyBChunks * N16Tiles) : "memory");
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            else
+                wasp_wait_vmcnt0();
+            __syncthreads();
+            publish_a();
+
+            dword4_t incoming[N16Tiles][ChunksPerN16];
+            if(has_next)
+            {
+                issue_a_sub_vgpr(offset + BK, next_a);
+                #pragma unroll
+                for(int g = EarlyBChunks; g < ChunksPerN16; ++g)
+                    issue_b_chunk_g(stage + 1, g, incoming);
+            }
+            compute_sub(0, 1, offset + SubK, packed, acc);
+            if(has_next)
+            {
+                // Inline-asm loads must complete before any register copies.
+                wasp_wait_vmcnt0();
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                    #pragma unroll
+                    for(int g = EarlyBChunks; g < ChunksPerN16; ++g)
+                        packed[nt][g] = incoming[nt][g];
+            }
+        }
+    }
+    else if constexpr(BOverlapMode == 12)
+    {
+        static_assert(BK == 512 && SubK == 256 && KParts == 1 && N16Tiles == 1);
+        static_assert(!MaskRows && !MaskNTail && !AllowPackedTail && !DirectB);
+        static_assert(!HalfXpose && !AliasA1 && ALoadsTotal >= WavesN);
+        static_assert(EarlyBChunks > 0 && EarlyBChunks <= ChunksPerN16);
+
+        // The LDS destination is linear in lane ID. Apply the inverse of the
+        // consumer's XOR to the source column, keeping the original NT pitch.
+        const auto load_b_lds = [&](int stage, int first, int last) {
+            const uint32_t soff = stage * PackedBK;
+            #pragma unroll
+            for(int g = 0; g < ChunksPerN16; ++g)
+            {
+                if(g < first || g >= last)
+                    continue;
+                const uint32_t row = b_r_local + g * BRowsPerLoad;
+                const uint32_t vo  = uint32_t(b_row_base_0 + g * BRowsPerLoad) * b_pitch +
+                                     (b_c_local ^ (row & 7u)) * 16u;
+                const uint32_t m0  = __builtin_amdgcn_readfirstlane(lds_xpose_warp + g * 1024);
+                asm volatile("s_mov_b32 m0, %0\n\tbuffer_load_dwordx4 %1, %2, %3 offen lds\n"
+                             : : "s"(m0), "v"(vo), "s"(b_rsrc), "s"(soff) : "memory");
+            }
+        };
+
+        load_b_lds(0, 0, ChunksPerN16);
+        issue_a_sub(0, 0);
+        #pragma unroll 1
+        for(int stage = 0; stage < loop_iters; ++stage)
+        {
+            wasp_wait_vmcnt0();
+            dword4_t b[1][ChunksPerN16];
+            #pragma unroll
+            for(int ks = 0; ks < K128Steps; ++ks)
+            {
+                const uint32_t col  = (ks * 4 + b_cons_kgroup) ^ b_cons_sw;
+                const uint32_t addr = b_xpose_rbase + col * 16u;
+                asm volatile("ds_read_b128 %0, %1\n" : "=&v"(b[0][ks]) : "v"(addr) : "memory");
+            }
+            // Retire B reads before refilling this wave's slab. The barrier
+            // also publishes A[0] and retires the previous reads of A[1].
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            __syncthreads();
+            const bool more = stage + 1 < loop_iters;
+            issue_a_sub(stage * BK + SubK, 1);
+            if(more)
+                load_b_lds(stage + 1, 0, EarlyBChunks);
+            compute_sub(0, 0, stage * BK, b, acc);
+
+            // Only the B loads issued after A[1] can remain outstanding.
+            if(more)
+                asm volatile("s_waitcnt vmcnt(%0)" : : "n"(EarlyBChunks) : "memory");
+            else
+                wasp_wait_vmcnt0();
+            __syncthreads();
+            if(more)
+            {
+                load_b_lds(stage + 1, EarlyBChunks, ChunksPerN16);
+                issue_a_sub((stage + 1) * BK, 0);
+            }
+            compute_sub(1, 1, stage * BK + SubK, b, acc);
         }
     }
     else if constexpr(BOverlapMode == 1)

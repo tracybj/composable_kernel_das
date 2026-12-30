@@ -56,8 +56,10 @@ int launch_w4a8_wideb_instance(
     constexpr int BN = WavesN * 16 * N16Tiles;
     const dim3 grid((n - 1) / BN + 1, (m - 1) / BM + 1, groups);
     static_assert(BOverlapMode != 6 || FixedStages > 0);
-    static_assert(FixedStages == 0 || BOverlapMode == 1 || BOverlapMode == 5 || BOverlapMode == 6);
+    static_assert(FixedStages == 0 || BOverlapMode == 1 || BOverlapMode == 5 || BOverlapMode == 6 ||
+                  BOverlapMode == 9);
     if((OutputRows < 16 && m > OutputRows) ||
+       (BOverlapMode == 11 && (k <= 4 * BK || k > 5 * BK)) ||
        (FixedStages > 0 && k != BK * KParts * FixedStages))
         return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
     grouped_w4a8_nt_wideb_xpose_kernel<C,

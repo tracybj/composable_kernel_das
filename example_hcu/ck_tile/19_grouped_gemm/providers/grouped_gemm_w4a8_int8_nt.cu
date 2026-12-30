@@ -86,8 +86,10 @@ int probe_w4a8_wideb(int bm, int waves_n, int kp, int n16_tiles, int bk, bool ma
     if(g <= 0 || g > 65535 || m <= 0 || n <= 0 || k <= 0)
         return 0;
     static_assert(Overlap != 6 || FixedStages > 0);
-    static_assert(FixedStages == 0 || Overlap == 1 || Overlap == 5 || Overlap == 6);
+    static_assert(FixedStages == 0 || Overlap == 1 || Overlap == 5 || Overlap == 6 ||
+                  Overlap == 9);
     if((OutputRows < 16 && m > OutputRows) ||
+       (Overlap == 11 && (k <= 4 * bk || k > 5 * bk)) ||
        (FixedStages > 0 && k != bk * kp * FixedStages))
         return 0;
     const int bn = waves_n * 16 * n16_tiles;

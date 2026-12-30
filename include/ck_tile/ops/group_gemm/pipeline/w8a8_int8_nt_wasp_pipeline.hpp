@@ -344,7 +344,8 @@ template <typename Problem,
           bool PipelineKTail       = false,
           index_t PackedAReadBatch = 0,
           bool WideB512            = false,
-          index_t ProdWavesOverride = 0>
+          index_t ProdWavesOverride = 0,
+          bool DeepPackedTail       = false>
 struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
@@ -639,7 +640,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                   BlockGemmShape::kM == 128 || BlockGemmShape::kM == 256);
     static_assert(!CrossHalfPrefetch || (APrefetch && OneBarrier && !EarlyB && !SingleB),
                   "cross-half schedule keeps the established late double-B protocol");
-    template <index_t SLOT, bool H1>
+    template <index_t SLOT, bool H1, bool PermutedA = false>
     CK_TILE_DEVICE void consume_short(const AReadBases& rb,
                                       const grouped_int8_nt_wasp_core_detail::stage16_t (&packed)[2],
                                       AccTile& acc,
@@ -659,7 +660,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         if constexpr(WidePackedB)
         {
             preload_a();
-            if constexpr(!H1)
+            if constexpr(!H1 && !PermutedA)
                 wasp_wait_vmcnt0(*diag, k_stage);
         }
         stage16_t expanded[2];
@@ -673,8 +674,12 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                     constexpr uint32_t Mask = 0xf0f0f0f0u;
                     const uint32_t raw = packed[n].frag[WidePackedB && H1 ? 1 : 0][k];
                     const uint32_t evens = raw & Mask, odds = (raw << 4) & Mask;
-                    expanded[n].frag[k] = frag_a_t{static_cast<int32_t>(__builtin_amdgcn_perm(odds, evens, 0x05010400u)),
-                                           static_cast<int32_t>(__builtin_amdgcn_perm(odds, evens, 0x07030602u))};
+                    if constexpr(PermutedA)
+                        expanded[n].frag[k] = frag_a_t{int32_t(evens), int32_t(odds)};
+                    else
+                        expanded[n].frag[k] = frag_a_t{
+                            int32_t(__builtin_amdgcn_perm(odds, evens, 0x05010400u)),
+                            int32_t(__builtin_amdgcn_perm(odds, evens, 0x07030602u))};
                 });
             });
             b = expanded;
@@ -1285,6 +1290,92 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         });
         return stride;
     }
+    // The ten-stage packed tail uses two LDS slots. Producers keep four A
+    // stages in flight and permute A once for all consumers. Consumers keep
+    // three packed B stages in flight and feed even/odd nibbles directly to MMAC.
+    static constexpr int TailStages = 10;
+    static_assert(!DeepPackedTail ||
+                  (PipelineKTail && PackedInt4Weight && WidePackedB && OneBarrier &&
+                   !MaskPackedNTail && !WideB512 && KTeams == 1 && kStageK == 128 &&
+                   kNumStages == 2 && kProdSlabRows == 32 && AccTile::kNIters == 2));
+
+    CK_TILE_DEVICE void produce_packed_tail(const AProdSrc& src,
+                                            int wid,
+                                            uint32_t lds_base,
+                                            int tail) const
+    {
+        using namespace grouped_int8_nt_wasp_core_detail;
+        constexpr int Depth = 4;
+        constexpr int Loads = kProdSlabRows / 8;
+        const int lane      = get_lane_id();
+        const int chunk     = (lane & 7) ^ (lane >> 3);
+        dword4_t a[TailStages][Loads];
+        const auto issue = [&](int stage) {
+            const uint32_t offset = stage * kStageK;
+            const bool mask = stage == TailStages - 1 && tail > 0 && chunk * 16 >= tail;
+            static_for<0, Loads, 1>{}([&](auto i) {
+                const uint32_t v = mask ? kBufferOutOfBounds : src.v_off[i];
+                dword4_t value;
+                asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen\n"
+                             : "=v"(value) : "v"(v), "s"(src.rsrc), "s"(offset) : "memory");
+                a[stage][i] = value;
+            });
+        };
+        static_for<0, Depth - 1, 1>{}([&](auto i) { issue(i); });
+        static_for<0, TailStages, 1>{}([&](auto i) {
+            constexpr int stage = decltype(i)::value;
+            constexpr int next  = stage + Depth - 1;
+            if constexpr(next < TailStages)
+                issue(next);
+            constexpr int newer = next < TailStages ? Depth - 1 : TailStages - stage - 1;
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(Loads * newer) : "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            const uint32_t addr = lds_base + (stage % 2) * kAStageBytes +
+                                  wid * kProdSlabBytes + lane * 16;
+            static_for<0, Loads, 1>{}([&](auto j) {
+                const auto v = a[stage][j];
+                const dword4_t permuted{
+                    int32_t(__builtin_amdgcn_perm(v[1], v[0], 0x06040200u)),
+                    int32_t(__builtin_amdgcn_perm(v[1], v[0], 0x07050301u)),
+                    int32_t(__builtin_amdgcn_perm(v[3], v[2], 0x06040200u)),
+                    int32_t(__builtin_amdgcn_perm(v[3], v[2], 0x07050301u))};
+                ds_write_b128(addr + j * 1024, permuted);
+            });
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            wasp_barrier_maybe();
+        });
+        wasp_barrier_maybe(); // Retire the last consumer read.
+    }
+
+    CK_TILE_DEVICE void consume_packed_tail(
+        const AReadBases& rb,
+        grouped_int8_nt_wasp_core_detail::buffer_rsrc_t rsrc,
+        const BPairs& pairs,
+        grouped_int8_nt_wasp_core_detail::WaspVmemDiag& diag,
+        AccTile& acc) const
+    {
+        using namespace grouped_int8_nt_wasp_core_detail;
+        constexpr int Depth = 3;
+        BBuf b[TailStages];
+        static_for<0, Depth - 1, 1>{}([&](auto i) { load_B_stage(rsrc, pairs, i, b[i], diag); });
+        wasp_barrier_maybe();
+        static_for<0, TailStages, 1>{}([&](auto i) {
+            constexpr int stage = decltype(i)::value;
+            constexpr int next  = stage + Depth - 1;
+            if constexpr(next < TailStages)
+                load_B_stage(rsrc, pairs, next, b[next], diag);
+            constexpr int newer = next < TailStages ? Depth - 1 : TailStages - stage - 1;
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(2 * newer) : "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            constexpr int slot = (stage % 2) * kAStageBytes;
+            consume_short<slot, false, true>(rb, b[stage][0], acc);
+            consume_short<slot, true, true>(rb, b[stage][0], acc);
+            wasp_barrier_maybe();
+        });
+    }
+
     CK_TILE_DEVICE void run_raw_into(const ADataType* a_base,
                                      index_t lda,
                                      index_t m_valid,
@@ -1337,6 +1428,10 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         if(wid < kNumProducerWaves)
         {
             const auto a_src = make_a_prod_src(a_base, lda, m_valid, wid);
+
+            if constexpr(DeepPackedTail)
+                if(num_loop == TailStages)
+                    return produce_packed_tail(a_src, wid, lds_base, k_tail);
 
             auto issue_stage_a = [&](index_t st) {
                 if constexpr(PipelineKTail)
@@ -1467,6 +1562,10 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
                             b_pr.second_n_fragment = grouped_int8_nt_wasp_core_detail::kBufferOutOfBounds;
                     }
                 }
+                if constexpr(DeepPackedTail)
+                    if(num_loop == TailStages)
+                        return consume_packed_tail(a_rb, b_rsrc, b_pr, vmem_diag, acc);
+
                 if(kUseWideB512 && num_loop >= 8 && (num_loop % 4) == 0)
                 {
                     consumer_run_wideb512(

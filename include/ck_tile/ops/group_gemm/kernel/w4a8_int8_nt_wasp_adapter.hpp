@@ -19,7 +19,8 @@ template <int Rows,
           bool PipelineKTail    = false,
           int PackedAReadBatch  = 0,
           bool WideB512         = false,
-          int ProdWavesOverride = 0>
+          int ProdWavesOverride = 0,
+          bool DeepPackedTail   = false>
 struct W4WaspProblem : GroupedInt8NtWaspCoreProblem<Rows,
                                                       false,
                                                       Waves,
@@ -72,7 +73,8 @@ struct W4WaspProblem : GroupedInt8NtWaspCoreProblem<Rows,
                                                              PipelineKTail,
                                                              PackedAReadBatch,
                                                              WideB512,
-                                                             ProdWavesOverride>;
+                                                             ProdWavesOverride,
+                                                             DeepPackedTail>;
 };
 
 template <class Problem>

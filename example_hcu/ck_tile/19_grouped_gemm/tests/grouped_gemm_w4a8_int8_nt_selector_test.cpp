@@ -82,7 +82,19 @@ int main()
     }
     CHECK_POLICY(small(128, 1, 256, 5248, dense) == W4a8NtInstanceKey::OneRow_K16W2);
 
-    for(int k : {1040, 1232, 1520, 1552, 2032})
+    for(int k : {1168, 1216, 1232, 1264})
+    {
+        CHECK_POLICY(small(128, 128, 2048, k, dense) == W4a8NtInstanceKey::WaspM128KTail_A4B3);
+        CHECK_POLICY(small(392, 128, 3072, k, dense_fp16) == W4a8NtInstanceKey::WaspM128KTail_A4B3);
+    }
+    for(int k : {1136, 1296})
+        CHECK_POLICY(small(128, 128, 2048, k, dense) == W4a8NtInstanceKey::WaspM128KTail);
+    for(int k : {1040, 1136, 1232, 1264})
+    {
+        CHECK_POLICY(small(128, 64, 2048, k, dense) == W4a8NtInstanceKey::WideB_M64_KTail_A2B5);
+        CHECK_POLICY(small(392, 64, 3072, k, dense_fp16) == W4a8NtInstanceKey::WideB_M64_KTail_A2B5);
+    }
+    for(int k : {1296, 1520, 1552, 2032})
     {
         CHECK_POLICY(small(128, 64, 2048, k, dense) == W4a8NtInstanceKey::WideB_M64_KTail8B);
         CHECK_POLICY(small(392, 64, 3072, k, dense_fp16) == W4a8NtInstanceKey::WideB_M64_KTail8B);
@@ -134,7 +146,10 @@ int main()
     CHECK_POLICY(small(64, 2, 4096, 6144, dense) == W4a8NtInstanceKey::WideB_M16W2K2_Pair8_Slc);
     CHECK_POLICY(small(12, 9, 4096, 7168, dense) != W4a8NtInstanceKey::WideB_M16W2K2_Pair8_Slc);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 32, 3072, 1232), 32, 80, dense)) ==
-                 W4a8NtInstanceKey::WideB_M32_KTail_Ring4);
+                 W4a8NtInstanceKey::WideB_M32_KTail_Ring5);
+    CHECK_POLICY(small(128, 32, 3072, 1040, dense_fp16) == W4a8NtInstanceKey::WideB_M32_KTail_Ring5);
+    CHECK_POLICY(small(128, 32, 3072, 1264, dense) == W4a8NtInstanceKey::WideB_M32_KTail_Ring5);
+    CHECK_POLICY(small(128, 32, 3072, 1296, dense) == W4a8NtInstanceKey::WideB_M32_KTail_Ring4);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 16, 3072, 1232), 16, 80, dense)) ==
                  W4a8NtInstanceKey::WaveKParts_M16N4_K3_TailS2);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 16, 1232, 1536), 16, 80, dense)) ==
@@ -160,13 +175,13 @@ int main()
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 64, 1232, 1536), 64, 80, dense)) ==
                  W4a8NtInstanceKey::WideB_M64_NTail);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(196, 128, 1232, 1536), 128, 80, dense)) ==
-                 W4a8NtInstanceKey::WideB_M128_NTail);
+                 W4a8NtInstanceKey::WideB_M128_NTail_F3);
 
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(16, 32, 2048, 768), 32, 80, dense)) ==
                  W4a8NtInstanceKey::WideB_M32W4_BK256_DirectB_Slc);
     CHECK_POLICY(small(32, 32, 2048, 768, dense) == W4a8NtInstanceKey::WideB_M32W4_BK256_P3);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(24, 64, 4096, 1536), 64, 80, dense)) ==
-                 W4a8NtInstanceKey::WideB_M64W4_Sub256_BO5_Swz);
+                 W4a8NtInstanceKey::WideB_M64W4_LdsPair_F3);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(48, 64, 4096, 7168), 64, 80, dense)) ==
                  W4a8NtInstanceKey::WideB_M64W8_BO1);
 
@@ -178,9 +193,9 @@ int main()
                  W4a8NtInstanceKey::WideB_M128W8_Sub256_DirectB);
 
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(64, 128, 3072, 1536), 128, 80, dense)) ==
-                 W4a8NtInstanceKey::WaspM128N256P4);
+                 W4a8NtInstanceKey::WideB_M128W8_Ring2_F12);
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(48, 128, 4096, 1536), 128, 80, dense)) ==
-                 W4a8NtInstanceKey::WideB_M128W4_BK256_DirectB);
+                 W4a8NtInstanceKey::WideB_M128W8_Ring2_F12);
 
     CHECK_POLICY(w4a8_nt_instance_key(select_w4a8_nt_instance(make_problem(24, 4, 5120, 2304), 4, 80, dense)) ==
                  W4a8NtInstanceKey::CompactM4_N2_K256_P9);
@@ -253,10 +268,46 @@ int main()
         CHECK_POLICY(small(16, 16, 4096, k, ragged) != W4a8NtInstanceKey::WideB_M16W7_N1_Sub256);
         CHECK_POLICY(small(16, 16, 4096, k, dense_fp16) == W4a8NtInstanceKey::WideB_M16W7_N1_Sub256);
         CHECK_POLICY(small(12, 16, 6144, k, dense) == W4a8NtInstanceKey::WideB_M16W4_Sub256_BO1);
-        CHECK_POLICY(small(16, 32, 4096, k, dense) == W4a8NtInstanceKey::WideB_M32W7_N2_Sub128);
-        CHECK_POLICY(small(16, 32, 4096, k, dense_fp16) == W4a8NtInstanceKey::WideB_M32W7_N2_Sub128);
-        CHECK_POLICY(small(16, 32, 4096, k, ragged) != W4a8NtInstanceKey::WideB_M32W7_N2_Sub128);
+        const auto key = k == 6144 ? W4a8NtInstanceKey::WideB_M32W4_LdsB_E4
+                                   : W4a8NtInstanceKey::WideB_M32W7_N2_Sub128;
+        CHECK_POLICY(small(16, 32, 4096, k, dense) == key);
+        CHECK_POLICY(small(16, 32, 4096, k, dense_fp16) == key);
+        CHECK_POLICY(small(16, 32, 4096, k, ragged) != key);
     }
+
+    for(int k : {4096, 6144, 7168})
+    {
+        const auto key = k == 4096 ? W4a8NtInstanceKey::WideB_M32W4_LdsB_E2
+                                   : W4a8NtInstanceKey::WideB_M32W4_LdsB_E4;
+        CHECK_POLICY(small(14, 32, 3072, k, dense) == key);
+        CHECK_POLICY(small(12, 32, 4096, k, dense_fp16) == key);
+        CHECK_POLICY(small(13, 32, 3072, k, dense) != key);
+        CHECK_POLICY(small(17, 32, 3072, k, dense) != key);
+        CHECK_POLICY(small(16, 32, 3072, k, ragged) != key);
+    }
+    for(int g : {128, 130, 141, 144})
+        CHECK_POLICY(small(g, 32, 1024, 4096, dense) == W4a8NtInstanceKey::WideB_M32W4_LdsB_E2);
+    for(int g : {131, 132, 140})
+        CHECK_POLICY(small(g, 32, 1024, 4096, dense) != W4a8NtInstanceKey::WideB_M32W4_LdsB_E2);
+    CHECK_POLICY(small(31, 32, 2048, 6144, dense) == W4a8NtInstanceKey::WideB_M32W7_N2_Sub128);
+    CHECK_POLICY(small(32, 32, 2048, 6144, dense) == W4a8NtInstanceKey::WideB_M32W4_LdsB_E4);
+    for(int g : {64, 96, 128})
+        CHECK_POLICY(small(g, 32, 4096, 8192, dense) == W4a8NtInstanceKey::WideB_M32W4_LdsB_E2);
+
+    for(int k : {4096, 6144, 7168})
+    {
+        const auto key = W4a8NtInstanceKey::WideB_M64W8_OverlapB_Half;
+        CHECK_POLICY(small(8, 64, 4096, k, dense) == key);
+        CHECK_POLICY(small(16, 64, 2048, k, dense_fp16) == key);
+        CHECK_POLICY(small(8, 64, 4096, k, ragged) != key);
+    }
+    CHECK_POLICY(small(8, 32, 3072, 4096, dense) == W4a8NtInstanceKey::WideB_M32W5_N1_Slc);
+    CHECK_POLICY(small(15, 32, 2048, 4096, dense_fp16) == W4a8NtInstanceKey::WideB_M32W5_N1_Slc);
+    CHECK_POLICY(small(16, 32, 2048, 4096, dense) != W4a8NtInstanceKey::WideB_M32W5_N1_Slc);
+    CHECK_POLICY(small(13, 32, 4096, 2048, dense) == W4a8NtInstanceKey::WideB_M32W4_OverlapB);
+    CHECK_POLICY(small(15, 32, 4096, 2048, dense) != W4a8NtInstanceKey::WideB_M32W4_OverlapB);
+    CHECK_POLICY(small(12, 64, 4096, 7168, dense) == W4a8NtInstanceKey::WideB_M64W4_OverlapB);
+    CHECK_POLICY(small(24, 64, 6144, 7168, dense) == W4a8NtInstanceKey::WideB_M64W4_OverlapB_Half);
 
     CHECK_POLICY(small(32, 16, 1024, 6144, dense) == W4a8NtInstanceKey::WideB_M16W2K2_Sub256_Slc);
     CHECK_POLICY(small(56, 16, 1536, 3072, dense) == W4a8NtInstanceKey::WideB_M16W4_N1_BO1);
@@ -264,6 +315,10 @@ int main()
     CHECK_POLICY(small(12, 16, 7168, 3072, dense) == W4a8NtInstanceKey::WideB_M16W7_N1_Sub256);
     CHECK_POLICY(small(8, 32, 6144, 2048, dense) == W4a8NtInstanceKey::WideB_M32W4_BO1);
 
+    CHECK_POLICY(small(12, 128, 4096, 1536, dense_fp16) == W4a8NtInstanceKey::WideB_M128W4_Ring2_F12);
+    CHECK_POLICY(small(6, 64, 4096, 1536, dense) == W4a8NtInstanceKey::WideB_M64W4_N1_Ring2_F12);
+    CHECK_POLICY(small(64, 64, 2048, 512, dense) == W4a8NtInstanceKey::WideB_M64W4_Ring2_F4);
+    CHECK_POLICY(small(196, 128, 1232, 2048, dense) == W4a8NtInstanceKey::WideB_M128_NTail);
     CHECK_POLICY(small(128, 64, 512, 1024, dense) == W4a8NtInstanceKey::WideB_M64W4_BK256_BO5_Swz);
     CHECK_POLICY(small(256, 64, 512, 1024, dense) == W4a8NtInstanceKey::WideB_M64W4_Sub256_BO5_Swz);
     CHECK_POLICY(small(96, 32, 512, 3072, dense) == W4a8NtInstanceKey::WideB_M32W4_N1_BO1);
