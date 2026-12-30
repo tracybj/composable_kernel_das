@@ -135,6 +135,21 @@ CK_W4A8_NT_INSTANCE(WideB_M64W4_Sub256_F3,         0x2015c, WIDEB, 64, 4, 1, 2, 
 CK_W4A8_NT_INSTANCE(WideB_M64W4_Sub256_LdsPrefetch,0x2015f, WIDEB, 64, 4, 1, 2, 512, 256, false, false, false, 5, 275, 3, 0, true)
 CK_W4A8_NT_INSTANCE(WideB_M64W8_Sub256_LdsPrefetch,0x20160, WIDEB, 64, 8, 1, 2, 512, 256, false, false, false, 5, 275, 3, 0, true)
 
+// Streaming B (slc) + non-temporal packed C store (glc slc) for small-G decode.
+CK_W4A8_NT_INSTANCE(WideB_M64W4_BK256_BO5_SlcC_S4,      0x20180, WIDEB, 64, 4, 1, 2, 256, 128, false, false, false, 5,  1171, 4, 0, true)
+CK_W4A8_NT_INSTANCE(WideB_M32W4_N1_BO13_E2_SlcC_S1,     0x20181, WIDEB, 32, 4, 1, 1, 512, 256, false, false, false, 13, 1170, 1, 2, true)
+CK_W4A8_NT_INSTANCE(WideB_M32W4_N1_BO13_E2_SlcC_S4,     0x20182, WIDEB, 32, 4, 1, 1, 512, 256, false, false, false, 13, 1170, 4, 2, true)
+CK_W4A8_NT_INSTANCE(WideB_M32W4_N1_BO1_E3_SlcC_S1,      0x20183, WIDEB, 32, 4, 1, 1, 512, 256, false, false, false, 1,  1171, 1, 3, false)
+CK_W4A8_NT_INSTANCE(WideB_M32W5_N1_BO1_SlcC_S1,         0x20184, WIDEB, 32, 5, 1, 1, 512, 256, false, false, true,  1,  1170, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M32W6_N1_BO1_SlcC_S1,         0x20185, WIDEB, 32, 6, 1, 1, 512, 256, false, false, true,  1,  1171, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M32W8_N2_BO5_Half_SlcC_Rev_S1,0x20186, WIDEB, 32, 8, 1, 2, 512, 256, false, false, false, 5,  1179, 1, 0, true)
+CK_W4A8_NT_INSTANCE(WideB_M64W8_N2_BO13_Half_SlcC_S3,   0x20187, WIDEB, 64, 8, 1, 2, 512, 256, false, false, false, 13, 1171, 3, 0, true)
+CK_W4A8_NT_INSTANCE(WideB_M64W8_N2_BO5_Half_SlcC_S3,    0x20188, WIDEB, 64, 8, 1, 2, 512, 256, false, false, false, 5,  1171, 3, 0, true)
+CK_W4A8_NT_INSTANCE(WideB_M16W6_N1_BO1_SlcC,            0x20189, WIDEB, 16, 6, 1, 1, 512, 256, false, false, true,  1,  1170, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M16W6_N1_BO1_MaskM_SlcC,      0x2018a, WIDEB, 16, 6, 1, 1, 512, 256, true,  false, true,  1,  1170, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_BO1_SlcC,            0x2018b, WIDEB, 16, 7, 1, 1, 512, 256, false, false, true,  1,  1170, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_BO1_MaskM_SlcC,      0x2018c, WIDEB, 16, 7, 1, 1, 512, 256, true,  false, true,  1,  1170, 1, 0, false)
+
 // --- 5. Wave K-Parts family ---
 CK_W4A8_NT_INSTANCE(WaveKParts_M16N4_K4_BK128,        0x20202, WAVE_KPART, 16, 4, 4, 128, false, true,  false, true)
 CK_W4A8_NT_INSTANCE(WaveKParts_M32N4_K2_BK256,        0x20203, WAVE_KPART, 32, 2, 4, 256, false, true,  false)

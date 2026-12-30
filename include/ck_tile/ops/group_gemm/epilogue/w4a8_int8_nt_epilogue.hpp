@@ -69,7 +69,7 @@ CK_TILE_DEVICE uint32_t w4a8_round_bf16_high_bits(float value)
 
 /// Converts and stores 4 adjacent transposed MMAC accumulators using packed FP32 muls
 /// and optional dwordx2 coalesced BF16/FP16 global writeback.
-template <class C, bool PackBf16, bool GlobalStore = false>
+template <class C, bool PackBf16, bool GlobalStore = false, bool StreamC = false>
 CK_TILE_DEVICE void w4a8_store_mmac_packed(void* dst_ptr,
                                            int r0,
                                            int r1,
@@ -121,7 +121,11 @@ CK_TILE_DEVICE void w4a8_store_mmac_packed(void* dst_ptr,
     {
         uint64_t packed64;
         __builtin_memcpy(&packed64, out, sizeof(packed64));
-        asm volatile("global_store_dwordx2 %0, %1, off\n" ::"v"(dst), "v"(packed64) : "memory");
+        if constexpr(StreamC)
+            asm volatile(
+                "global_store_dwordx2 %0, %1, off glc slc\n" ::"v"(dst), "v"(packed64) : "memory");
+        else
+            asm volatile("global_store_dwordx2 %0, %1, off\n" ::"v"(dst), "v"(packed64) : "memory");
     }
     else
     {
@@ -382,7 +386,7 @@ struct W4a8ColumnScales
 
 /// Shared scale-prefetch + 4x4 MMAC transpose + coalesced dwordx2 epilogue for wideb_xpose
 /// and wave_kparts kernels.
-template <typename C, int MIters, int N16Tiles, bool MaskRows, bool MaskNTail>
+template <typename C, int MIters, int N16Tiles, bool MaskRows, bool MaskNTail, bool StreamC = false>
 CK_TILE_DEVICE void w4a8_store_mmac_tile(
     const UniversalGemmKernelArgs<>& arg,
     const W4a8ScaleArgs& scale,
@@ -439,7 +443,7 @@ CK_TILE_DEVICE void w4a8_store_mmac_tile(
                 continue;
             if(MaskNTail && col_base >= n)
                 continue;
-            w4a8_store_mmac_packed<C, true, true>(row_ptr + col_base, r0, r1, r2, r3, sa[i], sb[nt]);
+            w4a8_store_mmac_packed<C, true, true, StreamC>(row_ptr + col_base, r0, r1, r2, r3, sa[i], sb[nt]);
         }
     }
 }

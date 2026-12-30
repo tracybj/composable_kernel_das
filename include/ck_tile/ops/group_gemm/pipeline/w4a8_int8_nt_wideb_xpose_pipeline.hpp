@@ -1574,7 +1574,7 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         (void)issue_a_sub_vgpr;
         (void)write_a_vgpr_to_lds;
         static_assert(EarlyBChunks == 0 ||
-                      (KParts == 1 && EarlyBChunks < ChunksPerN16 && !AllowPackedTail && !MaskNTail));
+                      (KParts == 1 && EarlyBChunks <= ChunksPerN16 && !AllowPackedTail));
         dword4_t b_buf[2][N16Tiles][ChunksPerN16];
         issue_b_stage(k_part, b_buf[0]);
         issue_a_sub(k_part * BK, 0);
@@ -1738,7 +1738,8 @@ CK_TILE_DEVICE void w4a8_wideb_xpose_run(const W4a8KernelArgs* args,
         if(w4a8_reduce_kparts_smem<MIters, N16Tiles, WavesN, KParts>(smem, k_part, n_wave, lane, acc))
             return;
 
-        w4a8_store_mmac_tile<C, MIters, N16Tiles, MaskRows, MaskNTail>(
+        constexpr bool StreamC = (XposeOpt & 1024) != 0;
+        w4a8_store_mmac_tile<C, MIters, N16Tiles, MaskRows, MaskNTail, StreamC>(
             arg, scales[blockIdx.z], acc, mb, nb, n_wave, lane, n);
     }
 }
