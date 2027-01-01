@@ -90,7 +90,7 @@ int probe_w4a8_wideb(int bm, int waves_n, int kp, int n16_tiles, int bk, bool ma
                   Overlap == 9);
     if((OutputRows < 16 && m > OutputRows) ||
        (Overlap == 11 && (k <= 4 * bk || k > 5 * bk)) ||
-       (FixedStages > 0 && k != bk * kp * FixedStages))
+       (FixedStages > 0 && k != ck_tile::w4a8_wideb_fixed_k(bk, kp, FixedStages, allow_k_tail)))
         return 0;
     const int bn = waves_n * 16 * n16_tiles;
     if(sa % 16 != 0 || sb % 8 != 0 || sc % 4 != 0)

@@ -1292,7 +1292,7 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
     }
     // The ten-stage packed tail uses two LDS slots. Producers keep four A
     // stages in flight and permute A once for all consumers. Consumers keep
-    // three packed B stages in flight and feed even/odd nibbles directly to MMAC.
+    // two pairs of packed B stages in flight and feed even/odd nibbles directly to MMAC.
     static constexpr int TailStages = 10;
     static_assert(!DeepPackedTail ||
                   (PipelineKTail && PackedInt4Weight && WidePackedB && OneBarrier &&
@@ -1356,20 +1356,73 @@ struct GroupedInt8NtWaspPipeline : public GemmPipelineAgBgCrCompV3<Problem, Poli
         AccTile& acc) const
     {
         using namespace grouped_int8_nt_wasp_core_detail;
-        constexpr int Depth = 3;
+        // Each lane owns 16 bytes per K128 stage in each of two N16 tiles.
+        // Fetch neighboring K segments of the same row back-to-back.
+        constexpr int PackedK = kStageK / 2;
+        static_assert(PackedK == 64 && TailStages % 2 == 0);
         BBuf b[TailStages];
-        static_for<0, Depth - 1, 1>{}([&](auto i) { load_B_stage(rsrc, pairs, i, b[i], diag); });
+        const auto load_pair = [&](auto index) {
+            constexpr int first = decltype(index)::value;
+            if constexpr(first + 2 == TailStages)
+            {
+                load_B_stage(rsrc, pairs, first, b[first], diag);
+                // Keep the last vector inside the row. A zeroes the unused
+                // upper fragment. Use the absolute offset even if only eight
+                // bytes remain and this lane owns the first row of the tile.
+                constexpr int last = first + 1;
+                const int col = (get_lane_id() / 16) * 16;
+                const bool valid = pairs.tail_stage != last || col < pairs.tail_bytes;
+                const bool half = pairs.tail_stage == last && col + 8 == pairs.tail_bytes;
+                const uint32_t offset = last * PackedK - (half ? 8u : 0u);
+                const uint32_t v0 = valid ? uint32_t(pairs.first_n_fragment) + offset
+                                          : kBufferOutOfBounds;
+                const uint32_t v1 = valid ? uint32_t(pairs.second_n_fragment) + offset
+                                          : kBufferOutOfBounds;
+                asm volatile(
+                    "buffer_load_dwordx4 %0, %2, %4, 0 offen\n\t"
+                    "buffer_load_dwordx4 %1, %3, %4, 0 offen"
+                    : "=&v"(b[last][0][0].d4), "=&v"(b[last][0][1].d4)
+                    : "v"(v0), "v"(v1), "s"(rsrc) : "memory");
+            }
+            else
+            {
+                const uint32_t p0 = static_cast<uint32_t>(pairs.first_n_fragment);
+                const uint32_t p1 = static_cast<uint32_t>(pairs.second_n_fragment);
+                const uint32_t offset = first * PackedK;
+                asm volatile(
+                    "buffer_load_dwordx4 %0, %4, %6, %7 offen\n\t"
+                    "buffer_load_dwordx4 %1, %4, %6, %7 offen offset:64\n\t"
+                    "buffer_load_dwordx4 %2, %5, %6, %7 offen\n\t"
+                    "buffer_load_dwordx4 %3, %5, %6, %7 offen offset:64"
+                    : "=&v"(b[first][0][0].d4), "=&v"(b[first + 1][0][0].d4),
+                      "=&v"(b[first][0][1].d4), "=&v"(b[first + 1][0][1].d4)
+                    : "v"(p0), "v"(p1), "s"(rsrc), "s"(offset) : "memory");
+            }
+        };
+        load_pair(std::integral_constant<int, 0>{});
         wasp_barrier_maybe();
         static_for<0, TailStages, 1>{}([&](auto i) {
             constexpr int stage = decltype(i)::value;
-            constexpr int next  = stage + Depth - 1;
-            if constexpr(next < TailStages)
-                load_B_stage(rsrc, pairs, next, b[next], diag);
-            constexpr int newer = next < TailStages ? Depth - 1 : TailStages - stage - 1;
+            constexpr int next  = stage + 2;
+            if constexpr(stage % 2 == 0 && next < TailStages)
+                load_pair(std::integral_constant<int, next>{});
+            // One load of the current pair follows its first stage. Leave
+            // up to four loads of the next pair outstanding. The last two
+            // stages are issued in stage order and have no lookahead.
+            constexpr int wait = stage < TailStages - 2 ? 5 - stage % 2
+                                                         : (stage == TailStages - 2 ? 2 : 0);
             __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(2 * newer) : "memory");
+            asm volatile("s_waitcnt vmcnt(%0)\n" ::"n"(wait) : "memory");
             __builtin_amdgcn_sched_barrier(0);
             constexpr int slot = (stage % 2) * kAStageBytes;
+            if constexpr(stage == TailStages - 1)
+            {
+                if(pairs.tail_stage == stage && (get_lane_id() / 16) * 16 + 8 == pairs.tail_bytes)
+                {
+                    b[stage][0][0].frag[0] = b[stage][0][0].frag[1];
+                    b[stage][0][1].frag[0] = b[stage][0][1].frag[1];
+                }
+            }
             consume_short<slot, false, true>(rb, b[stage][0], acc);
             consume_short<slot, true, true>(rb, b[stage][0], acc);
             wasp_barrier_maybe();

@@ -36,6 +36,10 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
     constexpr int BColsPerLoad = PackedBK / 16;
     constexpr int BRowsPerLoad = 64 / BColsPerLoad;
     constexpr int ChunksPerN16 = K128Steps;
+    // Three N16 tiles fit the two-round register budget. Read each packed
+    // K128 fragment in MMAC lane order and reserve LDS for reduction only.
+    constexpr bool DirectTail = ParallelReduce && AllowPackedTail && StagesPerWave == 2 &&
+                                BK == 256 && N16Tiles == 3;
 
     static_assert(BM == 16 || BM == 32);
     static_assert(BK == 128 || BK == 256 || BK == 512);
@@ -336,7 +340,7 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
 
     const auto fix_tail = [&](int st, dword4_t (&bc)[N16Tiles][ChunksPerN16]) {
         if(ParallelReduce && AllowPackedTail && st == tail_stage &&
-           int(b_kbyte) + 8 == tail_bytes)
+           (DirectTail || int(b_kbyte) + 8 == tail_bytes))
         {
             // Only the low half contributes. The matching high A half is zero.
             #pragma unroll
@@ -344,6 +348,8 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
                 #pragma unroll
                 for(int g = 0; g < ChunksPerN16; ++g)
                 {
+                    if(DirectTail && (lane / 16) * 16 + g * 64 + 8 != tail_bytes)
+                        continue;
                     bc[nt][g][0] = bc[nt][g][2];
                     bc[nt][g][1] = bc[nt][g][3];
                 }
@@ -352,7 +358,7 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
 
     // Compact reductions write only the live half of each M16 accumulator.
     // Fetch the per-row and per-column scales before issuing the first K loads.
-    constexpr bool PrefetchScales = OutputRows < 16;
+    constexpr bool PrefetchScales = OutputRows < 16 || DirectTail;
     static_assert(OutputRows == 16 || (OutputRows == 8 && MaskRows && ParallelReduce));
     W4a8KPartScales<N16Tiles, 1, KParts, OutputRows> output_scales;
     if constexpr(PrefetchScales)
@@ -373,17 +379,45 @@ __global__ __launch_bounds__(KParts * W4a8WaveSize) void grouped_w4a8_nt_wave_kp
         {
             constexpr int ALoads = MIters * K128Steps * 2;
             static_assert(Loads + ALoads <= 63);
-            issue_b(k_part, b_buf[0]);
-            issue_b(k_part + KParts, b_buf[1]);
+            if constexpr(DirectTail)
+            {
+                // Keep both K slices of each N16 stripe adjacent in the
+                // memory queue. The last slice can be absent or end in K16.
+                #pragma unroll
+                for(int nt = 0; nt < N16Tiles; ++nt)
+                    #pragma unroll
+                    for(int slot = 0; slot < 2; ++slot)
+                        #pragma unroll
+                        for(int g = 0; g < ChunksPerN16; ++g)
+                        {
+                            const int stage = k_part + slot * KParts;
+                            const int off = stage * PackedBK + (lane / 16) * 16 + g * 64;
+                            const uint32_t row = uint32_t(nb + nt * 16 + lane % 16);
+                            const bool half = off + 8 == k / 2;
+                            const uint32_t vo = off < k / 2
+                                                    ? row * b_pitch + off - (half ? 8u : 0u)
+                                                    : kBufferOutOfBounds;
+                            asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen"
+                                         : "=&v"(b_buf[slot][nt][g])
+                                         : "v"(vo), "s"(b_rsrc) : "memory");
+                        }
+            }
+            else
+            {
+                issue_b(k_part, b_buf[0]);
+                issue_b(k_part + KParts, b_buf[1]);
+            }
             issue_a(k_part, a_buf[0]);
             issue_a(k_part + KParts, a_buf[1]);
 
             asm volatile("s_waitcnt vmcnt(%0)" :: "n"(Loads + ALoads) : "memory");
-            xpose_b(b_buf[0]);
+            if constexpr(!DirectTail)
+                xpose_b(b_buf[0]);
             asm volatile("s_waitcnt vmcnt(%0)" :: "n"(ALoads) : "memory");
             compute_stage(k_part, b_buf[0], a_buf[0], acc);
             fix_tail(k_part + KParts, b_buf[1]);
-            xpose_b(b_buf[1]);
+            if constexpr(!DirectTail)
+                xpose_b(b_buf[1]);
             wasp_wait_vmcnt0();
             compute_stage(k_part + KParts, b_buf[1], a_buf[1], acc);
         }

@@ -384,9 +384,41 @@ struct W4a8ColumnScales
     }
 };
 
+// M16 fixed-tail kernels prefetch one row scale and a complete four-column
+// vector per lane. Keep the arrays separate so they stay in registers.
+template <bool MaskRows, bool MaskNTail, int N16Tiles>
+CK_TILE_DEVICE void w4a8_prefetch_m16_scales(const W4a8ScaleArgs& scale,
+                                             float& sa,
+                                             float (&sb)[N16Tiles][4],
+                                             int row,
+                                             int first_col,
+                                             int m,
+                                             int n)
+{
+    const bool aligned = scale.b && scale.b_stride == 1 &&
+                         (reinterpret_cast<uintptr_t>(scale.b) & 15u) == 0;
+    #pragma unroll
+    for(int nt = 0; nt < N16Tiles; ++nt)
+    {
+        const int col = first_col + nt * 16;
+        if(aligned && (!MaskNTail || col + 4 <= n))
+            __builtin_memcpy(sb[nt], __builtin_assume_aligned(scale.b + col, 16), sizeof(sb[nt]));
+        else
+        {
+            #pragma unroll
+            for(int j = 0; j < 4; ++j)
+                sb[nt][j] = scale.b && (!MaskNTail || col + j < n)
+                                ? scale.b[int64_t(col + j) * scale.b_stride]
+                                : 1.0f;
+        }
+    }
+    sa = (!MaskRows || row < m) && scale.a ? scale.a[int64_t(row) * scale.a_stride] : 1.0f;
+}
+
 /// Shared scale-prefetch + 4x4 MMAC transpose + coalesced dwordx2 epilogue for wideb_xpose
 /// and wave_kparts kernels.
-template <typename C, int MIters, int N16Tiles, bool MaskRows, bool MaskNTail, bool StreamC = false>
+template <typename C, int MIters, int N16Tiles, bool MaskRows, bool MaskNTail, bool StreamC = false,
+          bool ContiguousColumns = false>
 CK_TILE_DEVICE void w4a8_store_mmac_tile(
     const UniversalGemmKernelArgs<>& arg,
     const W4a8ScaleArgs& scale,
@@ -438,7 +470,8 @@ CK_TILE_DEVICE void w4a8_store_mmac_tile(
             const int col_base = nb + (n_wave * N16Tiles + nt) * 16 + (lane / 16) * 4;
             const auto v       = acc[i][nt];
             int r0 = v[0], r1 = v[1], r2 = v[2], r3 = v[3];
-            transpose_mmac_4x4(lane, lane / 16, r0, r1, r2, r3);
+            if constexpr(!ContiguousColumns)
+                transpose_mmac_4x4(lane, lane / 16, r0, r1, r2, r3);
             if(!valid_row)
                 continue;
             if(MaskNTail && col_base >= n)

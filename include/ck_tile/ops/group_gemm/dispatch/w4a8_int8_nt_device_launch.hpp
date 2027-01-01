@@ -60,7 +60,7 @@ int launch_w4a8_wideb_instance(
                   BOverlapMode == 9);
     if((OutputRows < 16 && m > OutputRows) ||
        (BOverlapMode == 11 && (k <= 4 * BK || k > 5 * BK)) ||
-       (FixedStages > 0 && k != BK * KParts * FixedStages))
+       (FixedStages > 0 && k != w4a8_wideb_fixed_k(BK, KParts, FixedStages, AllowPackedTail)))
         return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
     grouped_w4a8_nt_wideb_xpose_kernel<C,
                                        BM,

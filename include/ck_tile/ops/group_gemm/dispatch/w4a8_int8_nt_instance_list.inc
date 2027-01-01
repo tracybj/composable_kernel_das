@@ -34,6 +34,7 @@ CK_W4A8_NT_INSTANCE(WaspM64SplitK2W4,          0x2003a, WASP, W4WaspPackedOutput
 
 // --- 3. WASP Masked N-tail / K-tail / Ragged safe family ---
 CK_W4A8_NT_INSTANCE(WaspM128KTail,             0x20060, WASP, W4WaspPackedKTail<128, 1, 8>, true, true)
+// Keep the original public key for the paired B prefetch pipeline.
 CK_W4A8_NT_INSTANCE(WaspM128KTail_A4B3,        0x2006a, WASP, W4WaspPackedOutput<W4WaspProblem<128, 2, 8, false, 1, true, false, false, true, 0, false, 4, true>>, true, true)
 CK_W4A8_NT_INSTANCE(WaspM64KTail,              0x20061, WASP, W4WaspPackedKTail<64, 2, 4>, true, true)
 CK_W4A8_NT_INSTANCE(WaspM32KTailW2,            0x20063, WASP, W4WaspPackedKTail<32, 2, 2>, true, true)
@@ -44,7 +45,11 @@ CK_W4A8_NT_INSTANCE(WaspM16MaskedNTail,        0x20067, WASP, W4WaspProblem<16, 
 CK_W4A8_NT_INSTANCE(WaspRaggedMaskedFallback,  0x20069, WASP, W4WaspPackedOutput<W4WaspProblem<64, 2, 4, true, 1, true, false, true>>, true, true)
 
 // --- 4. WideB Xpose family ---
-CK_W4A8_NT_INSTANCE(WideB_M128W8_BO5_EB2_Swz,  0x20100, WIDEB, 128, 8, 1, 2, 512, 128, false, false, false, 5, 19, 4, 2, true)
+CK_W4A8_NT_INSTANCE(WideB_M128W8_BO5_EB2_Swz,  0x20100, WIDEB, 128, 8, 1, 2, 512, 128, false, false, false, 5, 32787, 4, 2, true)
+// Ping-pong A with the final packed B chunk pipelined into the last substep.
+CK_W4A8_NT_INSTANCE(WideB_M128W8_PrefetchStage, 0x20199, WIDEB, 128, 8, 1, 2, 512, 128, false, false, false, 5, 167955, 4, 3, true)
+// Long K: bypass the cache for B/C and read B from LDS in output order.
+CK_W4A8_NT_INSTANCE(WideB_M128W8_PingPongA_Slc, 0x20198, WIDEB, 128, 8, 1, 2, 512, 128, false, false, false, 5, 173211, 4, 2, true)
 CK_W4A8_NT_INSTANCE(WideB_M128W4_BO5_EB2_Swz,  0x20101, WIDEB, 128, 4, 1, 2, 512, 128, false, false, false, 5, 18, 2, 2, true)
 CK_W4A8_NT_INSTANCE(WideB_M128W8_Sub256_DirectB,  0x20105, WIDEB, 128, 8, 1, 2, 512, 256, false, false, false, 5, 82, 4, 0, true)
 CK_W4A8_NT_INSTANCE(WideB_M128W4_BK256_DirectB,   0x20107, WIDEB, 128, 4, 1, 2, 256, 128, false, false, false, 5, 82, 2, 1, true)
@@ -54,16 +59,16 @@ CK_W4A8_NT_INSTANCE(WideB_M128W8_Ring2_F12,   0x20166, WIDEB, 128, 8, 1, 2, 128,
 CK_W4A8_NT_INSTANCE(WideB_M64W4_N1_Ring2_F12, 0x20167, WIDEB,  64, 4, 1, 1, 128, 128, false, false, false, 9, 82, 3, 0, true, 12)
 CK_W4A8_NT_INSTANCE(WideB_M64W4_Ring2_F4,     0x20168, WIDEB,  64, 4, 1, 2, 128, 128, false, false, false, 9, 338, 3, 0, true, 4)
 CK_W4A8_NT_INSTANCE(WideB_M64W4_LdsPair_F3,   0x2016a, WIDEB,  64, 4, 1, 2, 512, 256, false, false, false, 5, 274, 4, 0, true, 3)
-CK_W4A8_NT_INSTANCE(WideB_M128_NTail_F3,      0x20169, WIDEB, 128, 4, 1, 2, 512, 128, false, false, true,  5, 18, 2, 0, true, 3)
+CK_W4A8_NT_INSTANCE(WideB_M128_NTail_F3,      0x20169, WIDEB, 128, 4, 1, 2, 512, 128, false, false, true,  5, 8210, 2, 2, true, 3)
 CK_W4A8_NT_INSTANCE(WideB_M128W4_N4_BK256,    0x20174, WIDEB, 128, 4, 1, 4, 256, 128, false, false, false, 5, 18, 2, 1, true)
 CK_W4A8_NT_INSTANCE(WideB_M64W4_BO5,           0x20110, WIDEB, 64, 4, 1, 2, 512, 128, false, false, false, 5, 19, 2, 0, false)
 CK_W4A8_NT_INSTANCE(WideB_M64W4_BO1_EB2,       0x20112, WIDEB, 64, 4, 1, 2, 512, 128, false, false, false, 1, 19, 2, 2, false)
 CK_W4A8_NT_INSTANCE(WideB_M64W4_Sub256_BO1,    0x20113, WIDEB, 64, 4, 1, 2, 512, 256, false, false, false, 1, 18, 2, 0, false)
 CK_W4A8_NT_INSTANCE(WideB_M64W4_BK256_BO1,     0x20114, WIDEB, 64, 4, 1, 2, 256, 128, false, false, false, 1, 51, 2, 0, false)
 CK_W4A8_NT_INSTANCE(WideB_M64_KTail8B,         0x20161, WIDEB, 64, 4, 1, 2, 256, 256, false, true,  false, 7, 274, 3, 0, true)
-CK_W4A8_NT_INSTANCE(WideB_M64_KTail_A2B5,       0x2016c, WIDEB, 64, 4, 1, 2, 256, 256, false, true,  false, 11, 306, 4, 0, true)
+CK_W4A8_NT_INSTANCE(WideB_M64_KTail_A2B5,       0x2016c, WIDEB, 64, 4, 1, 2, 256, 256, false, true,  false, 11,  50, 4, 0, true)
 CK_W4A8_NT_INSTANCE(WideB_M32_KTail_Ring4,     0x20163, WIDEB, 32, 4, 1, 2, 256, 256, false, true,  false, 8,  18, 1, 0, true)
-CK_W4A8_NT_INSTANCE(WideB_M32_KTail_Ring5,     0x2016b, WIDEB, 32, 4, 1, 1, 256, 256, false, true,  false, 10, 274, 1, 0, true)
+CK_W4A8_NT_INSTANCE(WideB_M32_KTail_Ring5,     0x2016b, WIDEB, 32, 4, 1, 1, 256, 256, false, true,  false, 11, 306, 4, 0, true)
 CK_W4A8_NT_INSTANCE(WideB_M64_KTail,           0x20116, WIDEB, 64, 4, 1, 2, 256, 128, false, true,  false, 1, 3,  0, 0, false)
 CK_W4A8_NT_INSTANCE(WideB_M64_NTail,           0x20117, WIDEB, 64, 4, 1, 2, 512, 256, false, false, true,  5, 18, 2, 0, true)
 CK_W4A8_NT_INSTANCE(WideB_M64W8_BO1,              0x20119, WIDEB, 64, 8, 1, 2, 512, 128, false, false, false, 1, 19, 2, 0, false)
@@ -124,13 +129,14 @@ CK_W4A8_NT_INSTANCE(WideB_M16W2K2_FullA_P4_Slc, 0x20155, WIDEB, 16, 2, 2, 1, 512
 // Non-power-of-two wave counts use masked N tails and four A-loading waves.
 CK_W4A8_NT_INSTANCE(WideB_M32W7_N2_Sub128,      0x20157, WIDEB, 32, 7, 1, 2, 512, 128, false, false, true, 1, 18, 2, 0, false)
 
-// Seven waves cover 112 columns, with masked N tails and B-first MMAC.
-CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_Sub256,     0x20158, WIDEB, 16, 7, 1, 1, 512, 256, false, false, true, 1, 274, 1, 0, false)
-CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_Sub256_Slc, 0x20159, WIDEB, 16, 7, 1, 1, 512, 256, false, false, true, 1, 402, 1, 0, false)
+// Seven waves cover 112 columns. Both variants mask the N tail. The first
+// reads B in output order, the second prefetches scales ahead of the K loop.
+CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_Sub256,     0x20158, WIDEB, 16, 7, 1, 1, 512, 256, false, false, true, 1, 9362, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_Sub256_Slc, 0x20159, WIDEB, 16, 7, 1, 1, 512, 256, false, false, true, 1, 17554, 1, 0, false)
 
 // Short fixed loops reuse the single-A and ping-pong B pipelines.
 CK_W4A8_NT_INSTANCE(WideB_M64W4_BK256_DirectB_F4, 0x2015a, WIDEB, 64, 4, 1, 2, 256, 128, false, false, false, 5, 338, 2, 0, true, 4)
-CK_W4A8_NT_INSTANCE(WideB_M64W4_Sub256_F2,         0x2015b, WIDEB, 64, 4, 1, 2, 512, 256, false, false, false, 5, 275, 2, 0, true, 2)
+CK_W4A8_NT_INSTANCE(WideB_M64W4_Sub256_F2,         0x2015b, WIDEB, 64, 4, 1, 2, 512, 256, false, false, false, 5, 4370, 4, 0, true, 2)
 CK_W4A8_NT_INSTANCE(WideB_M64W4_Sub256_F3,         0x2015c, WIDEB, 64, 4, 1, 2, 512, 256, false, false, false, 5, 274, 2, 0, true, 3)
 CK_W4A8_NT_INSTANCE(WideB_M64W4_Sub256_LdsPrefetch,0x2015f, WIDEB, 64, 4, 1, 2, 512, 256, false, false, false, 5, 275, 3, 0, true)
 CK_W4A8_NT_INSTANCE(WideB_M64W8_Sub256_LdsPrefetch,0x20160, WIDEB, 64, 8, 1, 2, 512, 256, false, false, false, 5, 275, 3, 0, true)
@@ -139,6 +145,7 @@ CK_W4A8_NT_INSTANCE(WideB_M64W8_Sub256_LdsPrefetch,0x20160, WIDEB, 64, 8, 1, 2, 
 CK_W4A8_NT_INSTANCE(WideB_M64W4_BK256_BO5_SlcC_S4,      0x20180, WIDEB, 64, 4, 1, 2, 256, 128, false, false, false, 5,  1171, 4, 0, true)
 CK_W4A8_NT_INSTANCE(WideB_M32W4_N1_BO13_E2_SlcC_S1,     0x20181, WIDEB, 32, 4, 1, 1, 512, 256, false, false, false, 13, 1170, 1, 2, true)
 CK_W4A8_NT_INSTANCE(WideB_M32W4_N1_BO13_E2_SlcC_S4,     0x20182, WIDEB, 32, 4, 1, 1, 512, 256, false, false, false, 13, 1170, 4, 2, true)
+CK_W4A8_NT_INSTANCE(WideB_M32W4_PairedB,                0x20197, WIDEB, 32, 4, 1, 1, 512, 256, false, false, false, 14, 9363, 1, 0, false)
 CK_W4A8_NT_INSTANCE(WideB_M32W4_N1_BO1_E3_SlcC_S1,      0x20183, WIDEB, 32, 4, 1, 1, 512, 256, false, false, false, 1,  1171, 1, 3, false)
 CK_W4A8_NT_INSTANCE(WideB_M32W5_N1_BO1_SlcC_S1,         0x20184, WIDEB, 32, 5, 1, 1, 512, 256, false, false, true,  1,  1170, 1, 0, false)
 CK_W4A8_NT_INSTANCE(WideB_M32W6_N1_BO1_SlcC_S1,         0x20185, WIDEB, 32, 6, 1, 1, 512, 256, false, false, true,  1,  1171, 1, 0, false)
@@ -147,8 +154,18 @@ CK_W4A8_NT_INSTANCE(WideB_M64W8_N2_BO13_Half_SlcC_S3,   0x20187, WIDEB, 64, 8, 1
 CK_W4A8_NT_INSTANCE(WideB_M64W8_N2_BO5_Half_SlcC_S3,    0x20188, WIDEB, 64, 8, 1, 2, 512, 256, false, false, false, 5,  1171, 3, 0, true)
 CK_W4A8_NT_INSTANCE(WideB_M16W6_N1_BO1_SlcC,            0x20189, WIDEB, 16, 6, 1, 1, 512, 256, false, false, true,  1,  1170, 1, 0, false)
 CK_W4A8_NT_INSTANCE(WideB_M16W6_N1_BO1_MaskM_SlcC,      0x2018a, WIDEB, 16, 6, 1, 1, 512, 256, true,  false, true,  1,  1170, 1, 0, false)
-CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_BO1_SlcC,            0x2018b, WIDEB, 16, 7, 1, 1, 512, 256, false, false, true,  1,  1170, 1, 0, false)
-CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_BO1_MaskM_SlcC,      0x2018c, WIDEB, 16, 7, 1, 1, 512, 256, true,  false, true,  1,  1170, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_BO1_SlcC,            0x2018b, WIDEB, 16, 7, 1, 1, 512, 256, false, false, true,  1,  83090, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_BO1_MaskM_SlcC,      0x2018c, WIDEB, 16, 7, 1, 1, 512, 256, true,  false, true,  1,  83090, 1, 0, false)
+CK_W4A8_NT_INSTANCE(WideB_M16W7_N1_FixedHalf,           0x2018d, WIDEB, 16, 7, 1, 1, 512, 256, true,  true,  true,  1,  1170, 1, 0, false, 5)
+CK_W4A8_NT_INSTANCE(WideB_M16W4_N2_FixedHalf,           0x2018e, WIDEB, 16, 4, 1, 2, 512, 128, false, true,  false, 1,  1170, 1, 0, false, 5)
+CK_W4A8_NT_INSTANCE(WideB_M128W8_BO5_FourRows,          0x2018f, WIDEB, 128,8, 1, 2, 512, 128, false, false, false, 5,  2067, 4, 2, true)
+CK_W4A8_NT_INSTANCE(WideB_M8W1K3_BK256_P2,               0x20190, WIDEB, 16, 1, 3, 1, 256, 256, true,  false, false, 6,   210, 1, 0, true,  2, 8)
+CK_W4A8_NT_INSTANCE(WideB_M8W1K2_BK512_P2,               0x20191, WIDEB, 16, 1, 2, 1, 512, 512, true,  false, false, 6,   210, 1, 0, true,  2, 8)
+CK_W4A8_NT_INSTANCE(WideB_M8W1K3_BK256_P3,               0x20192, WIDEB, 16, 1, 3, 1, 256, 256, true,  false, false, 6,   210, 1, 0, true,  3, 8)
+CK_W4A8_NT_INSTANCE(WideB_M8W1K3_BK512_P2,               0x20193, WIDEB, 16, 1, 3, 1, 512, 512, true,  false, false, 6,   210, 1, 0, true,  2, 8)
+CK_W4A8_NT_INSTANCE(WideB_M8W1K4_BK512_P2,               0x20194, WIDEB, 16, 1, 4, 1, 512, 512, true,  false, false, 6,   210, 1, 0, true,  2, 8)
+CK_W4A8_NT_INSTANCE(WideB_M8W1K5_BK512_P2,               0x20195, WIDEB, 16, 1, 5, 1, 512, 512, true,  false, false, 6,   210, 1, 0, true,  2, 8)
+CK_W4A8_NT_INSTANCE(WideB_M8W1K4_BK512_P3,               0x20196, WIDEB, 16, 1, 4, 1, 512, 512, true,  false, false, 6,   210, 1, 0, true,  3, 8)
 
 // --- 5. Wave K-Parts family ---
 CK_W4A8_NT_INSTANCE(WaveKParts_M16N4_K4_BK128,        0x20202, WAVE_KPART, 16, 4, 4, 128, false, true,  false, true)
@@ -156,6 +173,7 @@ CK_W4A8_NT_INSTANCE(WaveKParts_M32N4_K2_BK256,        0x20203, WAVE_KPART, 32, 2
 // Parallel reduction, followed by optional exact stages per wave for dense K.
 CK_W4A8_NT_INSTANCE(WaveKParts_M16N2_K5_TailS2, 0x2020b, WAVE_KPART, 16, 5, 2, 128, true, true, false, true, 2, 8)
 CK_W4A8_NT_INSTANCE(WaveKParts_M16N4_K3_TailS2, 0x2020c, WAVE_KPART, 16, 3, 4, 256, true, true, false, true, 2)
+CK_W4A8_NT_INSTANCE(WaveKParts_M16N3_K3_DirectTailS2, 0x2020d, WAVE_KPART, 16, 3, 3, 256, true, true, false, true, 2)
 CK_W4A8_NT_INSTANCE(WaveKParts_M16N2_K4_Tail, 0x20205, WAVE_KPART, 16, 4, 2, 256, true, true,  false, true)
 CK_W4A8_NT_INSTANCE(WaveKParts_M16N2_K3_S2,   0x20206, WAVE_KPART, 16, 3, 2, 512, true, false, false, true, 2)
 CK_W4A8_NT_INSTANCE(WaveKParts_M16N2_K4_S2,   0x20207, WAVE_KPART, 16, 4, 2, 512, true, false, false, true, 2)

@@ -303,7 +303,8 @@ constexpr Instance select_unaligned_decode(const Selection& s)
                 if(s.m <= 8)
                     return Instance::WaveKParts_M16N2_K5_TailS2;
                 if(s.m == 16)
-                    return Instance::WaveKParts_M16N4_K3_TailS2;
+                    return s.n % 48 == 0 ? Instance::WaveKParts_M16N3_K3_DirectTailS2
+                                         : Instance::WaveKParts_M16N4_K3_TailS2;
             }
             if(s.m >= 2 && s.m <= 8 && s.domain.dense_operands &&
                s.has_80_cu())
@@ -567,7 +568,9 @@ constexpr Instance select_m128_decode(const Selection& s)
         }
         return Instance::WaspM128N256P4;
     }
-    // Deep K >= 4096: single A LDS stage reused for B transpose + EarlyB + A-byte swizzle (BF16).
+    // Twelve or more BK=512 stages favor streaming the packed B and C tiles.
+    const Instance wide = s.k >= 6144 ? Instance::WideB_M128W8_PingPongA_Slc
+                                      : Instance::WideB_M128W8_PrefetchStage;
     const std::int64_t ctas_w256 = s.ctas_for_tile(128, 256);
     if(s.k == 4096 && ctas_w256 <= 64 && s.n < 4096)
         return Instance::WaspM128N128Plain;
@@ -579,12 +582,12 @@ constexpr Instance select_m128_decode(const Selection& s)
         // with high groups where HBM A reuse dominates.
         if(ctas_w256 <= 2 * cus || (s.k >= 7168 && s.groups >= 24) ||
            (s.k >= 6144 && s.n >= 4096 && s.groups >= 64))
-            return Instance::WideB_M128W8_BO5_EB2_Swz;
+            return wide;
         if(s.n >= 3072 && s.k <= 7168)
             return Instance::WideB_M128W4_BO5_EB2_Swz;
     }
     if(s.n % 256 == 0 && s.groups >= 16)
-        return s.groups >= 32 ? Instance::WideB_M128W8_BO5_EB2_Swz : Instance::WideB_M128W8_BO5_EB2_Swz;
+        return wide;
     return Instance::WideB_M128W4_BK256_DirectB;
 }
 
